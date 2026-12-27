@@ -1,0 +1,10 @@
+/build/
+/dist/
+/.mygo/
+*.exe
+*.app
+*.dmg
+*.deb
+*.rpm
+*.AppImage
+/myl4uncher

@@ -1,0 +1,177 @@
+package search
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// FrecencyEntry stores usage count and last activation timestamp for an item.
+type FrecencyEntry struct {
+	Count    int     `json:"count"`
+	Score    float64 `json:"score"`
+	LastUnix int64   `json:"last_unix"`
+}
+
+// FrecencyTracker tracks exponentially time-decayed usage frequency so the
+// items a user launches most recently and frequently rank higher.
+type FrecencyTracker struct {
+	mu      sync.RWMutex
+	path    string
+	entries map[string]FrecencyEntry
+}
+
+const halfLifeSeconds = 72 * 3600.0 // 3-day half-life
+
+// NewFrecencyTracker loads or initializes a frecency store at filePath.
+// Pass an empty filePath for an in-memory tracker (e.g. unit tests).
+func NewFrecencyTracker(filePath string) *FrecencyTracker {
+	ft := &FrecencyTracker{
+		path:    filePath,
+		entries: make(map[string]FrecencyEntry),
+	}
+	if filePath != "" {
+		if data, err := os.ReadFile(filePath); err == nil {
+			_ = json.Unmarshal(data, &ft.entries)
+		}
+	}
+	return ft
+}
+
+// Record updates the decayed usage weight of id and persists asynchronously.
+func (f *FrecencyTracker) Record(id string) {
+	if id == "" {
+		return
+	}
+	now := time.Now().Unix()
+	f.mu.Lock()
+	cur := f.entries[id]
+	decayed := decayedScore(cur, now) + 1.0
+	f.entries[id] = FrecencyEntry{
+		Count:    cur.Count + 1,
+		Score:    decayed,
+		LastUnix: now,
+	}
+	snap := f.snapshotBytesLocked()
+	path := f.path
+	f.mu.Unlock()
+
+	if path != "" && len(snap) > 0 {
+		go func() { _ = atomicWrite(path, snap) }()
+	}
+}
+
+// Boost returns an additive score bonus in [0..140] for id at the current time.
+func (f *FrecencyTracker) Boost(id string) int {
+	if f == nil || id == "" {
+		return 0
+	}
+	now := time.Now().Unix()
+	f.mu.RLock()
+	entry, ok := f.entries[id]
+	f.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	s := decayedScore(entry, now)
+	if s <= 0 {
+		return 0
+	}
+	// Logarithmic compression prevents old heavy usage from permanently overriding prefix accuracy.
+	boost := int(math.Round(36.0 * math.Log1p(s)))
+	return min(140, max(0, boost))
+}
+
+// RecentIDs returns up to limit item IDs ordered by highest current decayed score.
+func (f *FrecencyTracker) RecentIDs(limit int) []string {
+	if f == nil || limit <= 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	type pair struct {
+		id    string
+		score float64
+	}
+	f.mu.RLock()
+	list := make([]pair, 0, len(f.entries))
+	for k, v := range f.entries {
+		if s := decayedScore(v, now); s > 0.05 {
+			list = append(list, pair{id: k, score: s})
+		}
+	}
+	f.mu.RUnlock()
+
+	for i := 0; i < len(list); i++ {
+		for j := i + 1; j < len(list); j++ {
+			if list[j].score > list[i].score {
+				list[i], list[j] = list[j], list[i]
+			}
+		}
+	}
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	out := make([]string, len(list))
+	for i, p := range list {
+		out[i] = p.id
+	}
+	return out
+}
+
+// Reset clears all recorded frecency history.
+func (f *FrecencyTracker) Reset() error {
+	f.mu.Lock()
+	f.entries = make(map[string]FrecencyEntry)
+	path := f.path
+	f.mu.Unlock()
+	if path == "" {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func decayedScore(e FrecencyEntry, nowUnix int64) float64 {
+	if e.Score <= 0 || e.LastUnix <= 0 {
+		return 0
+	}
+	age := float64(max(0, nowUnix-e.LastUnix))
+	factor := math.Exp(-math.Ln2 * age / halfLifeSeconds)
+	return e.Score * factor
+}
+
+func (f *FrecencyTracker) snapshotBytesLocked() []byte {
+	data, err := json.MarshalIndent(f.entries, "", "  ")
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func atomicWrite(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".frecency-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}

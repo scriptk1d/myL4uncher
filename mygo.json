@@ -1,0 +1,11 @@
+{
+  "name": "myL4uncher",
+  "identifier": "app.myl4uncher.desktop",
+  "entry": "./cmd/myl4uncher",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}
