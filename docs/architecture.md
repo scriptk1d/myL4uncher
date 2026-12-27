@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-`myL4uncher` is a cross-platform desktop productivity launcher and built-in efficiency suite inspired by uTools, built exclusively on **`github.com/egoist/mygo`** and **`github.com/egoist/mygo/ui`**.
+`myL4uncher` is a cross-platform desktop productivity launcher and built-in efficiency suite inspired by uTools, built exclusively on **`github.com/egoist/mygo`**, **`github.com/egoist/mygo/ui`**, and the upstream component & OKLab theme toolkit **`github.com/scriptk1d/nothing`**.
 
 ### Core Architectural Principles
 
@@ -104,15 +104,14 @@ flowchart TD
 Created once at startup as a persistent, hidden floating panel:
 
 - **Window Options**:
-  - `Panel: true`, `Hidden: true`, `Frameless: true`, `Transparent: true`
-  - `Vibrancy: mygo.VibrancyGlass` (Liquid Glass on macOS 26+, Acrylic on Windows 11, themed surface fallback on Linux or when `ReduceTransparency` is active)
-  - `CornerRadius: 16`, `Width: 720`, `DisableResize: true`
-- **Multi-Monitor Positioning**:
-  - Summoned on the display containing the pointer (`mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())`), horizontally centered and positioned at one-quarter to one-third of `WorkArea.Height` so dynamic downward expansion stays inside the visible work area.
-- **Dynamic Height Morphing (`panel.SetSize`)**:
-  - `CompactMode` (`720 x 64` DIPs): Clean omni-bar when query is empty and zero pinned/recent suggestions are shown.
-  - `ResultsMode` (`720 x min(460, 64 + rows*52 + footer)` DIPs): Virtualized `ui.List` of matched apps, smart instant answers, and context-matched built-in tools.
-  - `ToolMode` (`720 x tool.PreferredHeight` DIPs, default `540` DIPs): Active built-in tool mounted inline directly beneath the omni-bar.
+  - `Panel: true`, `Hidden: true`, `Frameless: true`, `Transparent: true`, `CornerRadius: 0` (strictly square 90-degree geometry across window borders and internal `nothing/components` controls to avoid compositor shadow mismatches).
+  - Real-time translucent background alpha (`20%`–`100%`) over transparent Vulkan root surfaces (`c.Root().Style(s.Background(s.Transparent))`), clearing GTK4 `GtkGraphicsOffload` opaque backdrops and combining with cross-platform compositor Gaussian blur (`internal/platformfx`: GTK4 CSS `backdrop-filter: blur(24px)`, `org_kde_kwin_blur_manager`, full-window `_KDE_NET_WM_BLUR_BEHIND_REGION` on X11/XWayland, `VibrancyAcrylic` on Windows 11, and `VibrancyHUDWindow` on macOS).
+  - Toggle summon/dismiss via `Alt+Space` (pressing `Alt+Space` summons the search bar; pressing `Alt+Space` again while open immediately dismisses it) plus drag-to-move position persistence (`.DragWindow()` + `OnMove` custom `(X, Y)` memory alongside `top-center`, `center`, and `cursor` presets).
+- **Silent Startup & Dynamic Height Morphing (`panel.SetSize`)**:
+  - Starts silently in the system tray by default (`ShowOnStartup: false`).
+  - `CompactMode` (`720 x 56` DIPs): Single-line collapsed Omni-Bar when summoned with an empty query and no attached payload (dividers and footer hidden, matching uTools). Pressing `Down` arrow unfolds pinned/recent tools on demand.
+  - `ResultsMode` (`720 x min(472, 100 + rows*52)` DIPs): Virtualized `ui.List` (`.RowHeight(52)`) of matched apps, smart instant answers, and context-matched built-in tools.
+  - `ToolMode` (`720 x (tool.PreferredHeight + 88)` DIPs): Active built-in tool mounted inline directly beneath the omni-bar via `ui.DynamicOn`.
 - **Omni-Bar State Machine**:
   - **Root Search State**: `[Search Icon] [Optional Clipboard Payload Chip] [Main ui.TextInput] [Pin Button]`.
   - **Active Tool State (uTools SubInput Pattern)**: `[Tool Icon + Name Chip] [Tool SubInput ui.TextInput] [Pin Toggle] [Detach Window Button (Cmd/Ctrl+D)] [Actions Button (Cmd/Ctrl+K)]`.

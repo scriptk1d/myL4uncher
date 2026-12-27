@@ -11,14 +11,19 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/builtin/colornotes"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/navigator"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
 func buildTestRegistry(t *testing.T) (*store.ConfigStore, *store.ClipboardStore, *core.Registry) {
 	t.Helper()
 	tmp := t.TempDir()
 	cfgStore := store.NewConfigStore(filepath.Join(tmp, "config.json"))
+	_ = cfgStore.Update(func(c *store.Config) { c.Language = "en-US" })
+	i18n.Set("en-US")
+
 	frecency := search.NewFrecencyTracker(filepath.Join(tmp, "frecency.json"))
 	clipStore := store.NewClipboardStore(filepath.Join(tmp, "clipboard"), 50)
 	noteStore := store.NewNotesStore(filepath.Join(tmp, "notes.json"))
@@ -32,16 +37,25 @@ func buildTestRegistry(t *testing.T) (*store.ConfigStore, *store.ClipboardStore,
 	return cfgStore, clipStore, reg
 }
 
-func TestMainPanelInstantCalcAndInlineToolDetach(t *testing.T) {
+func assertZeroUntracked(t *testing.T, label string, tt *ui.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("%s had untracked signal reads: %v", label, u)
+	}
+}
+
+func TestCollapsedStartupAltSpaceCloseAndDragHandle(t *testing.T) {
 	_, clipStore, reg := buildTestRegistry(t)
 	clipStore.AddText("hello from clipboard history")
 
 	var copied string
 	var lastHeight int
+	var hideCount int
 	var detachedSess core.ToolSession
 	var detachedSub *ui.Signal[string]
 
 	panel := NewPanelController(reg, PanelCallbacks{
+		OnHide:         func() { hideCount++ },
 		OnResizeHeight: func(h int) { lastHeight = h },
 		OnCopyText:     func(txt string) { copied = txt },
 		OnDetachSession: func(sess core.ToolSession, sub *ui.Signal[string], _ *ui.Signal[string]) {
@@ -51,54 +65,96 @@ func TestMainPanelInstantCalcAndInlineToolDetach(t *testing.T) {
 	})
 
 	tt := ui.NewTester(panel.View, 720, 560)
+	panel.PrepareSummon(core.Payload{})
+	tt.Advance(0)
 
-	// 1. Type a math expression in Omni-Bar -> verify instant result row & Enter copy
+	// 1. Empty input MUST stay collapsed at single-line PanelCompactHeight (56 DIPs) with 0 expanded rows!
+	if lastHeight != PanelCompactHeight {
+		t.Fatalf("expected collapsed single-line height %d on empty summon, got %d", PanelCompactHeight, lastHeight)
+	}
+	if len(panel.candidates.Peek()) != 0 {
+		t.Fatalf("expected 0 candidates when input is empty, got %d", len(panel.candidates.Peek()))
+	}
+
+	// 2. Pressing Alt+Space while the panel is open and search TextInput is focused MUST close immediately!
+	tt.Key(ui.Alt, ui.KeySpace)
+	tt.Advance(0)
+	if hideCount != 1 {
+		t.Fatalf("expected Alt+Space while open to invoke OnHide (hideCount=1), got %d", hideCount)
+	}
+	if panel.Query.Peek() != "" {
+		t.Fatalf("expected Alt+Space not to insert space into query, got %q", panel.Query.Peek())
+	}
+
+	// 3. Dragging the leading Bolt grip area moves the window (WindowDrags() == 1) while keeping input focus!
+	tt.Drag(ui.Point{X: 24, Y: 28}, ui.Point{X: 120, Y: 80})
+	if tt.WindowDrags() < 1 {
+		t.Fatalf("expected dragging Omni-Bar grip to start a window drag, got WindowDrags=%d", tt.WindowDrags())
+	}
+
+	// 4. Down arrow unfolds pinned quick tools; Escape collapses back to 56 DIPs!
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(0)
+	if lastHeight <= PanelCompactHeight || len(panel.candidates.Peek()) == 0 {
+		t.Fatalf("expected Down arrow on empty query to unfold quick tools, height=%d", lastHeight)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(0)
+	if lastHeight != PanelCompactHeight {
+		t.Fatalf("expected Escape to collapse back to %d DIPs, got %d", PanelCompactHeight, lastHeight)
+	}
+
+	// 5. Type math expression -> instant answer & Enter copy
 	panel.Query.Set("128 * 8")
 	tt.Advance(0)
 	if !tt.HasText("= 1024") {
 		t.Fatalf("expected instant calc result '= 1024' in panel texts: %v", tt.Texts())
-	}
-	if lastHeight <= PanelCompactHeight {
-		t.Fatalf("expected panel height to expand from compact (%d), got %d", PanelCompactHeight, lastHeight)
 	}
 	tt.Key(0, ui.KeyEnter)
 	if copied != "1024" {
 		t.Fatalf("expected pressing Enter to copy '1024', got %q", copied)
 	}
 
-	// 2. Search Clipboard History using Mandarin Pinyin initials "jtb" ("剪贴板")
+	// 6. Search Clipboard History using Mandarin Pinyin initials "jtb" ("剪贴板")
 	panel.Query.Set("jtb")
 	tt.Advance(0)
 	if !tt.HasText("Clipboard History") {
 		t.Fatalf("expected Pinyin initials 'jtb' to match Clipboard History, texts: %v", tt.Texts())
 	}
 	tt.Key(0, ui.KeyEnter)
+	tt.Advance(0)
 	if panel.ActiveSession.Peek() == nil || panel.ActiveSession.Peek().FeatureCode() != "clipboard.history" {
 		t.Fatalf("expected inline session 'clipboard.history' to mount")
 	}
-	if lastHeight < 500 {
-		t.Fatalf("expected inline tool height >= 500 DIPs, got %d", lastHeight)
+
+	// Pressing Alt+Space while inside an inline tool session ALSO hides the panel cleanly!
+	prevHide := hideCount
+	tt.Key(ui.Alt, ui.KeySpace)
+	if hideCount != prevHide+1 {
+		t.Fatalf("expected Alt+Space inside inline session to close panel")
 	}
 
-	// 3. Type into SubInput, then Detach into standalone window host and verify state preservation
+	// 7. Detach active session with preserved SubInput
 	panel.SubInput.Set("clipboard")
 	panel.DetachActive()
+	tt.Advance(0)
 	if panel.ActiveSession.Peek() != nil {
 		t.Fatalf("expected inline session to clear after DetachActive")
 	}
 	if detachedSess == nil || detachedSub == nil || detachedSub.Peek() != "clipboard" {
 		t.Fatalf("expected detached session & preserved SubInput 'clipboard', got sess=%v sub=%v", detachedSess, detachedSub)
 	}
+	assertZeroUntracked(t, "MainPanel", tt)
 
-	// Mount DetachedHost in headless tester to verify clean rendering
 	dHost := NewDetachedHost(detachedSess, detachedSub, nil, nil, nil)
 	dTester := ui.NewTester(dHost.View, 860, 600)
 	if !dTester.HasText("Clipboard History") {
 		t.Fatalf("expected DetachedHost to render Clipboard History header, got %v", dTester.Texts())
 	}
+	assertZeroUntracked(t, "DetachedHost", dTester)
 }
 
-func TestAllBuiltinInlineSessionsRenderCleanly(t *testing.T) {
+func TestAllBuiltinInlineSessionsRenderWithZeroUntrackedReads(t *testing.T) {
 	_, _, reg := buildTestRegistry(t)
 	panel := NewPanelController(reg, PanelCallbacks{})
 	tt := ui.NewTester(panel.View, 720, 580)
@@ -131,9 +187,10 @@ func TestAllBuiltinInlineSessionsRenderCleanly(t *testing.T) {
 			if panel.ActiveSession.Peek() == nil {
 				t.Fatalf("ActiveSession nil after mounting %q", f.code)
 			}
-			// Verify Escape exits cleanly back to Root Search Mode
+			assertZeroUntracked(t, "InlineTool:"+f.code, tt)
 			panel.SubInput.Set("")
 			tt.Key(0, ui.KeyEscape)
+			tt.Advance(0)
 			if panel.ActiveSession.Peek() != nil {
 				t.Fatalf("expected Escape on empty SubInput to exit %q", f.code)
 			}
@@ -141,10 +198,10 @@ func TestAllBuiltinInlineSessionsRenderCleanly(t *testing.T) {
 	}
 }
 
-func TestSuperPanelAndSettingsViews(t *testing.T) {
+func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 	cfgStore, _, reg := buildTestRegistry(t)
 
-	// 1. Super Panel with JSON payload
+	// 1. Super Panel
 	var openedFeature string
 	sp := NewSuperPanelController(reg, nil, nil, func(code string, _ core.Payload) {
 		openedFeature = code
@@ -155,19 +212,105 @@ func TestSuperPanelAndSettingsViews(t *testing.T) {
 	if !spTester.HasText("JSON Formatter & Inspector") {
 		t.Fatalf("expected Super Panel to surface JSON Formatter for JSON payload, got %v", spTester.Texts())
 	}
+	assertZeroUntracked(t, "SuperPanel", spTester)
 	spTester.Key(0, ui.Key1)
 	if openedFeature != "codec.json" {
 		t.Fatalf("expected pressing '1' in Super Panel to open 'codec.json', got %q", openedFeature)
 	}
 
-	// 2. Settings Center navigation across all tabs
-	sc := NewSettingsController(cfgStore, reg, SettingsHooks{})
-	setTester := ui.NewTester(sc.View, 880, 600)
-	for _, sec := range []string{"shortcuts", "tools", "bangs", "about", "general"} {
-		sc.section.Set(sec)
+	// 2. Settings Center: actually CLICK switches and chips to prove every control toggles ConfigStore!
+	var repositionCalls int
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		RepositionPanel: func() { repositionCalls++ },
+	})
+	setTester := ui.NewTester(sc.View, 940, 860)
+
+	mustClick := func(target string) {
+		t.Helper()
+		if err := setTester.Click(target); err != nil {
+			t.Fatalf("Click(%q) failed: %v", target, err)
+		}
 		setTester.Advance(0)
 	}
-	if !setTester.HasText("General & Appearance") {
-		t.Fatalf("expected Settings general section to render, got %v", setTester.Texts())
+
+	// Click Gaussian Blur switch (starts true -> false -> true)
+	if !cfgStore.Get().GaussianBlur {
+		t.Fatalf("expected initial GaussianBlur=true")
 	}
+	mustClick("Gaussian Blur")
+	if cfgStore.Get().GaussianBlur {
+		t.Fatalf("clicking 'Gaussian Blur' switch failed to toggle GaussianBlur to false!")
+	}
+	mustClick("Gaussian Blur")
+	if !cfgStore.Get().GaussianBlur {
+		t.Fatalf("second click on 'Gaussian Blur' switch failed to toggle GaussianBlur back to true!")
+	}
+
+	// Click Silent Startup switch (starts false -> true)
+	mustClick("Silent Startup")
+	if !cfgStore.Get().SilentStartup {
+		t.Fatalf("clicking 'Silent Startup' switch failed to toggle SilentStartup to true!")
+	}
+
+	// Click Hide on Blur switch (starts true -> false)
+	mustClick("Hide on Blur")
+	if cfgStore.Get().HideOnBlur {
+		t.Fatalf("clicking 'Hide on Blur' switch failed to toggle HideOnBlur to false!")
+	}
+
+	// Click Summon Position preset chip ("Screen Center")
+	mustClick("Screen Center")
+	if cfgStore.Get().PanelPositionMode != store.PositionCenter || repositionCalls == 0 {
+		t.Fatalf("expected clicking 'Screen Center' chip to set PanelPositionMode=%q, got %q (repositionCalls=%d)",
+			store.PositionCenter, cfgStore.Get().PanelPositionMode, repositionCalls)
+	}
+
+	// Click `nothing/theme` preset chip ("Tokyo Night") & adjust opacity to 25%
+	mustClick("Tokyo Night")
+	sc.opacityPct.Set(25)
+	setTester.Advance(0)
+	if cfgStore.Get().ThemeScheme != "Tokyo Night" || uikit.OpacitySignal.Peek() != 0.25 {
+		t.Fatalf("expected Tokyo Night scheme & 0.25 opacity, got scheme=%q opacity=%v",
+			cfgStore.Get().ThemeScheme, uikit.OpacitySignal.Peek())
+	}
+
+	// Switch across all 5 sidebar pages & click a built-in tool's Enable switch on "tools" page
+	pages := []struct {
+		navLabel string
+		expected string
+	}{
+		{"Global Shortcuts", "Core Summon / Close Hotkeys"},
+		{"Built-in Tools", "Built-in Tools & Custom Keyword Aliases"},
+		{"Web Search Bangs", "Add Custom Web Bang"},
+		{"Index & About", "Keyboard Shortcuts Cheat Sheet:"},
+		{"General & Appearance", "Window Background Opacity"},
+	}
+	for _, pg := range pages {
+		mustClick(pg.navLabel)
+		if !setTester.HasText(pg.expected) {
+			t.Fatalf("clicking sidebar nav %q did NOT render expected text %q; got %v", pg.navLabel, pg.expected, setTester.Texts())
+		}
+		assertZeroUntracked(t, "Settings:"+pg.navLabel, setTester)
+	}
+
+	// Navigate to Built-in Tools and click "Enable codec.json" switch
+	mustClick("Built-in Tools")
+	sc.toolFilter.Set("JSON Formatter")
+	setTester.Advance(0)
+	mustClick("Enable codec.json")
+	if !cfgStore.Get().DisabledFeatures["codec.json"] {
+		t.Fatalf("clicking 'Enable codec.json' switch failed to disable codec.json in ConfigStore!")
+	}
+	mustClick("Enable codec.json")
+	if cfgStore.Get().DisabledFeatures["codec.json"] {
+		t.Fatalf("clicking 'Enable codec.json' switch again failed to re-enable codec.json!")
+	}
+
+	// Switch to Simplified Chinese via "简体中文" chip
+	mustClick("General & Appearance")
+	mustClick("简体中文")
+	if !setTester.HasText("常规与外观") || cfgStore.Get().Language != "zh-CN" {
+		t.Fatalf("clicking '简体中文' chip failed to switch Settings to Chinese, got %v", setTester.Texts())
+	}
+	assertZeroUntracked(t, "Settings:zh-CN", setTester)
 }

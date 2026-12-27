@@ -13,11 +13,13 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
 // EvalResult holds the formatted answer and secondary representations of a calculation.
 type EvalResult struct {
+	ID        string
 	Input     string
 	Primary   string
 	Secondary string
@@ -25,9 +27,12 @@ type EvalResult struct {
 	IntVal    int64
 }
 
-var reUnitConv = regexp.MustCompile(`(?i)^\s*=?([+-]?\d+(?:\.\d+)?)\s*([a-z°]+)\s+(?:to|in|->)\s+([a-z°]+)\s*$`)
+var (
+	reUnitConv  = regexp.MustCompile(`(?i)^\s*=?([+-]?\d+(?:\.\d+)?)\s*([a-z°]+)\s+(?:to|in|->)\s+([a-z°]+)\s*$`)
+	rePercentOf = regexp.MustCompile(`(?i)^\s*=?([+-]?\d+(?:\.\d+)?)\s*%\s+of\s+([+-]?\d+(?:\.\d+)?)\s*$`)
+)
 
-// Evaluate parses and evaluates arithmetic, scientific, programmer bitwise/base, or unit expressions.
+// Evaluate parses and evaluates arithmetic, scientific, programmer bitwise/base, percentage, or unit expressions.
 func Evaluate(expr string) (EvalResult, bool) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
@@ -36,6 +41,20 @@ func Evaluate(expr string) (EvalResult, bool) {
 	if res, ok := evaluateUnitConversion(trimmed); ok {
 		return res, true
 	}
+	if m := rePercentOf.FindStringSubmatch(trimmed); len(m) == 3 {
+		pct, e1 := strconv.ParseFloat(m[1], 64)
+		base, e2 := strconv.ParseFloat(m[2], 64)
+		if e1 == nil && e2 == nil {
+			val := (pct / 100.0) * base
+			pStr := formatFloat(val)
+			return EvalResult{
+				ID:        trimmed + "=" + pStr,
+				Input:     trimmed,
+				Primary:   pStr,
+				Secondary: fmt.Sprintf("%s%% × %s = %s", m[1], m[2], pStr),
+			}, true
+		}
+	}
 
 	forced := strings.HasPrefix(trimmed, "=")
 	clean := strings.TrimSpace(strings.TrimPrefix(trimmed, "="))
@@ -43,13 +62,15 @@ func Evaluate(expr string) (EvalResult, bool) {
 		return EvalResult{}, false
 	}
 
-	// Require an operator, base literal, or function call unless explicitly prefixed with "=".
 	isBaseLiteral := hasBasePrefix(clean)
 	if !forced && !isBaseLiteral && !hasMathOperatorOrCall(clean) {
 		return EvalResult{}, false
 	}
 
-	p := &exprParser{src: clean}
+	// Normalize inline "xor" keyword to bitwise xor operator
+	normalized := normalizeBitwiseKeywords(clean)
+
+	p := &exprParser{src: normalized}
 	val, usedHexOrBitwise, err := p.parse()
 	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
 		return EvalResult{}, false
@@ -62,7 +83,7 @@ func Evaluate(expr string) (EvalResult, bool) {
 	if math.Abs(val) <= 9e15 && math.Trunc(val) == val {
 		isInt = true
 		intVal = int64(val)
-		if usedHexOrBitwise || isBaseLiteral || intVal >= 16 {
+		if usedHexOrBitwise || isBaseLiteral || forced || intVal >= 16 {
 			secondaryParts = append(secondaryParts,
 				fmt.Sprintf("HEX 0x%X", uint64(intVal)),
 				fmt.Sprintf("OCT 0o%o", uint64(intVal)),
@@ -72,12 +93,13 @@ func Evaluate(expr string) (EvalResult, bool) {
 			}
 		}
 	}
-	secondary := "Press Enter to copy result"
+	secondary := i18n.T("按 Enter 复制计算结果", "Press Enter to copy result")
 	if len(secondaryParts) > 0 {
 		secondary = strings.Join(secondaryParts, "  ·  ")
 	}
 
 	return EvalResult{
+		ID:        clean + "=" + primary,
 		Input:     clean,
 		Primary:   primary,
 		Secondary: secondary,
@@ -86,14 +108,20 @@ func Evaluate(expr string) (EvalResult, bool) {
 	}, true
 }
 
+func normalizeBitwiseKeywords(s string) string {
+	return regexp.MustCompile(`(?i)\bxor\b`).ReplaceAllString(s, "⊕")
+}
+
 func hasBasePrefix(s string) bool {
 	lower := strings.ToLower(s)
 	return strings.HasPrefix(lower, "0x") || strings.HasPrefix(lower, "0b") || strings.HasPrefix(lower, "0o")
 }
 
 func hasMathOperatorOrCall(s string) bool {
+	if regexp.MustCompile(`(?i)\bxor\b`).MatchString(s) {
+		return true
+	}
 	if strings.ContainsAny(s, "+-*/%^()&|<>~") {
-		// Reject pure negative number "-42" or date-like "2026-12-27"
 		if _, err := strconv.ParseFloat(s, 64); err == nil {
 			return false
 		}
@@ -109,27 +137,23 @@ func hasMathOperatorOrCall(s string) bool {
 
 type unitSpec struct {
 	category string
-	factor   float64 // multiplier to base unit in category
+	factor   float64
 	display  string
 }
 
 var unitTable = map[string]unitSpec{
-	// Data bytes (base: byte)
 	"b": {category: "data", factor: 1, display: "B"},
 	"kb": {category: "data", factor: 1e3, display: "KB"}, "mb": {category: "data", factor: 1e6, display: "MB"},
 	"gb": {category: "data", factor: 1e9, display: "GB"}, "tb": {category: "data", factor: 1e12, display: "TB"},
 	"kib": {category: "data", factor: 1024, display: "KiB"}, "mib": {category: "data", factor: 1024 * 1024, display: "MiB"},
 	"gib": {category: "data", factor: 1024 * 1024 * 1024, display: "GiB"}, "tib": {category: "data", factor: 1099511627776, display: "TiB"},
-	// Length (base: meter)
 	"mm": {category: "len", factor: 0.001, display: "mm"}, "cm": {category: "len", factor: 0.01, display: "cm"},
 	"m": {category: "len", factor: 1, display: "m"}, "km": {category: "len", factor: 1000, display: "km"},
 	"in": {category: "len", factor: 0.0254, display: "in"}, "ft": {category: "len", factor: 0.3048, display: "ft"},
 	"yd": {category: "len", factor: 0.9144, display: "yd"}, "mi": {category: "len", factor: 1609.344, display: "mi"},
-	// Mass (base: gram)
 	"mg": {category: "mass", factor: 0.001, display: "mg"}, "g": {category: "mass", factor: 1, display: "g"},
 	"kg": {category: "mass", factor: 1000, display: "kg"}, "oz": {category: "mass", factor: 28.349523125, display: "oz"},
 	"lb": {category: "mass", factor: 453.59237, display: "lb"},
-	// Time (base: second)
 	"ms": {category: "time", factor: 0.001, display: "ms"}, "s": {category: "time", factor: 1, display: "s"},
 	"sec": {category: "time", factor: 1, display: "s"}, "min": {category: "time", factor: 60, display: "min"},
 	"h": {category: "time", factor: 3600, display: "h"}, "hr": {category: "time", factor: 3600, display: "h"},
@@ -148,14 +172,14 @@ func evaluateUnitConversion(expr string) (EvalResult, bool) {
 	fromKey := strings.TrimPrefix(strings.ToLower(m[2]), "°")
 	toKey := strings.TrimPrefix(strings.ToLower(m[3]), "°")
 
-	// Temperature special case
 	if isTempUnit(fromKey) && isTempUnit(toKey) {
 		out, unitLabel := convertTemp(val, fromKey, toKey)
 		formatted := formatFloat(out) + " " + unitLabel
 		return EvalResult{
+			ID:        expr + "=" + formatted,
 			Input:     expr,
 			Primary:   formatted,
-			Secondary: fmt.Sprintf("Temperature conversion (%s → %s)", strings.ToUpper(fromKey), strings.ToUpper(toKey)),
+			Secondary: fmt.Sprintf("%s °%s = %s", formatFloat(val), strings.ToUpper(fromKey), formatted),
 		}, true
 	}
 
@@ -167,15 +191,14 @@ func evaluateUnitConversion(expr string) (EvalResult, bool) {
 	converted := val * uFrom.factor / uTo.factor
 	formatted := formatFloat(converted) + " " + uTo.display
 	return EvalResult{
+		ID:        expr + "=" + formatted,
 		Input:     expr,
 		Primary:   formatted,
 		Secondary: fmt.Sprintf("%s %s = %s", formatFloat(val), uFrom.display, formatted),
 	}, true
 }
 
-func isTempUnit(u string) bool {
-	return u == "c" || u == "f" || u == "k"
-}
+func isTempUnit(u string) bool { return u == "c" || u == "f" || u == "k" }
 
 func convertTemp(v float64, from, to string) (float64, string) {
 	var celsius float64
@@ -224,7 +247,7 @@ func (p *exprParser) skipSpaces() {
 }
 
 func (p *exprParser) parseBitOr() (float64, error) {
-	left, err := p.parseBitAnd()
+	left, err := p.parseBitXor()
 	if err != nil {
 		return 0, err
 	}
@@ -233,11 +256,33 @@ func (p *exprParser) parseBitOr() (float64, error) {
 		if p.pos < len(p.src) && p.src[p.pos] == '|' {
 			p.pos++
 			p.bitwise = true
-			right, err := p.parseBitAnd()
+			right, err := p.parseBitXor()
 			if err != nil {
 				return 0, err
 			}
 			left = float64(int64(left) | int64(right))
+			continue
+		}
+		return left, nil
+	}
+}
+
+func (p *exprParser) parseBitXor() (float64, error) {
+	left, err := p.parseBitAnd()
+	if err != nil {
+		return 0, err
+	}
+	const xorSym = "⊕"
+	for {
+		p.skipSpaces()
+		if strings.HasPrefix(p.src[p.pos:], xorSym) {
+			p.pos += len(xorSym)
+			p.bitwise = true
+			right, err := p.parseBitAnd()
+			if err != nil {
+				return 0, err
+			}
+			left = float64(int64(left) ^ int64(right))
 			continue
 		}
 		return left, nil
@@ -317,9 +362,13 @@ func (p *exprParser) parseAddSub() (float64, error) {
 			return left, nil
 		}
 		p.pos++
-		right, err := p.parseMulDiv()
+		right, isPct, err := p.parseMulDivWithPercentFlag()
 		if err != nil {
 			return 0, err
+		}
+		// Support "200 + 15%" -> 200 * 1.15
+		if isPct {
+			right = left * right
 		}
 		if ch == '+' {
 			left += right
@@ -330,74 +379,80 @@ func (p *exprParser) parseAddSub() (float64, error) {
 }
 
 func (p *exprParser) parseMulDiv() (float64, error) {
-	left, err := p.parsePower()
+	v, _, err := p.parseMulDivWithPercentFlag()
+	return v, err
+}
+
+func (p *exprParser) parseMulDivWithPercentFlag() (float64, bool, error) {
+	left, isPct, err := p.parsePower()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	for {
 		p.skipSpaces()
 		if p.pos >= len(p.src) {
-			return left, nil
+			return left, isPct, nil
 		}
 		if p.pos+1 < len(p.src) && p.src[p.pos:p.pos+2] == "**" {
 			break
 		}
 		ch := p.src[p.pos]
 		if ch != '*' && ch != '/' && ch != '%' {
-			return left, nil
+			return left, isPct, nil
 		}
 		p.pos++
-		right, err := p.parsePower()
+		isPct = false
+		right, _, err := p.parsePower()
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		switch ch {
 		case '*':
 			left *= right
 		case '/':
 			if right == 0 {
-				return 0, errors.New("division by zero")
+				return 0, false, errors.New("division by zero")
 			}
 			left /= right
 		case '%':
 			if right == 0 {
-				return 0, errors.New("modulo by zero")
+				return 0, false, errors.New("modulo by zero")
 			}
 			left = math.Mod(left, right)
 		}
 	}
-	return left, nil
+	return left, isPct, nil
 }
 
-func (p *exprParser) parsePower() (float64, error) {
-	base, err := p.parseUnary()
+func (p *exprParser) parsePower() (float64, bool, error) {
+	base, isPct, err := p.parseUnary()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	p.skipSpaces()
 	if p.pos+1 < len(p.src) && p.src[p.pos:p.pos+2] == "**" {
 		p.pos += 2
-		exp, err := p.parsePower()
+		exp, _, err := p.parsePower()
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		return math.Pow(base, exp), nil
+		return math.Pow(base, exp), false, nil
 	}
 	if p.pos < len(p.src) && p.src[p.pos] == '^' {
 		p.pos++
-		exp, err := p.parsePower()
+		exp, _, err := p.parsePower()
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		return math.Pow(base, exp), nil
+		return math.Pow(base, exp), false, nil
 	}
-	return base, nil
+	return base, isPct, nil
 }
 
-func (p *exprParser) parseUnary() (float64, error) {
+func (p *exprParser) parseUnary() (float64, bool, error) {
 	p.skipSpaces()
 	if p.pos >= len(p.src) {
-		return 0, errors.New("unexpected end")
+		return 0, false, errors.New("unexpected end")
 	}
 	switch p.src[p.pos] {
 	case '+':
@@ -405,37 +460,36 @@ func (p *exprParser) parseUnary() (float64, error) {
 		return p.parseUnary()
 	case '-':
 		p.pos++
-		v, err := p.parseUnary()
-		return -v, err
+		v, pct, err := p.parseUnary()
+		return -v, pct, err
 	case '~':
 		p.pos++
 		p.bitwise = true
-		v, err := p.parseUnary()
-		return float64(^int64(v)), err
+		v, _, err := p.parseUnary()
+		return float64(^int64(v)), false, err
 	}
 	return p.parsePrimary()
 }
 
-func (p *exprParser) parsePrimary() (float64, error) {
+func (p *exprParser) parsePrimary() (float64, bool, error) {
 	p.skipSpaces()
 	if p.pos >= len(p.src) {
-		return 0, errors.New("unexpected end")
+		return 0, false, errors.New("unexpected end")
 	}
 	if p.src[p.pos] == '(' {
 		p.pos++
 		v, err := p.parseBitOr()
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		p.skipSpaces()
 		if p.pos >= len(p.src) || p.src[p.pos] != ')' {
-			return 0, errors.New("missing closing parenthesis")
+			return 0, false, errors.New("missing closing parenthesis")
 		}
 		p.pos++
-		return v, nil
+		return v, false, nil
 	}
 
-	// Base literals: 0x..., 0b..., 0o...
 	if p.pos+2 <= len(p.src) && p.src[p.pos] == '0' {
 		prefix := strings.ToLower(p.src[p.pos : p.pos+2])
 		if prefix == "0x" || prefix == "0b" || prefix == "0o" {
@@ -447,7 +501,7 @@ func (p *exprParser) parsePrimary() (float64, error) {
 			}
 			raw := strings.ReplaceAll(p.src[start:end], "_", "")
 			if raw == "" {
-				return 0, errors.New("empty base literal")
+				return 0, false, errors.New("empty base literal")
 			}
 			base := 16
 			if prefix == "0b" {
@@ -457,14 +511,13 @@ func (p *exprParser) parsePrimary() (float64, error) {
 			}
 			iv, err := strconv.ParseInt(raw, base, 64)
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			p.pos = end
-			return float64(iv), nil
+			return float64(iv), false, nil
 		}
 	}
 
-	// Number literal
 	if unicode.IsDigit(rune(p.src[p.pos])) || p.src[p.pos] == '.' {
 		start := p.pos
 		for p.pos < len(p.src) && (unicode.IsDigit(rune(p.src[p.pos])) || p.src[p.pos] == '.' || p.src[p.pos] == '_') {
@@ -482,23 +535,23 @@ func (p *exprParser) parsePrimary() (float64, error) {
 		numStr := strings.ReplaceAll(p.src[start:p.pos], "_", "")
 		v, err := strconv.ParseFloat(numStr, 64)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		// Trailing % turns 5% into 0.05 when not followed by another digit
+		isPct := false
 		if p.pos < len(p.src) && p.src[p.pos] == '%' {
 			nextIdx := p.pos + 1
 			for nextIdx < len(p.src) && p.src[nextIdx] == ' ' {
 				nextIdx++
 			}
-			if nextIdx >= len(p.src) || !unicode.IsDigit(rune(p.src[nextIdx])) {
+			if nextIdx >= len(p.src) || (!unicode.IsDigit(rune(p.src[nextIdx])) && p.src[nextIdx] != '(') {
 				p.pos++
 				v /= 100.0
+				isPct = true
 			}
 		}
-		return v, nil
+		return v, isPct, nil
 	}
 
-	// Identifier (constant or function call)
 	if unicode.IsLetter(rune(p.src[p.pos])) {
 		start := p.pos
 		for p.pos < len(p.src) && (unicode.IsLetter(rune(p.src[p.pos])) || unicode.IsDigit(rune(p.src[p.pos]))) {
@@ -514,7 +567,7 @@ func (p *exprParser) parsePrimary() (float64, error) {
 				for {
 					arg, err := p.parseBitOr()
 					if err != nil {
-						return 0, err
+						return 0, false, err
 					}
 					args = append(args, arg)
 					p.skipSpaces()
@@ -526,22 +579,23 @@ func (p *exprParser) parsePrimary() (float64, error) {
 				}
 			}
 			if p.pos >= len(p.src) || p.src[p.pos] != ')' {
-				return 0, errors.New("missing closing parenthesis in call")
+				return 0, false, errors.New("missing closing parenthesis in call")
 			}
 			p.pos++
-			return evalFunc(ident, args)
+			val, err := evalFunc(ident, args)
+			return val, false, err
 		}
 		switch ident {
 		case "pi":
-			return math.Pi, nil
+			return math.Pi, false, nil
 		case "e":
-			return math.E, nil
+			return math.E, false, nil
 		default:
-			return 0, errors.New("unknown symbol")
+			return 0, false, errors.New("unknown symbol")
 		}
 	}
 
-	return 0, errors.New("unexpected token")
+	return 0, false, errors.New("unexpected token")
 }
 
 func evalFunc(name string, args []float64) (float64, error) {
@@ -602,7 +656,7 @@ func formatFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', 12, 64)
 }
 
-// --- Provider & Interactive Calculator Workbench ---
+// --- Provider & Reactive Calculator Workbench ---
 
 // Provider exposes both instant inline calculation and an interactive calculator tape workbench.
 type Provider struct {
@@ -610,22 +664,24 @@ type Provider struct {
 }
 
 // NewProvider constructs the calculator provider.
-func NewProvider() *Provider {
-	return &Provider{}
-}
+func NewProvider() *Provider { return &Provider{} }
 
 // Manifest returns the built-in manifest for calculator & unit conversion.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
-		ID:          "calc",
-		Name:        "Smart Calculator",
-		Description: "Instant math, bitwise/hex programmer evaluation, and unit converter",
-		Icon:        uikit.IconCalc,
+		ID:            "calc",
+		Name:          "Smart Calculator",
+		NameZH:        "智能计算与单位换算",
+		Description:   "Instant math, bitwise/hex programmer evaluation, and unit converter",
+		DescriptionZH: "即时数学表达式、程序员十六进制/位运算与数据/温度/物理单位换算",
+		Icon:          uikit.IconCalc,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "calc.pad",
 				Title:      "Calculator & Base Workbench",
+				TitleZH:    "科学计算与进制换算工作台",
 				Subtitle:   "Interactive math tape, programmer hex/bin/oct inspector, and unit converter",
+				SubtitleZH: "交互式计算历史纸带、十/十六/八/二进制同步透视与单位换算",
 				Keywords:   []string{"calc", "calculator", "math", "hex", "binary", "unit", "计算器", "换算", "进制"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
@@ -644,6 +700,10 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 	if !ok {
 		return nil
 	}
+	badge := "Instant Calc"
+	if i18n.PeekZH() {
+		badge = "即时计算"
+	}
 	return []core.Candidate{
 		{
 			ID:          "calc:instant",
@@ -651,34 +711,43 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 			ToolID:      "calc",
 			Title:       "= " + res.Primary,
 			Subtitle:    res.Secondary,
-			Badge:       "Instant Calc",
-			Score:       1250, // Always floats to row 0 when valid
+			Badge:       badge,
+			Score:       1250,
 			Icon:        uikit.IconCalc,
 			Mode:        core.ModeInstantAction,
 			Activate: func(host core.HostContext) {
 				p.recordHistory(res)
 				host.CopyText(res.Primary)
-				host.Toast("Copied " + res.Primary)
+				host.Toast(i18n.T("已复制结果 ", "Copied ") + res.Primary)
 				host.HideLauncher()
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
 				items := []core.ActionItem{
 					{
 						ID:    "copy-val",
-						Title: "Copy Result (" + res.Primary + ")",
+						Title: i18n.T("复制结果 (", "Copy Result (") + res.Primary + ")",
 						Run: func() {
 							p.recordHistory(res)
 							host.CopyText(res.Primary)
-							host.Toast("Copied " + res.Primary)
+							host.Toast(i18n.T("已复制 ", "Copied ") + res.Primary)
 						},
 					},
 					{
 						ID:    "copy-expr",
-						Title: "Copy Expression = Result",
+						Title: i18n.T("复制完整算式与结果", "Copy Expression = Result"),
 						Run: func() {
 							text := res.Input + " = " + res.Primary
 							host.CopyText(text)
-							host.Toast("Copied " + text)
+							host.Toast(i18n.T("已复制 ", "Copied ") + text)
+						},
+					},
+					{
+						ID:    "open-pad",
+						Title: i18n.T("在计算工作台中打开", "Open in Calculator Workbench"),
+						Run: func() {
+							if host.OpenFeature != nil {
+								host.OpenFeature("calc.pad", core.InspectText(res.Input))
+							}
 						},
 					},
 				}
@@ -686,10 +755,10 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 					hexStr := fmt.Sprintf("0x%X", uint64(res.IntVal))
 					items = append(items, core.ActionItem{
 						ID:    "copy-hex",
-						Title: "Copy Hexadecimal (" + hexStr + ")",
+						Title: i18n.T("复制十六进制 (", "Copy Hexadecimal (") + hexStr + ")",
 						Run: func() {
 							host.CopyText(hexStr)
-							host.Toast("Copied " + hexStr)
+							host.Toast(i18n.T("已复制 ", "Copied ") + hexStr)
 						},
 					})
 				}
@@ -700,6 +769,7 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 }
 
 func (p *Provider) recordHistory(r EvalResult) {
+	p.history = slices.DeleteFunc(p.history, func(x EvalResult) bool { return x.Input == r.Input })
 	p.history = slices.Insert(p.history, 0, r)
 	if len(p.history) > 30 {
 		p.history = p.history[:30]
@@ -709,12 +779,12 @@ func (p *Provider) recordHistory(r EvalResult) {
 // ExecuteInstant is unused as instant results use DynamicCandidates.
 func (p *Provider) ExecuteInstant(string, string, core.Payload, core.HostContext) bool { return false }
 
-// OpenSession opens the interactive calculator & programmer base session.
+// OpenSession opens the reactive calculator & programmer base session.
 func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	initExpr := strings.TrimSpace(ctx.Payload.Text)
 	if initExpr == "" {
 		initExpr = strings.TrimSpace(ctx.Query)
-		if strings.EqualFold(initExpr, "calc") || strings.EqualFold(initExpr, "calculator") {
+		if strings.EqualFold(initExpr, "calc") || strings.EqualFold(initExpr, "calculator") || initExpr == "计算器" {
 			initExpr = ""
 		}
 	}
@@ -724,7 +794,10 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		tape:     ui.NewSignalFunc(slices.Clone(p.history), nil),
 	}
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set("Type expression (e.g. (128+64)*3, 0xff << 4, 4096 mib to gib) and press Enter…")
+		ctx.SubPlaceholder.Set(i18n.T(
+			"输入表达式（如 (128+64)*3、0xff << 4、20% of 450、4096 mib to gib）回车保存…",
+			"Type expression (e.g. (128+64)*3, 0xff << 4, 4096 mib to gib) and press Enter…",
+		))
 	}
 	if ctx.SubInput != nil && initExpr != "" {
 		if _, ok := Evaluate(initExpr); ok {
@@ -740,12 +813,12 @@ type calcSession struct {
 	tape     *ui.Signal[[]EvalResult]
 }
 
-func (cs *calcSession) ManifestID() string      { return "calc" }
-func (cs *calcSession) FeatureCode() string     { return "calc.pad" }
-func (cs *calcSession) Title() string           { return "Calculator" }
-func (cs *calcSession) Icon() *ui.SVG           { return uikit.IconCalc }
-func (cs *calcSession) PreferredHeight() int    { return 480 }
-func (cs *calcSession) Close()                  {}
+func (cs *calcSession) ManifestID() string   { return "calc" }
+func (cs *calcSession) FeatureCode() string  { return "calc.pad" }
+func (cs *calcSession) Title() string        { return i18n.T("计算器", "Calculator") }
+func (cs *calcSession) Icon() *ui.SVG        { return uikit.IconCalc }
+func (cs *calcSession) PreferredHeight() int { return 480 }
+func (cs *calcSession) Close()               {}
 
 func (cs *calcSession) commitCurrent() {
 	if cs.ctx.SubInput == nil {
@@ -754,19 +827,14 @@ func (cs *calcSession) commitCurrent() {
 	if res, ok := Evaluate(cs.ctx.SubInput.Peek()); ok {
 		cs.provider.recordHistory(res)
 		cs.tape.Set(slices.Clone(cs.provider.history))
-		if cs.ctx.CopyText != nil {
-			cs.ctx.CopyText(res.Primary)
-		}
-		if cs.ctx.Toast != nil {
-			cs.ctx.Toast("Copied " + res.Primary)
-		}
+		cs.copyWithToast(res.Primary)
 	}
 }
 
 func (cs *calcSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
-		{ID: "eval-copy", Title: "Evaluate & Copy Result", Shortcut: "Enter", Run: cs.commitCurrent},
-		{ID: "clear-tape", Title: "Clear Calculation Tape", Run: func() {
+		{ID: "eval-copy", Title: i18n.T("计算并复制结果", "Evaluate & Copy Result"), Shortcut: "Enter", Run: cs.commitCurrent},
+		{ID: "clear-tape", Title: i18n.T("清空历史计算纸带", "Clear Calculation Tape"), Run: func() {
 			cs.provider.history = nil
 			cs.tape.Set(nil)
 		}},
@@ -777,44 +845,66 @@ func (cs *calcSession) Render() {
 	ui.Shortcut(0, ui.KeyEnter, cs.commitCurrent)
 
 	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(12)).Children(func() {
-		expr := ""
-		if cs.ctx.SubInput != nil {
-			expr = cs.ctx.SubInput.Get()
-		}
-		res, ok := Evaluate(expr)
-		if ok {
-			ui.Column().Style(uikit.CardBox, s.Gap(6)).Children(func() {
-				ui.Text("Live Result").Style(uikit.SectionHeading)
-				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-					ui.Text(res.Primary).Style(s.FontSize(28), s.FontWeight(s.Bold), s.Grow(1))
-					ui.PrimaryButton("Copy & Save").OnClick(cs.commitCurrent)
-				})
-				if res.IsInteger {
-					uikit.RenderKVCard("Decimal", strconv.FormatInt(res.IntVal, 10), cs.copyWithToast)
-					uikit.RenderKVCard("Hexadecimal", fmt.Sprintf("0x%X", uint64(res.IntVal)), cs.copyWithToast)
-					uikit.RenderKVCard("Octal", fmt.Sprintf("0o%o", uint64(res.IntVal)), cs.copyWithToast)
-					uikit.RenderKVCard("Binary", fmt.Sprintf("0b%b", uint64(res.IntVal)), cs.copyWithToast)
-				} else {
-					ui.Text(res.Secondary).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				}
-			})
-		} else {
-			ui.Column().Style(uikit.CardBox).Children(func() {
-				ui.Text("Examples").Style(uikit.SectionHeading)
-				ui.Text("• Math:  (1920 * 1080) / 1e6   ·   sqrt(144) + sin(pi/2)").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.Text("• Bitwise & Bases:  0xFF00 | 0x00AA   ·   1 << 16   ·   0b110101").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.Text("• Units:  4096 mib to gib   ·   100 c to f   ·   2.5 km in ft").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
-		}
-
-		history := cs.tape.Get()
-		if len(history) > 0 {
-			ui.Text("Recent Tape").Style(uikit.SectionHeading)
-			for _, item := range history {
-				it := item
-				uikit.RenderKVCard(it.Input, it.Primary, cs.copyWithToast)
+		ui.Dynamic(func() {
+			zh := i18n.IsZH()
+			copyLbl := "Copy"
+			if zh {
+				copyLbl = "复制"
 			}
-		}
+			expr := ""
+			if cs.ctx.SubInput != nil {
+				expr = cs.ctx.SubInput.Get()
+			}
+			if res, ok := Evaluate(expr); ok {
+				ui.Column().Style(uikit.CardBox, s.Gap(8)).Children(func() {
+					ui.Text(i18n.T("实时计算结果", "Live Result")).Style(uikit.SectionHeading)
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+						ui.Text(res.Primary).Style(s.FontSize(28), s.FontWeight(s.Bold), s.Grow(1)).Selectable()
+						ui.PrimaryButton(i18n.T("复制并记录", "Copy & Save")).Style(uikit.SquareControl).OnClick(cs.commitCurrent)
+					})
+					if res.IsInteger {
+						uikit.RenderKVCard("DEC (10)", strconv.FormatInt(res.IntVal, 10), copyLbl, cs.copyWithToast)
+						uikit.RenderKVCard("HEX (16)", fmt.Sprintf("0x%X", uint64(res.IntVal)), copyLbl, cs.copyWithToast)
+						uikit.RenderKVCard("OCT (8)", fmt.Sprintf("0o%o", uint64(res.IntVal)), copyLbl, cs.copyWithToast)
+						uikit.RenderKVCard("BIN (2)", fmt.Sprintf("0b%b", uint64(res.IntVal)), copyLbl, cs.copyWithToast)
+					} else {
+						ui.Text(res.Secondary).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					}
+				})
+				return
+			}
+
+			ui.Column().Style(uikit.CardBox, s.Gap(4)).Children(func() {
+				ui.Text(i18n.T("支持的表达式示例", "Supported Expression Examples")).Style(uikit.SectionHeading)
+				ui.Text("• (1920 * 1080) / 1e6   ·   sqrt(144) + sin(pi/2)   ·   20% of 450   ·   200 + 15%").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text("• 0xFF00 | 0x00AA   ·   0xFF xor 0x0F   ·   1 << 16   ·   0b110101").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text("• 4096 mib to gib   ·   100 c to f   ·   2.5 km in ft   ·   500 g to lb").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+
+		ui.Show(func() bool { return len(cs.tape.Get()) > 0 }, func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
+				ui.Text(i18n.TFunc("历史计算纸带", "Recent Tape")).Style(uikit.SectionHeading, s.Grow(1))
+				ui.Button(i18n.TFunc("清空", "Clear")).Style(uikit.SquareControl).OnClick(func() {
+					cs.provider.history = nil
+					cs.tape.Set(nil)
+				})
+			})
+			ui.For(cs.tape, func(r EvalResult) string { return r.Input }, func(it EvalResult) {
+				ui.Row().Style(uikit.CardRow).Children(func() {
+					ui.Text(it.Input).Style(s.Width(200), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+					ui.Text("= " + it.Primary).Style(uikit.MonoValue, s.FontWeight(s.Bold))
+					ui.Button(i18n.TFunc("填入", "Reuse")).Style(uikit.SquareControl).OnClick(func() {
+						if cs.ctx.SubInput != nil {
+							cs.ctx.SubInput.Set(it.Input)
+						}
+					})
+					ui.Button(i18n.TFunc("复制", "Copy")).Style(uikit.SquareControl).OnClick(func() {
+						cs.copyWithToast(it.Primary)
+					})
+				})
+			})
+		})
 	})
 }
 
@@ -823,6 +913,6 @@ func (cs *calcSession) copyWithToast(v string) {
 		cs.ctx.CopyText(v)
 	}
 	if cs.ctx.Toast != nil {
-		cs.ctx.Toast("Copied " + v)
+		cs.ctx.Toast(i18n.T("已复制 ", "Copied ") + v)
 	}
 }

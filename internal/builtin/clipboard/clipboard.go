@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
@@ -29,15 +30,19 @@ func NewProvider(clipStore *store.ClipboardStore) *Provider {
 // Manifest returns the built-in manifest for Clipboard History.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
-		ID:          "clipboard",
-		Name:        "Clipboard History",
-		Description: "Search, preview, pin, and restore copied text, images, and files",
-		Icon:        uikit.IconClipboard,
+		ID:            "clipboard",
+		Name:          "Clipboard History",
+		NameZH:        "剪贴板历史",
+		Description:   "Search, preview, pin, pipe to tools, and restore copied text, images, and files",
+		DescriptionZH: "检索、分栏预览、置顶收藏、跨工具流转与一键恢复剪贴板记录",
+		Icon:          uikit.IconClipboard,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "clipboard.history",
 				Title:      "Clipboard History",
+				TitleZH:    "剪贴板历史管理器",
 				Subtitle:   "Browse and search recent copied text, images, and file lists",
+				SubtitleZH: "浏览与搜索最近复制的文本、截图图片与文件列表",
 				Keywords:   []string{"cb", "clip", "clipboard", "paste", "history", "剪贴板", "历史", "复制"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
@@ -59,15 +64,15 @@ func (p *Provider) ExecuteInstant(string, string, core.Payload, core.HostContext
 // OpenSession mounts the split-pane Clipboard History view.
 func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set("Filter clipboard history (text, file names, Pinyin)…")
+		ctx.SubPlaceholder.Set(i18n.T("搜索剪贴板历史（支持文本、文件名、拼音）…", "Filter clipboard history (text, file names, Pinyin)…"))
 	}
 	sess := &clipSession{
 		clipStore:  p.clipStore,
 		ctx:        ctx,
 		entries:    ui.NewSignalFunc(p.clipStore.List(), nil),
-		filterMode: ui.NewSignal(0), // 0:All, 1:Text, 2:Images, 3:Files, 4:Pinned
+		filterMode: ui.NewSignal(0),
 		chosenID:   ui.NewSignal(""),
-		splitWidth: ui.NewSignal[float32](310),
+		splitWidth: ui.NewSignal[float32](300),
 		previewBuf: editor.NewBuffer(""),
 		bitmaps:    map[string]*ui.Bitmap{},
 	}
@@ -96,12 +101,12 @@ type clipSession struct {
 	postMain     func(func())
 }
 
-func (cs *clipSession) ManifestID() string      { return "clipboard" }
-func (cs *clipSession) FeatureCode() string     { return "clipboard.history" }
-func (cs *clipSession) Title() string           { return "Clipboard History" }
-func (cs *clipSession) Icon() *ui.SVG           { return uikit.IconClipboard }
-func (cs *clipSession) PreferredHeight() int    { return 520 }
-func (cs *clipSession) Close()                  {}
+func (cs *clipSession) ManifestID() string   { return "clipboard" }
+func (cs *clipSession) FeatureCode() string  { return "clipboard.history" }
+func (cs *clipSession) Title() string        { return i18n.T("剪贴板历史", "Clipboard History") }
+func (cs *clipSession) Icon() *ui.SVG        { return uikit.IconClipboard }
+func (cs *clipSession) PreferredHeight() int { return 520 }
+func (cs *clipSession) Close()               {}
 
 func (cs *clipSession) refreshSignal() {
 	list := cs.clipStore.List()
@@ -143,38 +148,43 @@ func (cs *clipSession) restoreSelected() {
 		}
 	}
 	if cs.ctx.Toast != nil {
-		cs.ctx.Toast("Restored item to clipboard")
+		cs.ctx.Toast(i18n.T("已写回系统剪贴板", "Restored item to clipboard"))
 	}
 	if cs.ctx.RequestHide != nil {
 		cs.ctx.RequestHide()
 	}
 }
 
+func (cs *clipSession) pipeSelectedTo(featureCode string) {
+	entry, ok := cs.selectedEntry()
+	if !ok || cs.ctx.SwitchFeature == nil {
+		return
+	}
+	switch entry.Kind {
+	case store.ClipText:
+		cs.ctx.SwitchFeature(featureCode, core.InspectText(entry.Text))
+	case store.ClipFiles:
+		cs.ctx.SwitchFeature(featureCode, core.InspectFiles(entry.Files))
+	}
+}
+
 func (cs *clipSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
-		{ID: "restore", Title: "Copy Selected to Clipboard", Shortcut: "Enter", Run: cs.restoreSelected},
-		{ID: "pin", Title: "Pin / Unpin Selected Entry", Shortcut: "CmdOrCtrl+P", Run: func() {
+		{ID: "restore", Title: i18n.T("复制到系统剪贴板", "Copy Selected to Clipboard"), Shortcut: "Enter", Run: cs.restoreSelected},
+		{ID: "pin", Title: i18n.T("收藏置顶 / 取消置顶", "Pin / Unpin Selected Entry"), Shortcut: "CmdOrCtrl+P", Run: func() {
 			if e, ok := cs.selectedEntry(); ok {
-				pinned := cs.clipStore.TogglePin(e.ID)
-				if cs.ctx.Toast != nil {
-					if pinned {
-						cs.ctx.Toast("Pinned entry")
-					} else {
-						cs.ctx.Toast("Unpinned entry")
-					}
-				}
+				cs.clipStore.TogglePin(e.ID)
 			}
 		}},
-		{ID: "delete", Title: "Delete Selected Entry", Destructive: true, Run: func() {
+		{ID: "to-json", Title: i18n.T("发送到 JSON 格式化工作台", "Send to JSON Workbench"), Run: func() { cs.pipeSelectedTo("codec.json") }},
+		{ID: "to-note", Title: i18n.T("转存到随手记便签", "Save to Quick Scratchpad"), Run: func() { cs.pipeSelectedTo("notes.scratchpad") }},
+		{ID: "delete", Title: i18n.T("删除当前记录", "Delete Selected Entry"), Destructive: true, Run: func() {
 			if e, ok := cs.selectedEntry(); ok {
 				cs.clipStore.Delete(e.ID)
 			}
 		}},
-		{ID: "clear", Title: "Clear All Unpinned Entries", Destructive: true, Run: func() {
+		{ID: "clear", Title: i18n.T("清空所有未收藏记录", "Clear All Unpinned Entries"), Destructive: true, Run: func() {
 			cs.clipStore.ClearUnpinned()
-			if cs.ctx.Toast != nil {
-				cs.ctx.Toast("Cleared unpinned clipboard entries")
-			}
 		}},
 	}
 }
@@ -224,23 +234,20 @@ func (cs *clipSession) Render() {
 	ui.WatchFunc(cs.filtered.Get, func(items, _ []store.ClipEntry) {
 		cur := cs.chosenID.Peek()
 		if cur != "" && slices.ContainsFunc(items, func(e store.ClipEntry) bool { return e.ID == cur }) {
+			syncPreviewBuffer(cs.previewBuf, items, cur)
 			return
 		}
 		if len(items) > 0 {
 			cs.chosenID.Set(items[0].ID)
+			syncPreviewBuffer(cs.previewBuf, items, items[0].ID)
 		} else {
 			cs.chosenID.Set("")
+			cs.previewBuf.Reset("")
 		}
 	}, nil)
 
 	ui.Watch(cs.chosenID.Get, func(id, _ string) {
-		items := cs.filtered.Peek()
-		idx := slices.IndexFunc(items, func(e store.ClipEntry) bool { return e.ID == id })
-		if idx >= 0 && items[idx].Kind == store.ClipText {
-			cs.previewBuf.Reset(items[idx].Text)
-		} else {
-			cs.previewBuf.Reset("")
-		}
+		syncPreviewBuffer(cs.previewBuf, cs.filtered.Peek(), id)
 	})
 
 	ui.Shortcut(0, ui.KeyDown, func() { cs.moveSelection(1) })
@@ -254,15 +261,32 @@ func (cs *clipSession) Render() {
 
 	ui.Column().Style(uikit.PageFill).Children(func() {
 		ui.Row().Style(uikit.ToolbarRow).Children(func() {
-			ui.Segmented(cs.filterMode, "All", "Text", "Images", "Files", "Pinned").Label("Clipboard filter")
+			ui.DynamicOn(i18n.LangSignal.Get, func(lang string) {
+				if lang == "en-US" {
+					ui.Segmented(cs.filterMode, "All", "Text", "Images", "Files", "Pinned").Label("Clipboard filter").Style(uikit.SquareControl)
+				} else {
+					ui.Segmented(cs.filterMode, "全部", "文本", "图片", "文件", "已固定").Label("Clipboard filter").Style(uikit.SquareControl)
+				}
+			})
 			ui.Spacer()
-			ui.Button("Clear Unpinned").OnClick(func() { cs.clipStore.ClearUnpinned() })
+			ui.Button(i18n.TFunc("清空未固定", "Clear Unpinned")).Style(uikit.SquareControl).OnClick(func() {
+				cs.clipStore.ClearUnpinned()
+			})
 		})
 		ui.Divider()
 		ui.Split(cs.splitWidth, cs.renderListPane, cs.renderPreviewPane).
-			Limits(ui.SplitLimits{FirstMin: 220, SecondMin: 240}).
+			Limits(ui.SplitLimits{FirstMin: 220, SecondMin: 260}).
 			Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
 	})
+}
+
+func syncPreviewBuffer(buf *editor.Buffer, items []store.ClipEntry, id string) {
+	idx := slices.IndexFunc(items, func(e store.ClipEntry) bool { return e.ID == id })
+	if idx >= 0 && items[idx].Kind == store.ClipText {
+		buf.Reset(items[idx].Text)
+	} else {
+		buf.Reset("")
+	}
 }
 
 func (cs *clipSession) moveSelection(delta int) {
@@ -279,86 +303,108 @@ func (cs *clipSession) moveSelection(delta int) {
 }
 
 var (
-	clipRowBase   = s.Of(s.Direction(s.Horizontal), s.Padding(7, 10), s.Gap(8), s.Align(s.Center), s.Radius(8), s.Width(s.Fill))
-	clipRowChosen = s.Of(clipRowBase, s.Background(s.Palette.Accent.Alpha(0.85)), s.TextColor(s.Palette.AccentText))
+	clipRowBase   = s.Of(s.Direction(s.Horizontal), s.Height(50), s.Padding(0, 10), s.Gap(8), s.Align(s.Center), s.Radius(0), s.Width(s.Fill))
+	clipRowChosen = s.Of(clipRowBase, s.Background(s.Palette.Accent.Alpha(0.88)), s.TextColor(s.Palette.AccentText))
 )
 
 func (cs *clipSession) renderListPane() {
 	ui.Box().Style(uikit.PageFill).Children(func() {
-		cs.listEl = ui.List(cs.filtered, func(e store.ClipEntry) string { return e.ID }, func(e store.ClipEntry, r ui.ListRow) {
-			ui.Row().Style(s.Dynamic(func() s.Attr {
-				if r.Selected() {
-					return clipRowChosen
-				}
-				return clipRowBase
-			})).Children(func() {
-				ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-					prefix := ""
-					if e.Pinned {
-						prefix = "★ "
-					}
-					ui.Text(prefix + e.Summary).Style(s.SingleLine(true), s.FontSize(13))
-					meta := fmt.Sprintf("%s · %s", strings.ToUpper(string(e.Kind)), relativeTime(e.UpdatedAt))
-					ui.Text(meta).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
-				})
-			})
-		}).Select(cs.chosenID).
-			RowLabel(func(e store.ClipEntry) string { return e.Summary }).
-			RowStyle(s.Of(s.Padding(0), s.Background(s.Transparent))).
-			OnActivate(func(store.ClipEntry) { cs.restoreSelected() }).
-			Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill), s.Padding(6), s.Background(s.Transparent))
-
 		ui.Show(func() bool { return len(cs.filtered.Get()) == 0 }, func() {
-			ui.Text("No clipboard entries match").Style(s.Position(s.Absolute), s.Top(16), s.Left(16), s.TextColor(s.Palette.TextMuted))
+			ui.Box().Style(s.Padding(16)).Children(func() {
+				ui.Text(i18n.TFunc("暂无匹配的剪贴板记录", "No matching clipboard entries")).
+					Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
+			})
+		}, func() {
+			cs.listEl = ui.List(cs.filtered, func(e store.ClipEntry) string { return e.ID }, func(e store.ClipEntry, r ui.ListRow) {
+				ui.Row().Style(s.Dynamic(func() s.Attr {
+					if r.Selected() {
+						return clipRowChosen
+					}
+					return clipRowBase
+				})).Children(func() {
+					ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+						prefix := ""
+						if e.Pinned {
+							prefix = "★ "
+						}
+						ui.Text(prefix + e.Summary).Style(s.SingleLine(true), s.FontSize(13))
+						meta := fmt.Sprintf("%s · %s", strings.ToUpper(string(e.Kind)), relativeTime(e.UpdatedAt))
+						ui.Text(meta).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
+					})
+				})
+			}).Select(cs.chosenID).
+				RowHeight(50).
+				RowLabel(func(e store.ClipEntry) string { return e.Summary }).
+				RowStyle(s.Of(s.Padding(0), s.Radius(0), s.Background(s.Transparent))).
+				OnActivate(func(store.ClipEntry) { cs.restoreSelected() }).
+				Style(s.Grow(1), s.Width(s.Fill), s.Padding(6), s.Background(s.Transparent))
 		})
 	})
 }
 
 func (cs *clipSession) renderPreviewPane() {
-	ui.Column().Style(uikit.PageFill, s.Padding(10, 12), s.Gap(10)).Children(func() {
-		id := cs.chosenID.Get()
-		items := cs.filtered.Get()
-		idx := slices.IndexFunc(items, func(e store.ClipEntry) bool { return e.ID == id })
-		if idx < 0 {
-			ui.Text("Select an item on the left to inspect its contents.").Style(s.TextColor(s.Palette.TextMuted))
-			return
-		}
-		entry := items[idx]
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text(fmt.Sprintf("%s · %d B", strings.ToUpper(string(entry.Kind)), entry.ByteSize)).Style(uikit.SectionHeading, s.Grow(1))
-			pinLabel := "Pin"
-			if entry.Pinned {
-				pinLabel = "Unpin"
+	ui.Column().Style(uikit.PageFill, s.Padding(10, 12), s.Gap(8)).Children(func() {
+		// Reactive Dynamic pane updates immediately whenever chosenID or filtered list changes!
+		ui.Dynamic(func() {
+			zh := i18n.IsZH()
+			id := cs.chosenID.Get()
+			items := cs.filtered.Get()
+			idx := slices.IndexFunc(items, func(e store.ClipEntry) bool { return e.ID == id })
+			if idx < 0 {
+				ui.Text(i18n.T("在左侧选择一条剪贴板记录以预览详情", "Select an item on the left to inspect its contents.")).
+					Style(s.TextColor(s.Palette.TextMuted))
+				return
 			}
-			ui.Button(pinLabel).OnClick(func() { cs.clipStore.TogglePin(entry.ID) })
-			ui.Button("Delete").OnClick(func() { cs.clipStore.Delete(entry.ID) })
-			ui.PrimaryButton("Copy").OnClick(cs.restoreSelected)
-		})
+			entry := items[idx]
 
-		switch entry.Kind {
-		case store.ClipText:
-			editor.View(cs.previewState).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
-		case store.ClipImage:
-			ui.ScrollView().Style(s.Grow(1)).Children(func() {
-				if bmp := cs.loadBitmap(entry); bmp != nil {
-					ui.Image(bmp).Style(s.MaxWidth(s.Fill), s.Radius(8))
-				} else {
-					ui.Text("Image preview unavailable").Style(s.TextColor(s.Palette.TextMuted))
-				}
-			})
-		case store.ClipFiles:
-			ui.ScrollView().Style(s.Grow(1), s.Gap(6)).Children(func() {
-				for _, path := range entry.Files {
-					pCopy := path
-					ui.Row().Style(uikit.CardRow).Children(func() {
-						ui.Icon(uikit.IconFolder)
-						ui.Text(pCopy).Style(s.Grow(1), s.SingleLine(true), s.FontSize(12))
-						ui.Button("Reveal").OnClick(func() { _ = mygo.Shell.RevealItem(pCopy) })
+			ui.Column().Style(uikit.PageFill, s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Text(fmt.Sprintf("%s · %d B", strings.ToUpper(string(entry.Kind)), entry.ByteSize)).Style(uikit.SectionHeading, s.Grow(1))
+					if entry.Kind == store.ClipText && cs.ctx.SwitchFeature != nil {
+						ui.Button("→ JSON").Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("codec.json") })
+						ui.Button(i18n.T("→ 随手记", "→ Note")).Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("notes.scratchpad") })
+					}
+					pinLabel := "Pin"
+					if zh {
+						pinLabel = "固定"
+					}
+					if entry.Pinned {
+						if zh {
+							pinLabel = "取消固定"
+						} else {
+							pinLabel = "Unpin"
+						}
+					}
+					ui.Button(pinLabel).Style(uikit.SquareControl).OnClick(func() { cs.clipStore.TogglePin(entry.ID) })
+					ui.Button(i18n.T("删除", "Delete")).Style(uikit.SquareControl).OnClick(func() { cs.clipStore.Delete(entry.ID) })
+					ui.PrimaryButton(i18n.T("复制", "Copy")).Style(uikit.SquareControl).OnClick(cs.restoreSelected)
+				})
+
+				switch entry.Kind {
+				case store.ClipText:
+					editor.View(cs.previewState).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
+				case store.ClipImage:
+					ui.ScrollView().Style(s.Grow(1)).Children(func() {
+						if bmp := cs.loadBitmap(entry); bmp != nil {
+							ui.Image(bmp).Style(s.MaxWidth(s.Fill), s.Radius(0))
+						} else {
+							ui.Text(i18n.T("图片无法预览", "Image preview unavailable")).Style(s.TextColor(s.Palette.TextMuted))
+						}
+					})
+				case store.ClipFiles:
+					ui.ScrollView().Style(s.Grow(1), s.Gap(6)).Children(func() {
+						for _, path := range entry.Files {
+							pCopy := path
+							ui.Row().Style(uikit.CardRow).Children(func() {
+								ui.Icon(uikit.IconFolder)
+								ui.Text(pCopy).Style(s.Grow(1), s.SingleLine(true), s.FontSize(12))
+								ui.Button(i18n.T("定位", "Reveal")).Style(uikit.SquareControl).OnClick(func() { _ = mygo.Shell.RevealItem(pCopy) })
+							})
+						}
 					})
 				}
 			})
-		}
+		})
 	})
 }
 

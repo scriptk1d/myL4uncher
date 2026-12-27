@@ -5,14 +5,17 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/scriptk1d/myL4uncher/internal/app"
+	"github.com/scriptk1d/myL4uncher/internal/platformfx"
 )
 
 func main() {
+	platformfx.PrepareLinuxRuntime()
+
+	mygo.App.SetName("myL4uncher")
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
 
-	mygo.App.SetName("myL4uncher")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnWindowAllClosed(func() {}) // Keep running as background tray launcher
 
@@ -20,7 +23,7 @@ func main() {
 	launcher.ApplyEarlyTheme()
 
 	mygo.App.OnSecondInstance(func([]string, string) {
-		launcher.ShowMain()
+		launcher.ToggleMain()
 	})
 	mygo.App.WhenReady(launcher.Ready)
 

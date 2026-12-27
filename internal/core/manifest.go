@@ -54,20 +54,56 @@ const (
 type FeatureSpec struct {
 	Code       string
 	Title      string
+	TitleZH    string
 	Subtitle   string
+	SubtitleZH string
 	Keywords   []string
 	Mode       FeatureMode
 	SuperPanel bool
 	Triggers   []TriggerRule
 }
 
+// LocalizedTitle returns TitleZH when zh is true and TitleZH is non-empty.
+func (f FeatureSpec) LocalizedTitle(zh bool) string {
+	if zh && f.TitleZH != "" {
+		return f.TitleZH
+	}
+	return f.Title
+}
+
+// LocalizedSubtitle returns SubtitleZH when zh is true and SubtitleZH is non-empty.
+func (f FeatureSpec) LocalizedSubtitle(zh bool) string {
+	if zh && f.SubtitleZH != "" {
+		return f.SubtitleZH
+	}
+	return f.Subtitle
+}
+
 // ToolManifest describes a built-in module (and mirrors a future plugin.json schema).
 type ToolManifest struct {
-	ID          string
-	Name        string
-	Description string
-	Icon        *ui.SVG
-	Features    []FeatureSpec
+	ID            string
+	Name          string
+	NameZH        string
+	Description   string
+	DescriptionZH string
+	Icon          *ui.SVG
+	Features      []FeatureSpec
+}
+
+// LocalizedName returns NameZH when zh is true and NameZH is non-empty.
+func (m ToolManifest) LocalizedName(zh bool) string {
+	if zh && m.NameZH != "" {
+		return m.NameZH
+	}
+	return m.Name
+}
+
+// LocalizedDescription returns DescriptionZH when zh is true and DescriptionZH is non-empty.
+func (m ToolManifest) LocalizedDescription(zh bool) string {
+	if zh && m.DescriptionZH != "" {
+		return m.DescriptionZH
+	}
+	return m.Description
 }
 
 // ActionItem represents a primary or secondary action exposed in footer hints and Cmd/Ctrl+K.
@@ -90,6 +126,7 @@ type SessionContext struct {
 	RequestHide    func()
 	RequestExit    func()
 	DetachWindow   func()
+	SwitchFeature  func(featureCode string, payload Payload)
 	Toast          func(msg string)
 	CopyText       func(text string)
 }
@@ -112,6 +149,7 @@ type HostContext struct {
 	Toast        func(msg string)
 	HideLauncher func()
 	OpenSession  func(session ToolSession, asWindow bool)
+	OpenFeature  func(featureCode string, payload Payload)
 	OpenSettings func()
 }
 
@@ -123,12 +161,13 @@ type Candidate struct {
 	Title            string
 	Subtitle         string
 	Badge            string
+	Completion       string // Optional Tab-completion text (e.g. filesystem path)
 	Score            int
 	Icon             *ui.SVG
 	Bitmap           func() *ui.Bitmap
 	Mode             FeatureMode
 	Payload          Payload
-	KeepOpen         bool // If true, activating an instant action does not hide the panel
+	KeepOpen         bool
 	Activate         func(host HostContext)
 	SecondaryActions func(host HostContext) []ActionItem
 }
@@ -136,10 +175,7 @@ type Candidate struct {
 // ToolProvider is implemented by every built-in module registered in Registry.
 type ToolProvider interface {
 	Manifest() ToolManifest
-	// DynamicCandidates returns query- or payload-driven instant results (e.g. apps, math, paths).
 	DynamicCandidates(query string, payload Payload) []Candidate
-	// OpenSession creates an interactive ToolSession for ModeInlineView / ModeWindow features.
 	OpenSession(ctx SessionContext) ToolSession
-	// ExecuteInstant handles ModeInstantAction features when activated via static FeatureSpec match.
 	ExecuteInstant(featureCode string, query string, payload Payload, host HostContext) bool
 }

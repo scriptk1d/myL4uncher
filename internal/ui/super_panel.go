@@ -7,6 +7,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
@@ -17,10 +18,11 @@ const (
 
 // SuperPanelController drives the cursor-anchored context quick-action panel.
 type SuperPanelController struct {
-	registry *core.Registry
-	Payload  *ui.Signal[core.Payload]
-	Items    *ui.Signal[[]core.Candidate]
-	ChosenID *ui.Signal[string]
+	registry     *core.Registry
+	Payload      *ui.Signal[core.Payload]
+	Items        *ui.Signal[[]core.Candidate]
+	ChosenID     *ui.Signal[string]
+	ShortcutHint *ui.Signal[string]
 
 	OnHide         func()
 	MakeHostCtx    func() core.HostContext
@@ -41,6 +43,7 @@ func NewSuperPanelController(
 		Payload:        ui.NewSignalFunc(core.Payload{}, nil),
 		Items:          ui.NewSignalFunc[[]core.Candidate](nil, nil),
 		ChosenID:       ui.NewSignal(""),
+		ShortcutHint:   ui.NewSignal("Alt+Shift+C"),
 		OnHide:         onHide,
 		MakeHostCtx:    makeHost,
 		OpenInLauncher: openInLauncher,
@@ -62,90 +65,112 @@ func (sp *SuperPanelController) LoadContext(payload core.Payload) {
 var (
 	spRowBase = s.Of(
 		s.Direction(s.Horizontal),
-		s.Padding(7, 10),
+		s.Height(46),
+		s.Padding(0, 10),
 		s.Gap(10),
 		s.Align(s.Center),
-		s.Radius(8),
+		s.Radius(0),
 		s.Width(s.Fill),
 	)
 	spRowChosen = s.Of(
 		spRowBase,
-		s.Background(s.Palette.Accent.Alpha(0.88)),
+		s.Background(s.Palette.Accent.Alpha(0.90)),
 		s.TextColor(s.Palette.AccentText),
 	)
 )
 
-// View renders the Super Panel UI.
+// View renders the zero-radius translucent Super Panel UI.
 func (sp *SuperPanelController) View() {
 	c := ui.Current()
-	vibrant := c.Vibrancy()
-	c.Root().Style(s.Dynamic(func() s.Attr {
-		if vibrant.Get() {
-			return s.Background(s.Transparent)
-		}
-		return s.Of(s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(14))
-	}))
+	uikit.ApplyRootSurface(c, true, false)
 
-	ui.Shortcut(0, ui.KeyEscape, func() {
+	hideNow := func() {
 		if sp.OnHide != nil {
 			sp.OnHide()
 		}
+	}
+
+	ui.DynamicOn(sp.ShortcutHint.Get, func(acc string) {
+		if ks, err := ui.ParseKeyShortcut(acc); err == nil && ks.Key != 0 {
+			ui.Shortcut(ks.Mods, ks.Key, hideNow)
+		}
 	})
+	ui.Shortcut(0, ui.KeyEscape, hideNow)
 	ui.Shortcut(0, ui.KeyDown, func() { sp.move(1) })
 	ui.Shortcut(0, ui.KeyUp, func() { sp.move(-1) })
 	ui.Shortcut(0, ui.KeyEnter, sp.activateSelected)
 
-	// Number keys 1..9 trigger quick actions immediately
 	numKeys := []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
 	for idx, k := range numKeys {
 		iCopy := idx
 		ui.Shortcut(0, k, func() { sp.activateIndex(iCopy) })
 	}
 
-	ui.Column().Style(uikit.PageFill).Children(func() {
-		ui.Row().Style(s.Direction(s.Horizontal), s.Padding(10, 12), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-			ui.Icon(uikit.IconBolt).Style(s.TextColor(s.Palette.Accent), s.FontSize(16))
-			pay := sp.Payload.Get()
-			header := "Super Panel · Quick Actions"
-			if !pay.IsEmpty() {
-				header = pay.Label
+	ui.Column().
+		OnKey(func(ev ui.KeyEvent) bool {
+			if MatchesAccelerator(ev.Mods, ev.Key, sp.ShortcutHint.Peek()) {
+				hideNow()
+				return true
 			}
-			ui.Text(header).Style(s.FontSize(13), s.FontWeight(s.Bold), s.SingleLine(true), s.Grow(1))
-		})
-		ui.Divider()
-
-		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-			sp.listEl = ui.List(sp.Items, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
-				idx := slices.IndexFunc(sp.Items.Peek(), func(it core.Candidate) bool { return it.ID == cand.ID })
-				ui.Row().Style(s.Dynamic(func() s.Attr {
-					if r.Selected() {
-						return spRowChosen
-					}
-					return spRowBase
-				})).Children(func() {
-					if cand.Icon != nil {
-						ui.Icon(cand.Icon).Style(s.FontSize(16))
-					}
-					ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
-						ui.Text(cand.Title).Style(s.FontSize(13), s.FontWeight(s.Bold), s.SingleLine(true))
-						ui.Text(cand.Subtitle).Style(s.FontSize(11), s.Opacity(0.75), s.SingleLine(true))
-					})
-					if idx >= 0 && idx < 9 {
-						ui.Text(fmt.Sprintf("%d", idx+1)).Style(s.FontSize(11), s.Opacity(0.7))
-					}
+			return false
+		}).
+		Style(uikit.RootFrameStyle(true)).
+		Children(func() {
+			ui.Row().
+				DragWindow().
+				OnWindowDoubleClick(func() {}).
+				Style(s.Direction(s.Horizontal), s.Height(40), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).
+				MaterialFunc(uikit.HeaderBlurMaterial).
+				Children(func() {
+					ui.Icon(uikit.IconBolt).Style(s.TextColor(s.Palette.Accent), s.Width(15), s.Height(15))
+					ui.Text(func() string {
+						pay := sp.Payload.Get()
+						if !pay.IsEmpty() {
+							return pay.Label
+						}
+						return i18n.T("超级面板 · 快捷动作", "Super Panel · Quick Actions")
+					}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true), s.Grow(1))
+					uikit.IconButton(uikit.IconClose, i18n.T("关闭", "Close"), nil, hideNow)
 				})
-			}).Select(sp.ChosenID).
-				RowLabel(func(c core.Candidate) string { return c.Title }).
-				RowStyle(s.Of(s.Padding(0), s.Background(s.Transparent))).
-				OnActivate(func(core.Candidate) { sp.activateSelected() }).
-				Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill), s.Padding(6), s.Background(s.Transparent))
-		})
+			ui.Divider()
 
-		ui.Divider()
-		ui.Row().Style(s.Direction(s.Horizontal), s.Padding(6, 12)).Children(func() {
-			ui.Text("1-9 / ↵ Run Action   ·   Esc Close").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+				sp.listEl = ui.List(sp.Items, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
+					ui.Row().Style(s.Dynamic(func() s.Attr {
+						if r.Selected() {
+							return spRowChosen
+						}
+						return spRowBase
+					})).Children(func() {
+						if cand.Icon != nil {
+							ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15))
+						}
+						ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+							ui.Text(cand.Title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+							ui.Text(cand.Subtitle).Style(s.FontSize(11), s.Opacity(0.75), s.SingleLine(true))
+						})
+						ui.Text(func() string {
+							idx := r.Index()
+							if idx >= 0 && idx < 9 {
+								return fmt.Sprintf("%d", idx+1)
+							}
+							return ""
+						}).Style(s.FontSize(11), s.Opacity(0.7))
+					})
+				}).Select(sp.ChosenID).
+					RowHeight(46).
+					RowLabel(func(c core.Candidate) string { return c.Title }).
+					RowStyle(s.Of(s.Padding(0), s.Radius(0), s.Background(s.Transparent))).
+					OnActivate(func(core.Candidate) { sp.activateSelected() }).
+					Style(s.Grow(1), s.Width(s.Fill), s.Padding(6), s.Background(s.Transparent))
+			})
+
+			ui.Divider()
+			ui.Row().Style(s.Direction(s.Horizontal), s.Height(28), s.Padding(0, 12), s.Align(s.Center)).Children(func() {
+				ui.Text(i18n.TFunc("1-9 / ↵ 立即执行   ·   Esc 关闭", "1-9 / ↵ Run Action   ·   Esc Close")).
+					Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			})
 		})
-	})
 }
 
 func (sp *SuperPanelController) move(delta int) {

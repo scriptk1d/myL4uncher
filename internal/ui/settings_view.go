@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -9,7 +10,10 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/theme"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
@@ -17,17 +21,26 @@ import (
 // SettingsHooks provides desktop integration callbacks to the visual Settings Center.
 type SettingsHooks struct {
 	ApplyTheme        func(mode string)
+	RepositionPanel   func()
+	PreviewMainPanel  func()
 	RebindMainHotkey  func(accel string) error
 	RebindSuperHotkey func(accel string) error
 	RebindToolHotkey  func(featureCode, accel string) error
+	ActiveMainHotkey  func() string
+	ActiveSuperHotkey func() string
+	PortalHotkeyNote  func() string
 	PauseHotkeys      func(paused bool)
 	ReloadApps        func()
 	AppCount          func() int
 	ResetFrecency     func() error
+	ClearClipHistory  func()
 	SetMaxClipItems   func(maxItems int)
+	SetOpenAtLogin    func(enabled bool) error
+	OpenDataDir       func()
 }
 
-// SettingsController manages the visual Settings & Built-in Tool Management Center.
+// SettingsController manages the visual Settings & Built-in Tool Management Center
+// built on upstream `github.com/scriptk1d/nothing` components and OKLab themes.
 type SettingsController struct {
 	cfgStore *store.ConfigStore
 	registry *core.Registry
@@ -35,50 +48,75 @@ type SettingsController struct {
 
 	section *ui.Signal[string]
 
-	// General signals
-	themeSeg   *ui.Signal[int] // 0: system, 1: light, 2: dark
-	vibrancy   *ui.Signal[bool]
-	hideBlur   *ui.Signal[bool]
-	openLogin  *ui.Signal[bool]
-	autoClip   *ui.Signal[string]
-	maxClip    *ui.Signal[string]
-	extraDirs  *ui.Signal[string]
+	// General & Appearance signals
+	langMode      *ui.Signal[string]  // "zh-CN" | "en-US"
+	themeMode     *ui.Signal[string]  // "system" | "light" | "dark" | "scheme"
+	themeScheme   *ui.Signal[string]  // nothing/theme built-in scheme name
+	zoomPct       *ui.Signal[string]  // "80" .. "150"
+	opacityPct    *ui.Signal[float64] // 20 .. 100
+	gaussianBlur  *ui.Signal[bool]
+	blurChildren  *ui.Signal[bool]
+	posMode       *ui.Signal[string]  // "top-center" | "center" | "cursor" | "custom"
+	posOffsetYPct *ui.Signal[float64] // 5 .. 75
+	customX       *ui.Signal[int]
+	customY       *ui.Signal[int]
+	silentStartup *ui.Signal[bool]
+	hideBlur      *ui.Signal[bool]
+	openLogin     *ui.Signal[bool]
+	autoClip      *ui.Signal[string]
+	maxClip       *ui.Signal[string]
+	extraDirs     *ui.Signal[string]
 
 	// Shortcut signals
 	mainKey  *ui.Signal[ui.KeyShortcut]
 	superKey *ui.Signal[ui.KeyShortcut]
 	toolKeys map[string]*ui.Signal[ui.KeyShortcut]
 
-	// New Web Bang inputs
+	// Built-in Tools filter & per-feature reactive toggles (persisted across re-renders)
+	toolFilter     *ui.Signal[string]
+	featEnabledSig map[string]*ui.Signal[bool]
+	featPinnedSig  map[string]*ui.Signal[bool]
+	featAliasSig   map[string]*ui.Signal[string]
+
+	// Web Bangs signals
 	bangPrefix *ui.Signal[string]
 	bangName   *ui.Signal[string]
 	bangURL    *ui.Signal[string]
 	bangsList  *ui.Signal[[]store.WebBang]
+
+	suppressLoginWatch bool
 }
 
 var directHotkeyTargets = []struct {
-	Code  string
-	Label string
+	Code    string
+	LabelZH string
+	LabelEN string
 }{
-	{"clipboard.history", "Clipboard History"},
-	{"notes.scratchpad", "Quick Scratchpad"},
-	{"codec.json", "JSON Workbench"},
-	{"calc.pad", "Calculator Workbench"},
-	{"codec.time", "Timestamp Converter"},
+	{"clipboard.history", "剪贴板历史管理器", "Clipboard History"},
+	{"notes.scratchpad", "多标签随手记便签", "Quick Scratchpad"},
+	{"codec.json", "JSON 格式化工作台", "JSON Workbench"},
+	{"codec.diff", "文本与代码 Diff 对比", "Text & Code Diff"},
+	{"calc.pad", "智能计算与进制转换", "Calculator Workbench"},
+	{"codec.time", "Unix 时间戳转换器", "Timestamp Converter"},
+	{"codec.hash", "文件与文本哈希校验", "Hash & Checksum"},
+	{"color.convert", "取色与颜色转换器", "Color Picker & Converter"},
 }
 
 // NewSettingsController initializes reactive signals from ConfigStore.
 func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry, hooks SettingsHooks) *SettingsController {
 	cfg := cfgStore.Get()
-	themeIdx := 0
-	if cfg.ThemeMode == "light" {
-		themeIdx = 1
-	} else if cfg.ThemeMode == "dark" {
-		themeIdx = 2
+
+	mainAccel := cfg.MainShortcut
+	if mainAccel == "" && hooks.ActiveMainHotkey != nil {
+		mainAccel = hooks.ActiveMainHotkey()
+	}
+	superAccel := cfg.SuperPanelShortcut
+	if superAccel == "" && hooks.ActiveSuperHotkey != nil {
+		superAccel = hooks.ActiveSuperHotkey()
 	}
 
-	mainParsed, _ := ui.ParseKeyShortcut(cfg.MainShortcut)
-	superParsed, _ := ui.ParseKeyShortcut(cfg.SuperPanelShortcut)
+	mainParsed, _ := ui.ParseKeyShortcut(mainAccel)
+	superParsed, _ := ui.ParseKeyShortcut(superAccel)
 
 	tKeys := map[string]*ui.Signal[ui.KeyShortcut]{}
 	for _, dt := range directHotkeyTargets {
@@ -86,326 +124,751 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		tKeys[dt.Code] = ui.NewSignal(ks)
 	}
 
-	return &SettingsController{
-		cfgStore:   cfgStore,
-		registry:   registry,
-		hooks:      hooks,
-		section:    ui.NewSignal("general"),
-		themeSeg:   ui.NewSignal(themeIdx),
-		vibrancy:   ui.NewSignal(cfg.Vibrancy),
-		hideBlur:   ui.NewSignal(cfg.HideOnBlur),
-		openLogin:  ui.NewSignal(false),
-		autoClip:   ui.NewSignal(strconv.Itoa(cfg.AutoAttachClipboardSec)),
-		maxClip:    ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
-		extraDirs:  ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
-		mainKey:    ui.NewSignal(mainParsed),
-		superKey:   ui.NewSignal(superParsed),
-		toolKeys:   tKeys,
-		bangPrefix: ui.NewSignal(""),
-		bangName:   ui.NewSignal(""),
-		bangURL:    ui.NewSignal(""),
-		bangsList:  ui.NewSignalFunc(slices.Clone(cfg.WebBangs), nil),
+	enabledMap := map[string]*ui.Signal[bool]{}
+	pinnedMap := map[string]*ui.Signal[bool]{}
+	aliasMap := map[string]*ui.Signal[string]{}
+	for _, man := range registry.Manifests() {
+		for _, feat := range man.Features {
+			enabledMap[feat.Code] = ui.NewSignal(!cfg.DisabledFeatures[feat.Code])
+			pinnedMap[feat.Code] = ui.NewSignal(cfg.PinnedSuperPanel[feat.Code])
+			aliasMap[feat.Code] = ui.NewSignal(strings.Join(cfg.CustomAliases[feat.Code], ", "))
+		}
+	}
+
+	sc := &SettingsController{
+		cfgStore:       cfgStore,
+		registry:       registry,
+		hooks:          hooks,
+		section:        ui.NewSignal("general"),
+		langMode:       ui.NewSignal(cfg.Language),
+		themeMode:      ui.NewSignal(cfg.ThemeMode),
+		themeScheme:    ui.NewSignal(cfg.ThemeScheme),
+		zoomPct:        ui.NewSignal(strconv.Itoa(cfg.UIZoomPct)),
+		opacityPct:     ui.NewSignal(math.Round(cfg.WindowOpacity * 100)),
+		gaussianBlur:   ui.NewSignal(cfg.GaussianBlur),
+		blurChildren:   ui.NewSignal(cfg.BlurChildWindows),
+		posMode:        ui.NewSignal(cfg.PanelPositionMode),
+		posOffsetYPct:  ui.NewSignal(float64(cfg.PanelOffsetYPct)),
+		customX:        ui.NewSignal(cfg.PanelCustomX),
+		customY:        ui.NewSignal(cfg.PanelCustomY),
+		silentStartup:  ui.NewSignal(cfg.SilentStartup),
+		hideBlur:       ui.NewSignal(cfg.HideOnBlur),
+		openLogin:      ui.NewSignal(false),
+		autoClip:       ui.NewSignal(strconv.Itoa(cfg.AutoAttachClipboardSec)),
+		maxClip:        ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
+		extraDirs:      ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
+		mainKey:        ui.NewSignal(mainParsed),
+		superKey:       ui.NewSignal(superParsed),
+		toolKeys:       tKeys,
+		toolFilter:     ui.NewSignal(""),
+		featEnabledSig: enabledMap,
+		featPinnedSig:  pinnedMap,
+		featAliasSig:   aliasMap,
+		bangPrefix:     ui.NewSignal(""),
+		bangName:       ui.NewSignal(""),
+		bangURL:        ui.NewSignal(""),
+		bangsList:      ui.NewSignalFunc(slices.Clone(cfg.WebBangs), nil),
+	}
+	return sc
+}
+
+// SyncPanelCoords updates the displayed custom X/Y coordinates when the user drags the main panel live.
+func (sc *SettingsController) SyncPanelCoords(mode string, x, y int) {
+	if sc == nil {
+		return
+	}
+	sc.posMode.Set(mode)
+	sc.customX.Set(x)
+	sc.customY.Set(y)
+}
+
+// RefreshOpenAtLogin syncs the OS login item state without triggering a redundant SetOpenAtLogin call.
+func (sc *SettingsController) RefreshOpenAtLogin() {
+	sc.suppressLoginWatch = true
+	sc.openLogin.Set(mygo.App.OpenAtLogin())
+	sc.suppressLoginWatch = false
+}
+
+// View renders the sharp-cornered, reactive two-column Settings & Tool Management window.
+func (sc *SettingsController) View() {
+	c := ui.Current()
+	uikit.ApplyRootSurface(c, false, true)
+
+	sc.installWatchers(c)
+
+	ui.Row().Style(uikit.RootFrameStyle(false)).Children(func() {
+		// Left Navigation Rail built with `nothing/components` visual hierarchy
+		ui.Column().Style(
+			s.Width(218),
+			s.Height(s.Fill),
+			s.Padding(14, 10),
+			s.Gap(4),
+			s.Radius(0),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(0, 1, 0, 0),
+			s.BorderColor(s.Palette.Border),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
+				ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
+				uikit.StatusBadge("nothing", components.ToneAccent)
+			})
+
+			sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
+			sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
+			sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
+			sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
+			sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
+		})
+
+		ui.ScrollView().Style(s.Grow(1), s.Height(s.Fill), s.Padding(20, 24)).Children(func() {
+			ui.DynamicOn(sc.section.Get, func(sec string) {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+					switch sec {
+					case "shortcuts":
+						sc.renderShortcutsPage(c)
+					case "tools":
+						sc.renderToolsPage(c)
+					case "bangs":
+						sc.renderBangsPage(c)
+					case "data":
+						sc.renderDataAndAboutPage(c)
+					default:
+						sc.renderGeneralPage(c)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en string) {
+	ui.ButtonBase().
+		Label(en).
+		OnClick(func() { sc.section.Set(key) }).
+		Style(s.Dynamic(func() s.Attr {
+			active := sc.section.Get() == key
+			bg := s.Transparent
+			fg := s.Palette.TextMuted
+			border := s.Transparent
+			weight := s.Regular
+			if active {
+				bg = s.Palette.SurfaceHover
+				fg = s.Palette.Accent
+				border = s.Palette.Accent
+				weight = s.Semibold
+			}
+			return s.Of(
+				s.Direction(s.Horizontal),
+				s.Width(s.Fill),
+				s.Height(34),
+				s.Padding(0, 10),
+				s.Gap(8),
+				s.Align(s.Center),
+				s.Radius(0),
+				s.Background(bg),
+				s.BorderWidth(0, 0, 0, 2),
+				s.BorderColor(border),
+				s.TextColor(fg),
+				s.FontWeight(weight),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+				s.Cursor(s.CursorPointer),
+			)
+		})).
+		Children(func() {
+			if icon != nil {
+				ui.Icon(icon).Style(s.Width(14), s.Height(14), s.Shrink(0))
+			}
+			ui.Text(i18n.TFunc(zh, en)).Style(s.FontSize(12.5), s.SingleLine(true))
+		})
+}
+
+func watchChange[T comparable](get func() T, fn func(cur, prev T)) {
+	ready := false
+	ui.Watch(get, func(cur, prev T) {
+		if !ready {
+			ready = true
+			return
+		}
+		fn(cur, prev)
+	})
+}
+
+func (sc *SettingsController) installWatchers(c *ui.Context) {
+	watchChange(sc.langMode.Get, func(lang, _ string) {
+		i18n.Set(lang)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.Language = lang })
+	})
+
+	watchChange(sc.themeMode.Get, func(mode, _ string) {
+		uikit.ThemeModeSignal.Set(mode)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeMode = mode })
+		if sc.hooks.ApplyTheme != nil {
+			sc.hooks.ApplyTheme(mode)
+		}
+	})
+
+	watchChange(sc.themeScheme.Get, func(scheme, _ string) {
+		if scheme == "" {
+			return
+		}
+		uikit.ThemeSchemeSignal.Set(scheme)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeScheme = scheme })
+	})
+
+	watchChange(sc.zoomPct.Get, func(raw, _ string) {
+		pct := uikit.ZoomCtrl.Set(components.ParseZoomPct(raw))
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UIZoomPct = pct })
+	})
+
+	watchChange(sc.opacityPct.Get, func(pct, _ float64) {
+		op := max(0.20, min(1.0, pct/100.0))
+		uikit.OpacitySignal.Set(op)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.WindowOpacity = op })
+	})
+
+	watchChange(sc.gaussianBlur.Get, func(val, _ bool) {
+		uikit.GaussianBlurSignal.Set(val)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.GaussianBlur = val })
+	})
+
+	watchChange(sc.blurChildren.Get, func(val, _ bool) {
+		uikit.BlurChildWindowsSignal.Set(val)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.BlurChildWindows = val })
+	})
+
+	watchChange(sc.posMode.Get, func(mode, _ string) {
+		_ = sc.cfgStore.Update(func(cfg *store.Config) {
+			cfg.PanelPositionMode = mode
+			if mode != store.PositionCustom {
+				cfg.HasCustomPanelPos = false
+			}
+		})
+		if sc.hooks.RepositionPanel != nil {
+			sc.hooks.RepositionPanel()
+		}
+	})
+
+	watchChange(sc.posOffsetYPct.Get, func(pct, _ float64) {
+		v := max(5, min(75, int(math.Round(pct))))
+		_ = sc.cfgStore.Update(func(cfg *store.Config) {
+			cfg.PanelOffsetYPct = v
+			if cfg.PanelPositionMode == store.PositionCustom {
+				cfg.PanelPositionMode = store.PositionTopCenter
+				cfg.HasCustomPanelPos = false
+				sc.posMode.Set(store.PositionTopCenter)
+			}
+		})
+		if sc.hooks.RepositionPanel != nil {
+			sc.hooks.RepositionPanel()
+		}
+	})
+
+	watchChange(sc.silentStartup.Get, func(val, _ bool) {
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.SilentStartup = val })
+	})
+
+	watchChange(sc.hideBlur.Get, func(val, _ bool) {
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.HideOnBlur = val })
+	})
+
+	watchChange(sc.openLogin.Get, func(val, _ bool) {
+		if sc.suppressLoginWatch || sc.hooks.SetOpenAtLogin == nil {
+			return
+		}
+		if err := sc.hooks.SetOpenAtLogin(val); err != nil {
+			c.Toast(i18n.T("自启动设置失败: ", "Login item failed: ") + err.Error())
+		}
+	})
+
+	watchChange(sc.autoClip.Get, func(v, _ string) {
+		sec, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.AutoAttachClipboardSec = sec })
+	})
+
+	watchChange(sc.maxClip.Get, func(v, _ string) {
+		n, _ := strconv.Atoi(v)
+		if n > 0 {
+			_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ClipboardMaxItems = n })
+			if sc.hooks.SetMaxClipItems != nil {
+				sc.hooks.SetMaxClipItems(n)
+			}
+		}
+	})
+
+	for code, sig := range sc.featEnabledSig {
+		cCopy := code
+		watchChange(sig.Get, func(enabled, _ bool) {
+			_ = sc.cfgStore.Update(func(cfg *store.Config) {
+				if enabled {
+					delete(cfg.DisabledFeatures, cCopy)
+				} else {
+					cfg.DisabledFeatures[cCopy] = true
+				}
+			})
+		})
+	}
+	for code, sig := range sc.featPinnedSig {
+		cCopy := code
+		watchChange(sig.Get, func(pinned, _ bool) {
+			_ = sc.cfgStore.Update(func(cfg *store.Config) {
+				cfg.PinnedSuperPanel[cCopy] = pinned
+			})
+		})
 	}
 }
 
-// RefreshOpenAtLogin syncs the OS login item checkbox state when opened in a live app.
-func (sc *SettingsController) RefreshOpenAtLogin() {
-	sc.openLogin.Set(mygo.App.OpenAtLogin())
-}
+func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
+	ui.Text(i18n.TFunc("常规与外观", "General & Appearance")).Style(s.FontSize(18), s.FontWeight(s.Bold))
 
-// View renders the two-column Settings & Tool Management window.
-func (sc *SettingsController) View() {
-	c := ui.Current()
+	// 1. Language, `nothing` OKLab Theme, Opacity & Gaussian Blur Card
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			zh := i18n.IsZH()
+			title, sub := "Language, nothing OKLab Theme & Gaussian Blur", "Powered by github.com/scriptk1d/nothing"
+			if zh {
+				title, sub = "语言、nothing OKLab 主题与高斯模糊", "基于 github.com/scriptk1d/nothing 组件与配色引擎"
+			}
+			uikit.SectionHeader(uikit.IconPalette, title, sub, nil)
+		})
 
-	ui.Row().Style(uikit.PageFill).Children(func() {
-		ui.Sidebar(sc.section, func() {
-			ui.SidebarSection("Preferences", nil, func() {
-				ui.SidebarItem("general", uikit.IconSettings, "General & Appearance")
-				ui.SidebarItem("shortcuts", uikit.IconBolt, "Global Shortcuts")
-				ui.SidebarItem("tools", uikit.IconApps, "Built-in Tools & Aliases")
-				ui.SidebarItem("bangs", uikit.IconGlobe, "Web Search Bangs")
-				ui.SidebarItem("about", uikit.IconNote, "About myL4uncher")
+		// Interface Language
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("界面语言", "Interface Language")).Style(s.Grow(1), s.FontSize(12.5))
+			ui.Dynamic(func() {
+				cur := sc.langMode.Get()
+				uikit.ChipButton("简体中文", "切换为简体中文", cur == "zh-CN", func() { sc.langMode.Set("zh-CN") })
+				uikit.ChipButton("English", "Switch to English", cur == "en-US", func() { sc.langMode.Set("en-US") })
 			})
-		}).Label("Settings Navigation").Style(s.Width(210), s.Height(s.Fill))
+		})
+
+		// Theme Mode
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("主题色彩模式", "Color Theme Mode")).Style(s.Grow(1), s.FontSize(12.5))
+			ui.Dynamic(func() {
+				zh := i18n.IsZH()
+				cur := sc.themeMode.Get()
+				lblSys, lblLight, lblDark, lblScheme := "System", "Light", "Dark", "Preset Scheme"
+				if zh {
+					lblSys, lblLight, lblDark, lblScheme = "跟随系统", "浅色", "深色", "指定配色"
+				}
+				uikit.ChipButton(lblSys, lblSys, cur == "system", func() { sc.themeMode.Set("system") })
+				uikit.ChipButton(lblLight, lblLight, cur == "light", func() { sc.themeMode.Set("light") })
+				uikit.ChipButton(lblDark, lblDark, cur == "dark", func() { sc.themeMode.Set("dark") })
+				uikit.ChipButton(lblScheme, lblScheme, cur == "scheme", func() { sc.themeMode.Set("scheme") })
+			})
+		})
+
+		// `nothing/theme` Featured OKLab Scheme Chips + Full 400+ Select
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("OKLab 配色方案 (nothing 主题库)", "OKLab Color Scheme (nothing)")).Style(s.Grow(1), s.FontSize(12.5))
+			featured := theme.Featured()
+			ui.Select(sc.themeScheme, featured).Label("Color Scheme").Style(s.Width(210), uikit.SquareControl)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(6)).Children(func() {
+			ui.Dynamic(func() {
+				cur := sc.themeScheme.Get()
+				for _, name := range []string{"Catppuccin Mocha", "Tokyo Night", "Dracula", "Nord", "Gruvbox Dark", "Catppuccin Latte"} {
+					n := name
+					uikit.ChipButton(n, n, cur == n, func() {
+						sc.themeMode.Set("scheme")
+						sc.themeScheme.Set(n)
+					})
+				}
+			})
+		})
+
+		// UI Zoom (from `nothing/components.ZoomController`)
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("界面缩放比例 (UI Zoom)", "Interface Zoom Scale")).Style(s.Grow(1), s.FontSize(12.5))
+			ui.SelectNamed(sc.zoomPct, []string{"80", "90", "100", "110", "125", "150"}, func(v string) string {
+				p, _ := strconv.Atoi(v)
+				return components.FormatZoomMultiplier(p)
+			}).Label("UI Zoom").Style(s.Width(160), uikit.SquareControl)
+		})
 
 		ui.Divider()
 
-		ui.ScrollView().Style(s.Grow(1), s.Height(s.Fill), s.Padding(20, 24), s.Gap(16)).Children(func() {
-			switch sc.section.Get() {
-			case "shortcuts":
-				sc.renderShortcutsPage(c)
-			case "tools":
-				sc.renderToolsPage(c)
-			case "bangs":
-				sc.renderBangsPage(c)
-			case "about":
-				sc.renderAboutPage()
-			default:
-				sc.renderGeneralPage(c)
-			}
-		})
-	})
-}
-
-func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
-	ui.Text("General & Appearance").Style(s.FontSize(20), s.FontWeight(s.Bold))
-
-	ui.Column().Style(uikit.CardBox, s.Gap(12)).Children(func() {
-		ui.Text("Appearance").Style(uikit.SectionHeading)
+		// Live Window Opacity Slider
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Text("Theme Mode").Style(s.Grow(1))
-			seg := ui.Segmented(sc.themeSeg, "System", "Light", "Dark").Label("Theme Mode")
-			_ = seg
-		})
-		ui.Watch(sc.themeSeg.Get, func(idx, _ int) {
-			mode := "system"
-			if idx == 1 {
-				mode = "light"
-			} else if idx == 2 {
-				mode = "dark"
-			}
-			_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeMode = mode })
-			if sc.hooks.ApplyTheme != nil {
-				sc.hooks.ApplyTheme(mode)
-			}
-		})
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-			ui.Text("Glass / Acrylic Window Vibrancy").Style(s.Grow(1))
-			ui.Switch(sc.vibrancy, "").Label("Window Vibrancy").OnClick(func() {
-				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.Vibrancy = sc.vibrancy.Peek() })
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(i18n.TFunc("窗口背景不透明度（透明效果）", "Window Background Opacity")).Style(s.FontSize(12.5))
+				uikit.InfoHelpPopover("Opacity", i18n.TFunc(
+					"拖动滑块实时调节主搜索框与悬浮面板的透光度 (20% - 100%)，配合桌面合成器高斯模糊呈现毛玻璃。",
+					"Drag slider to adjust background translucency (20% - 100%) in real time over desktop Gaussian blur.",
+				))
 			})
+			ui.Slider(sc.opacityPct, 20, 100).Label("Window Opacity").Style(s.Width(180))
+			ui.Text(func() string {
+				return fmt.Sprintf("%.0f%%", sc.opacityPct.Get())
+			}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
 		})
-	})
 
-	ui.Column().Style(uikit.CardBox, s.Gap(12)).Children(func() {
-		ui.Text("Behavior & Clipboard").Style(uikit.SectionHeading)
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-			ui.Text("Auto-Hide Main Panel When Focus Is Lost").Style(s.Grow(1))
-			ui.Switch(sc.hideBlur, "").Label("Hide on Blur").OnClick(func() {
-				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.HideOnBlur = sc.hideBlur.Peek() })
+		// Gaussian Blur Switch (fixed: zero external .OnClick overwriting SwitchBase!)
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(i18n.TFunc("启用背景高斯模糊 (Gaussian Blur)", "Enable Background Gaussian Blur")).Style(s.FontSize(12.5))
+				uikit.InfoHelpPopover("Gaussian Blur", i18n.TFunc(
+					"通过桌面合成器（KDE KWin / Wayland / X11 / Windows Acrylic / macOS HUD）与 GPU 渲染器呈现毛玻璃模糊。",
+					"Apply OS compositor Gaussian blur behind translucent launcher surfaces.",
+				))
 			})
+			uikit.ToggleSwitch(sc.gaussianBlur, "Gaussian Blur", "", nil)
 		})
 
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-			ui.Text("Launch myL4uncher Automatically at Login").Style(s.Grow(1))
-			ui.Switch(sc.openLogin, "").Label("Open at Login").OnClick(func() {
-				if err := mygo.App.SetOpenAtLogin(sc.openLogin.Peek()); err != nil {
-					c.Toast("Login item update failed: " + err.Error())
+		// Sync Child Windows Switch
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Text(i18n.TFunc("对设置中心与独立分离窗口同步启用透明模糊", "Apply Transparency & Blur to Settings / Detached Windows")).
+				Style(s.Grow(1), s.FontSize(12.5))
+			uikit.ToggleSwitch(sc.blurChildren, "Blur Child Windows", "", nil)
+		})
+	}, s.Gap(10))
+
+	// 2. Summon Position & Drag Memory Card (`现在不能调整唤起之后显示的位置`)
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			zh := i18n.IsZH()
+			title, sub := "Summon Position & Drag Memory", "Drag the lightning icon on the search bar or pick a preset below"
+			if zh {
+				title, sub = "主搜索框唤起位置调节", "可直接按住主搜索框左侧闪电图标拖动（自动记忆），或使用下方位置预设与高度滑块"
+			}
+			uikit.SectionHeader(uikit.IconDisplay, title, sub, func() {
+				if sc.hooks.PreviewMainPanel != nil {
+					lbl := "Show & Preview"
+					if zh {
+						lbl = "显示主框预览"
+					}
+					uikit.SecondaryButtonSM(lbl, sc.hooks.PreviewMainPanel)
 				}
 			})
 		})
 
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("唤起定位策略", "Position Mode")).Style(s.Grow(1), s.FontSize(12.5))
+			ui.Dynamic(func() {
+				zh := i18n.IsZH()
+				cur := sc.posMode.Get()
+				lblTop, lblCenter, lblCursor, lblCustom := "Top Center", "Screen Center", "Near Cursor", "Custom Dragged"
+				if zh {
+					lblTop, lblCenter, lblCursor, lblCustom = "居中偏上", "屏幕正中", "跟随鼠标位置", "自定义拖拽记忆"
+				}
+				uikit.ChipButton(lblTop, lblTop, cur == store.PositionTopCenter, func() { sc.posMode.Set(store.PositionTopCenter) })
+				uikit.ChipButton(lblCenter, lblCenter, cur == store.PositionCenter, func() { sc.posMode.Set(store.PositionCenter) })
+				uikit.ChipButton(lblCursor, lblCursor, cur == store.PositionCursor, func() { sc.posMode.Set(store.PositionCursor) })
+				uikit.ChipButton(lblCustom, lblCustom, cur == store.PositionCustom, func() { sc.posMode.Set(store.PositionCustom) })
+			})
+		})
+
+		ui.Show(func() bool { return sc.posMode.Get() == store.PositionTopCenter }, func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+				ui.Text(i18n.TFunc("屏幕顶部垂直偏移比例 (5% - 75%)", "Vertical Offset from Top (5% - 75%)")).Style(s.Grow(1), s.FontSize(12.5))
+				ui.Slider(sc.posOffsetYPct, 5, 75).Label("Vertical Position").Style(s.Width(180))
+				ui.Text(func() string {
+					return fmt.Sprintf("%.0f%%", sc.posOffsetYPct.Get())
+				}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
+			})
+		})
+
+		ui.Show(func() bool { return sc.posMode.Get() == store.PositionCustom }, func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
+				ui.Text(func() string {
+					if i18n.IsZH() {
+						return fmt.Sprintf("当前记忆坐标: X = %d, Y = %d（按住搜索框闪电图标拖动可随时微调）", sc.customX.Get(), sc.customY.Get())
+					}
+					return fmt.Sprintf("Saved coordinates: X = %d, Y = %d (drag bolt icon on search bar to adjust)", sc.customX.Get(), sc.customY.Get())
+				}).Style(s.Grow(1), s.Font("monospace"), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				uikit.SecondaryButtonSM(i18n.TFunc("重置为居中偏上", "Reset to Top Center"), func() {
+					sc.posOffsetYPct.Set(22)
+					sc.posMode.Set(store.PositionTopCenter)
+					c.Toast(i18n.T("已重置主搜索框唤起位置", "Reset summon position to Top Center"))
+				})
+			})
+		})
+	}, s.Gap(10))
+
+	// 3. Startup, Focus & Clipboard Policy Card
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			zh := i18n.IsZH()
+			title := "Startup, Focus & Clipboard Policy"
+			if zh {
+				title = "启动、失焦隐藏与剪贴板策略"
+			}
+			uikit.SectionHeader(uikit.IconBolt, title, "", nil)
+		})
+
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Text("Auto-Attach Recent Clipboard Context (seconds)").Style(s.Grow(1))
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(i18n.TFunc("程序启动时静默驻留托盘（不弹出单行搜索框）", "Silent Tray Startup (Do Not Show Search Bar on Launch)")).Style(s.FontSize(12.5))
+				uikit.InfoHelpPopover("Startup", i18n.TFunc(
+					"默认关闭：启动时仅展示折叠的单行搜索条而不展开候选面板；开启后启动完全隐藏到托盘。",
+					"When off, startup shows only the collapsed single-line bar; turn on to start hidden in tray.",
+				))
+			})
+			uikit.ToggleSwitch(sc.silentStartup, "Silent Startup", "", nil)
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Text(i18n.TFunc("失去焦点时自动隐藏主悬浮框", "Auto-Hide Main Panel When Focus Is Lost")).Style(s.Grow(1), s.FontSize(12.5))
+			uikit.ToggleSwitch(sc.hideBlur, "Hide on Blur", "", nil)
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Text(i18n.TFunc("登录系统时开机自启", "Launch Automatically at System Login")).Style(s.Grow(1), s.FontSize(12.5))
+			uikit.ToggleSwitch(sc.openLogin, "Open at Login", "", nil)
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Text(i18n.TFunc("自动感知并挂载新近剪贴板内容", "Auto-Attach Recent Clipboard Context")).Style(s.Grow(1), s.FontSize(12.5))
 			ui.SelectNamed(sc.autoClip, []string{"0", "3", "5", "10", "30"}, func(v string) string {
+				zh := i18n.IsZH()
 				if v == "0" {
+					if zh {
+						return "关闭"
+					}
 					return "Disabled"
 				}
+				if zh {
+					return v + " 秒内"
+				}
 				return v + " seconds"
-			}).Label("Auto-Attach Clipboard").Style(s.Width(150))
-		})
-		ui.Watch(sc.autoClip.Get, func(v, _ string) {
-			sec, _ := strconv.Atoi(v)
-			_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.AutoAttachClipboardSec = sec })
+			}).Label("Auto-Attach Clipboard").Style(s.Width(150), uikit.SquareControl)
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Text("Clipboard History Capacity").Style(s.Grow(1))
-			ui.Select(sc.maxClip, []string{"50", "100", "200", "500"}).Label("Clipboard Capacity").Style(s.Width(150))
+			ui.Text(i18n.TFunc("剪贴板历史最大保留条数", "Clipboard History Retention Limit")).Style(s.Grow(1), s.FontSize(12.5))
+			ui.Select(sc.maxClip, []string{"50", "100", "200", "500"}).Label("Clipboard Capacity").Style(s.Width(150), uikit.SquareControl)
 		})
-		ui.Watch(sc.maxClip.Get, func(v, _ string) {
-			n, _ := strconv.Atoi(v)
-			if n > 0 {
-				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ClipboardMaxItems = n })
-				if sc.hooks.SetMaxClipItems != nil {
-					sc.hooks.SetMaxClipItems(n)
-				}
-			}
-		})
-	})
-
-	ui.Column().Style(uikit.CardBox, s.Gap(10)).Children(func() {
-		count := 0
-		if sc.hooks.AppCount != nil {
-			count = sc.hooks.AppCount()
-		}
-		ui.Text(fmt.Sprintf("Application Index (%d applications indexed)", count)).Style(uikit.SectionHeading)
-		ui.Text("Extra Application Scan Directories (one path per line):").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-		ui.TextArea(sc.extraDirs).Label("Extra application directories").Placeholder("~/Applications\n~/.local/share/applications").Style(s.Height(72), s.Width(s.Fill))
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(10)).Children(func() {
-			ui.PrimaryButton("Save & Rebuild Index").OnClick(func() {
-				var dirs []string
-				for _, line := range strings.Split(sc.extraDirs.Peek(), "\n") {
-					if d := strings.TrimSpace(line); d != "" {
-						dirs = append(dirs, d)
-					}
-				}
-				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ExtraAppDirs = dirs })
-				if sc.hooks.ReloadApps != nil {
-					sc.hooks.ReloadApps()
-				}
-				c.Toast("Rebuilding application index…")
-			})
-			ui.Button("Reset Frecency Usage Ranking").OnClick(func() {
-				if sc.hooks.ResetFrecency != nil {
-					_ = sc.hooks.ResetFrecency()
-					c.Toast("Reset frecency usage scores")
-				}
-			})
-		})
-	})
+	}, s.Gap(10))
 }
 
 func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
-	ui.Text("Global Shortcuts").Style(s.FontSize(20), s.FontWeight(s.Bold))
-	ui.Text("Click any shortcut recorder below and press your desired key combination. Backspace clears a binding.").
-		Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Text(i18n.TFunc("全局快捷键", "Global Shortcuts")).Style(s.FontSize(18), s.FontWeight(s.Bold))
+	ui.Text(i18n.TFunc(
+		"按下呼出快捷键可唤起主搜索框，已唤起状态下再次按下同一组合键即可立即关闭。点击右侧录制框可直接录制新热键（Backspace 清除）。",
+		"Press the summon shortcut once to open the search bar, and press it again to close. Click any recorder box to bind.",
+	)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
-	ui.Column().Style(uikit.CardBox, s.Gap(12)).Children(func() {
-		ui.Text("Core Panels").Style(uikit.SectionHeading)
+	if sc.hooks.PortalHotkeyNote != nil {
+		if note := sc.hooks.PortalHotkeyNote(); note != "" {
+			uikit.Card(func() {
+				ui.Text(note).Style(s.FontSize(11.5), s.TextColor(s.Palette.Warning))
+			}, s.BorderColor(s.Palette.Warning))
+		}
+	}
 
-		sc.renderRecorderRow("Summon Main Launcher Panel", sc.mainKey, func(accel string) {
-			if sc.hooks.RebindMainHotkey != nil {
-				if err := sc.hooks.RebindMainHotkey(accel); err != nil {
-					c.Toast("Shortcut error: " + err.Error())
-					return
-				}
-			}
-			_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.MainShortcut = accel })
-			c.Toast("Updated Main Launcher shortcut")
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			uikit.SectionHeader(uikit.IconBolt, i18n.T("核心呼出 / 关闭热键", "Core Summon / Close Hotkeys"), "", nil)
 		})
 
-		sc.renderRecorderRow("Summon Cursor Super Panel", sc.superKey, func(accel string) {
-			if sc.hooks.RebindSuperHotkey != nil {
-				if err := sc.hooks.RebindSuperHotkey(accel); err != nil {
-					c.Toast("Shortcut error: " + err.Error())
-					return
-				}
-			}
-			_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.SuperPanelShortcut = accel })
-			c.Toast("Updated Super Panel shortcut")
-		})
-	})
-
-	ui.Column().Style(uikit.CardBox, s.Gap(12)).Children(func() {
-		ui.Text("Direct Built-in Tool Global Hotkeys").Style(uikit.SectionHeading)
-		for _, dt := range directHotkeyTargets {
-			targetCopy := dt
-			sig := sc.toolKeys[targetCopy.Code]
-			sc.renderRecorderRow(targetCopy.Label, sig, func(accel string) {
-				if sc.hooks.RebindToolHotkey != nil {
-					if err := sc.hooks.RebindToolHotkey(targetCopy.Code, accel); err != nil {
-						c.Toast("Shortcut error: " + err.Error())
+		sc.renderRecorderRow(
+			"呼出 / 再次按下关闭主搜索框", "Summon / Close Main Search Bar",
+			sc.mainKey,
+			"Alt+Space",
+			func(accel string) {
+				if sc.hooks.RebindMainHotkey != nil {
+					if err := sc.hooks.RebindMainHotkey(accel); err != nil {
+						c.Toast(i18n.T("快捷键占用或无效: ", "Shortcut error: ") + err.Error())
 						return
 					}
 				}
-				_ = sc.cfgStore.Update(func(cfg *store.Config) {
-					if accel == "" {
-						delete(cfg.FeatureShortcuts, targetCopy.Code)
-					} else {
-						cfg.FeatureShortcuts[targetCopy.Code] = accel
+				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.MainShortcut = accel })
+				c.Toast(i18n.T("已更新主搜索栏快捷键: ", "Updated Main Launcher shortcut: ") + accel)
+			},
+		)
+
+		sc.renderRecorderRow(
+			"呼出 / 关闭光标跟随超级面板 (Super Panel)", "Summon / Close Cursor Super Panel",
+			sc.superKey,
+			"Alt+Shift+C",
+			func(accel string) {
+				if sc.hooks.RebindSuperHotkey != nil {
+					if err := sc.hooks.RebindSuperHotkey(accel); err != nil {
+						c.Toast(i18n.T("快捷键占用或无效: ", "Shortcut error: ") + err.Error())
+						return
 					}
-				})
-				c.Toast("Updated hotkey for " + targetCopy.Label)
-			})
+				}
+				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.SuperPanelShortcut = accel })
+				c.Toast(i18n.T("已更新超级面板快捷键", "Updated Super Panel shortcut"))
+			},
+		)
+	}, s.Gap(10))
+
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			uikit.SectionHeader(uikit.IconKey, i18n.T("内建效率工具全局直达热键", "Direct Built-in Tool Global Hotkeys"), "", nil)
+		})
+		for _, dt := range directHotkeyTargets {
+			targetCopy := dt
+			sig := sc.toolKeys[targetCopy.Code]
+			sc.renderRecorderRow(
+				targetCopy.LabelZH, targetCopy.LabelEN,
+				sig,
+				"",
+				func(accel string) {
+					if sc.hooks.RebindToolHotkey != nil {
+						if err := sc.hooks.RebindToolHotkey(targetCopy.Code, accel); err != nil {
+							c.Toast(i18n.T("快捷键冲突: ", "Shortcut error: ") + err.Error())
+							return
+						}
+					}
+					_ = sc.cfgStore.Update(func(cfg *store.Config) {
+						if accel == "" {
+							delete(cfg.FeatureShortcuts, targetCopy.Code)
+						} else {
+							cfg.FeatureShortcuts[targetCopy.Code] = accel
+						}
+					})
+					c.Toast(i18n.T("已保存工具快捷键", "Updated tool hotkey"))
+				},
+			)
 		}
-	})
+	}, s.Gap(10))
 }
 
-func (sc *SettingsController) renderRecorderRow(label string, sig *ui.Signal[ui.KeyShortcut], onCommit func(accel string)) {
-	ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-		ui.Text(label).Style(s.Grow(1), s.FontSize(13))
-		rec := ui.ShortcutRecorder(sig).Label(label).Placeholder("Record Shortcut")
-		rec.OnRecording(func(recording bool) {
-			if sc.hooks.PauseHotkeys != nil {
-				sc.hooks.PauseHotkeys(recording)
+func (sc *SettingsController) renderRecorderRow(labelZH, labelEN string, sig *ui.Signal[ui.KeyShortcut], defaultAccel string, onCommit func(accel string)) {
+	ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Text(i18n.TFunc(labelZH, labelEN)).Style(s.Grow(1), s.FontSize(12.5))
+		ui.DynamicOn(i18n.LangSignal.Get, func(lang string) {
+			ph := "点击录制快捷键"
+			lbl := labelZH
+			if lang == "en-US" {
+				ph = "Record Shortcut"
+				lbl = labelEN
 			}
+			rec := ui.ShortcutRecorder(sig).
+				Label(lbl).
+				Placeholder(ph)
+			rec.OnRecording(func(recording bool) {
+				if sc.hooks.PauseHotkeys != nil {
+					sc.hooks.PauseHotkeys(recording)
+				}
+			})
+			rec.OnChange(func() {
+				onCommit(sig.Peek().Accelerator())
+			})
+			rec.Style(uikit.SquareControl)
 		})
-		rec.OnChange(func() {
-			onCommit(sig.Peek().Accelerator())
-		})
+		if defaultAccel != "" {
+			uikit.SecondaryButtonSM(i18n.TFunc("默认", "Default"), func() {
+				if ks, err := ui.ParseKeyShortcut(defaultAccel); err == nil {
+					sig.Set(ks)
+					onCommit(defaultAccel)
+				}
+			})
+		}
 	})
 }
 
 func (sc *SettingsController) renderToolsPage(c *ui.Context) {
-	ui.Text("Built-in Tools & Custom Keyword Aliases").Style(s.FontSize(20), s.FontWeight(s.Bold))
-	ui.Text("Toggle built-in features, pin actions to the Super Panel, or add comma-separated custom trigger keywords.").
-		Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Text(i18n.TFunc("内建工具与自定义触发词", "Built-in Tools & Custom Keyword Aliases")).Style(s.FontSize(18), s.FontWeight(s.Bold))
 
-	cfg := sc.cfgStore.Get()
-	for _, man := range sc.registry.Manifests() {
-		mCopy := man
-		ui.Column().Style(uikit.CardBox, s.Gap(10)).Children(func() {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-				if mCopy.Icon != nil {
-					ui.Icon(mCopy.Icon).Style(s.FontSize(16))
-				}
-				ui.Text(mCopy.Name).Style(s.FontWeight(s.Bold), s.FontSize(14))
-				ui.Text("— " + mCopy.Description).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
+	uikit.SearchInput(sc.toolFilter, i18n.TFunc(
+		"搜索筛选内建功能名称或关键字…",
+		"Filter built-in features or keywords…",
+	), nil)
 
+	ui.Dynamic(func() {
+		zh := i18n.IsZH()
+		q := strings.ToLower(strings.TrimSpace(sc.toolFilter.Get()))
+
+		for _, man := range sc.registry.Manifests() {
+			mCopy := man
+			var matchedFeatures []core.FeatureSpec
 			for _, feat := range mCopy.Features {
-				fCopy := feat
-				enabledSig := ui.NewSignal(!cfg.DisabledFeatures[fCopy.Code])
-				pinnedSig := ui.NewSignal(cfg.PinnedSuperPanel[fCopy.Code])
-				aliasSig := ui.NewSignal(strings.Join(cfg.CustomAliases[fCopy.Code], ", "))
-
-				ui.Column().Style(
-					s.Padding(8, 10),
-					s.Radius(8),
-					s.Background(s.Palette.Surface.Alpha(0.45)),
-					s.BorderWidth(1),
-					s.BorderColor(s.Palette.Border),
-					s.Gap(6),
-				).Children(func() {
-					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
-							ui.Text(fCopy.Title).Style(s.FontWeight(s.Bold), s.FontSize(13))
-							ui.Text(fCopy.Subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-						})
-						ui.Switch(pinnedSig, "Super Panel").OnClick(func() {
-							_ = sc.cfgStore.Update(func(c *store.Config) {
-								c.PinnedSuperPanel[fCopy.Code] = pinnedSig.Peek()
-							})
-						})
-						ui.Switch(enabledSig, "Enabled").OnClick(func() {
-							_ = sc.cfgStore.Update(func(c *store.Config) {
-								if enabledSig.Peek() {
-									delete(c.DisabledFeatures, fCopy.Code)
-								} else {
-									c.DisabledFeatures[fCopy.Code] = true
-								}
-							})
-						})
-					})
-
-					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text("Custom Aliases:").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-						ui.TextInput(aliasSig).
-							Placeholder("Comma-separated aliases (e.g. j, fmt)…").
-							OnSubmit(func() {
-								saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
-								c.Toast("Saved aliases for " + fCopy.Title)
-							}).
-							Label("Aliases for " + fCopy.Title).
-							Style(s.Grow(1))
-						ui.Button("Save").OnClick(func() {
-							saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
-							c.Toast("Saved aliases for " + fCopy.Title)
-						})
-					})
-				})
+				if q == "" {
+					matchedFeatures = append(matchedFeatures, feat)
+					continue
+				}
+				hay := strings.ToLower(feat.Title + " " + feat.TitleZH + " " + feat.Subtitle + " " + feat.SubtitleZH + " " + strings.Join(feat.Keywords, " "))
+				if strings.Contains(hay, q) {
+					matchedFeatures = append(matchedFeatures, feat)
+				}
 			}
-		})
-	}
+			if len(matchedFeatures) == 0 {
+				continue
+			}
+
+			uikit.Card(func() {
+				uikit.SectionHeader(mCopy.Icon, mCopy.LocalizedName(zh), mCopy.LocalizedDescription(zh), nil)
+
+				for _, feat := range matchedFeatures {
+					fCopy := feat
+					enabledSig := sc.featEnabledSig[fCopy.Code]
+					pinnedSig := sc.featPinnedSig[fCopy.Code]
+					aliasSig := sc.featAliasSig[fCopy.Code]
+					if enabledSig == nil {
+						enabledSig = ui.NewSignal(true)
+						sc.featEnabledSig[fCopy.Code] = enabledSig
+					}
+					if pinnedSig == nil {
+						pinnedSig = ui.NewSignal(false)
+						sc.featPinnedSig[fCopy.Code] = pinnedSig
+					}
+					if aliasSig == nil {
+						aliasSig = ui.NewSignal("")
+						sc.featAliasSig[fCopy.Code] = aliasSig
+					}
+
+					ui.Column().Style(
+						s.Padding(10, 12),
+						s.Radius(0),
+						s.Background(s.Palette.Background),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.Gap(8),
+					).Children(func() {
+						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+								ui.Text(fCopy.LocalizedTitle(zh)).Style(s.FontWeight(s.Semibold), s.FontSize(12.5))
+								ui.Text(fCopy.LocalizedSubtitle(zh)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							})
+							spLabel := "Super Panel"
+							enLabel := "Enabled"
+							if zh {
+								spLabel = "超级面板"
+								enLabel = "启用"
+							}
+							uikit.ToggleSwitch(pinnedSig, "Super Panel "+fCopy.Code, spLabel, nil)
+							uikit.ToggleSwitch(enabledSig, "Enable "+fCopy.Code, enLabel, nil)
+						})
+
+						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+							aliasLbl := "Custom Aliases:"
+							saveLbl := "Save"
+							ph := "Comma-separated keywords (e.g. fmt, j)…"
+							if zh {
+								aliasLbl = "自定义触发词:"
+								saveLbl = "保存"
+								ph = "多个关键字用逗号分隔（如 j, 格式化）…"
+							}
+							ui.Text(aliasLbl).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							ui.TextInput(aliasSig).
+								Placeholder(ph).
+								OnSubmit(func() {
+									saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
+									c.Toast(i18n.T("已保存触发词", "Saved aliases"))
+								}).
+								Label("Aliases for " + fCopy.Code).
+								Style(s.Grow(1), uikit.SquareControl)
+							uikit.SecondaryButtonSM(saveLbl, func() {
+								saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
+								c.Toast(i18n.T("已保存触发词", "Saved aliases"))
+							})
+						})
+					})
+				}
+			}, s.Gap(10))
+		}
+	})
 }
 
 func saveAliases(cs *store.ConfigStore, code, raw string) {
+	normalized := strings.ReplaceAll(raw, "，", ",")
 	var list []string
-	for _, part := range strings.Split(raw, ",") {
+	for _, part := range strings.Split(normalized, ",") {
 		if trimmed := strings.TrimSpace(part); trimmed != "" {
 			list = append(list, trimmed)
 		}
@@ -420,69 +883,141 @@ func saveAliases(cs *store.ConfigStore, code, raw string) {
 }
 
 func (sc *SettingsController) renderBangsPage(c *ui.Context) {
-	ui.Text("Web Search Bangs").Style(s.FontSize(20), s.FontWeight(s.Bold))
-	ui.Text("Type `<prefix> <query>` in the Main Launcher (e.g. `gh mygo` or `g golang`) to search the web instantly.").
-		Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
+		ui.Text(i18n.TFunc("网页快搜 (Web Search Bangs)", "Web Search Bangs")).Style(s.FontSize(18), s.FontWeight(s.Bold), s.Grow(1))
+		uikit.SecondaryButtonSM(i18n.TFunc("恢复默认规则", "Reset Defaults"), func() {
+			defaults := store.DefaultWebBangs()
+			_ = sc.cfgStore.Update(func(cfg *store.Config) {
+				cfg.WebBangs = slices.Clone(defaults)
+			})
+			sc.bangsList.Set(defaults)
+			c.Toast(i18n.T("已恢复默认网页快搜", "Restored default web bangs"))
+		})
+	})
 
-	ui.Column().Style(uikit.CardBox, s.Gap(8)).Children(func() {
-		ui.Text("Add Custom Web Bang").Style(uikit.SectionHeading)
+	ui.Text(i18n.TFunc(
+		"在主搜索栏输入 `<前缀> <关键词>`（例如 `gh mygo` 或 `bd 天气`）即可直接调用默认浏览器检索。",
+		"Type `<prefix> <query>` in the Main Search Bar (e.g. `gh mygo` or `g golang`) to search immediately.",
+	)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			uikit.SectionHeader(uikit.IconPlus, i18n.T("新增自定义搜索指令", "Add Custom Web Bang"), "", nil)
+		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.TextInput(sc.bangPrefix).Placeholder("Prefix (e.g. npm)").Label("Bang prefix").Style(s.Width(130))
-			ui.TextInput(sc.bangName).Placeholder("Display Name").Label("Bang name").Style(s.Width(170))
-			ui.TextInput(sc.bangURL).Placeholder("https://www.npmjs.com/search?q=%s").Label("Bang URL template").Style(s.Grow(1))
-			ui.PrimaryButton("Add").OnClick(func() {
+			ui.TextInput(sc.bangPrefix).Placeholder(i18n.TFunc("前缀 (如 npm)", "Prefix (e.g. npm)")).Label("Bang prefix").Style(s.Width(120), uikit.SquareControl)
+			ui.TextInput(sc.bangName).Placeholder(i18n.TFunc("显示名称", "Display Name")).Label("Bang name").Style(s.Width(150), uikit.SquareControl)
+			ui.TextInput(sc.bangURL).Placeholder("https://www.npmjs.com/search?q=%s").Label("Bang URL template").Style(s.Grow(1), uikit.SquareControl)
+			uikit.PrimaryButton(i18n.TFunc("添加", "Add"), func() {
 				p := strings.TrimSpace(sc.bangPrefix.Peek())
 				n := strings.TrimSpace(sc.bangName.Peek())
 				u := strings.TrimSpace(sc.bangURL.Peek())
 				if p == "" || n == "" || !strings.Contains(u, "%s") {
-					c.Toast("Provide prefix, name, and URL containing %s")
+					c.Toast(i18n.T("请填写前缀、名称以及包含 %s 的 URL", "Provide prefix, name, and URL containing %s"))
 					return
 				}
 				_ = sc.cfgStore.Update(func(cfg *store.Config) {
-					cfg.WebBangs = append(cfg.WebBangs, store.WebBang{Prefix: p, Name: n, URLTemplate: u})
+					idx := slices.IndexFunc(cfg.WebBangs, func(b store.WebBang) bool { return strings.EqualFold(b.Prefix, p) })
+					if idx >= 0 {
+						cfg.WebBangs[idx] = store.WebBang{Prefix: p, Name: n, URLTemplate: u}
+					} else {
+						cfg.WebBangs = append(cfg.WebBangs, store.WebBang{Prefix: p, Name: n, URLTemplate: u})
+					}
 					sc.bangsList.Set(slices.Clone(cfg.WebBangs))
 				})
 				sc.bangPrefix.Set("")
 				sc.bangName.Set("")
 				sc.bangURL.Set("")
-				c.Toast("Added web bang: " + p)
+				c.Toast(i18n.T("已保存网页快搜: ", "Saved web bang: ") + p)
 			})
 		})
-	})
+	}, s.Gap(8))
 
-	for idx, bang := range sc.bangsList.Get() {
-		iCopy := idx
-		bCopy := bang
+	ui.For(sc.bangsList, func(b store.WebBang) string { return b.Prefix + "|" + b.URLTemplate }, func(bCopy store.WebBang) {
 		ui.Row().Style(uikit.CardRow).Children(func() {
-			ui.Text(bCopy.Prefix).Style(uikit.BadgePill, s.FontWeight(s.Bold))
+			uikit.StatusBadge(bCopy.Prefix, components.ToneAccent)
 			ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
-				ui.Text(bCopy.Name).Style(s.FontSize(13), s.FontWeight(s.Bold))
-				ui.Text(bCopy.URLTemplate).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+				ui.Text(bCopy.Name).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+				ui.Text(bCopy.URLTemplate).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			})
-			ui.Button("Remove").OnClick(func() {
+			uikit.DangerButtonSM(i18n.TFunc("删除", "Remove"), func() {
 				_ = sc.cfgStore.Update(func(cfg *store.Config) {
-					if iCopy >= 0 && iCopy < len(cfg.WebBangs) {
-						cfg.WebBangs = slices.Delete(cfg.WebBangs, iCopy, iCopy+1)
-					}
+					cfg.WebBangs = slices.DeleteFunc(cfg.WebBangs, func(x store.WebBang) bool {
+						return x.Prefix == bCopy.Prefix && x.URLTemplate == bCopy.URLTemplate
+					})
 					sc.bangsList.Set(slices.Clone(cfg.WebBangs))
 				})
 			})
 		})
-	}
+	})
 }
 
-func (sc *SettingsController) renderAboutPage() {
-	ui.Text("About myL4uncher").Style(s.FontSize(20), s.FontWeight(s.Bold))
-	ui.Column().Style(uikit.CardBox, s.Gap(8)).Children(func() {
-		ui.Text("myL4uncher — Cross-Platform Native Productivity Suite").Style(s.FontSize(15), s.FontWeight(s.Bold))
-		ui.Text("Powered by 100% pure Go and MyGo GPU Native UI (mygo/ui, CGO_ENABLED=0). Zero WebView runtime.").
-			Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
+	ui.Text(i18n.TFunc("索引、存储管理与关于", "Application Index, Storage & About")).Style(s.FontSize(18), s.FontWeight(s.Bold))
+
+	uikit.Card(func() {
+		ui.Text(func() string {
+			count := 0
+			if sc.hooks.AppCount != nil {
+				count = sc.hooks.AppCount()
+			}
+			if i18n.IsZH() {
+				return fmt.Sprintf("本地应用程序索引（当前已索引 %d 款应用）", count)
+			}
+			return fmt.Sprintf("Application Index (%d applications indexed)", count)
+		}).Style(uikit.SectionHeading)
+
+		ui.Text(i18n.TFunc("附加应用扫描目录（每行一个路径，支持 ~/）：", "Extra Application Scan Directories (one path per line):")).
+			Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+		ui.TextArea(sc.extraDirs).
+			Label("Extra application directories").
+			Placeholder("~/Applications\n~/.local/share/applications").
+			Style(s.Height(76), s.Width(s.Fill), uikit.SquareControl)
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {
+			uikit.PrimaryButtonSM(i18n.TFunc("保存并重建应用索引", "Save & Rebuild Index"), func() {
+				var dirs []string
+				for _, line := range strings.Split(sc.extraDirs.Peek(), "\n") {
+					if d := strings.TrimSpace(line); d != "" {
+						dirs = append(dirs, d)
+					}
+				}
+				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ExtraAppDirs = dirs })
+				if sc.hooks.ReloadApps != nil {
+					sc.hooks.ReloadApps()
+				}
+				c.Toast(i18n.T("正在后台重建应用索引…", "Rebuilding application index…"))
+			})
+			uikit.SecondaryButtonSM(i18n.TFunc("清空剪贴板历史", "Clear Clipboard History"), func() {
+				if sc.hooks.ClearClipHistory != nil {
+					sc.hooks.ClearClipHistory()
+					c.Toast(i18n.T("已清空未固定的剪贴板记录", "Cleared unpinned clipboard entries"))
+				}
+			})
+			uikit.SecondaryButtonSM(i18n.TFunc("重置使用频率权重", "Reset Frecency"), func() {
+				if sc.hooks.ResetFrecency != nil {
+					_ = sc.hooks.ResetFrecency()
+					c.Toast(i18n.T("已重置历史排序权重", "Reset frecency usage scores"))
+				}
+			})
+			if sc.hooks.OpenDataDir != nil {
+				uikit.SecondaryButtonSM(i18n.TFunc("打开数据目录", "Open Data Folder"), sc.hooks.OpenDataDir)
+			}
+		})
+	}, s.Gap(10))
+
+	uikit.Card(func() {
+		uikit.SectionHeader(uikit.IconBolt, "myL4uncher", "Powered by MyGo + github.com/scriptk1d/nothing", nil)
+		ui.Text(i18n.TFunc(
+			"100% 纯 Go + MyGo 原生 GPU 渲染 (mygo/ui, CGO_ENABLED=0) + scriptk1d/nothing 组件体系的跨平台生产力启动器，零 WebView 依赖。",
+			"Cross-platform native GPU productivity launcher built in 100% pure Go on MyGo (mygo/ui, CGO_ENABLED=0) and scriptk1d/nothing.",
+		)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		ui.Divider()
-		ui.Text("Keyboard Reference:").Style(uikit.SectionHeading)
-		ui.Text("• Enter: Open selected app / copy instant answer / enter built-in tool").Style(s.FontSize(12))
-		ui.Text("• Cmd/Ctrl + K: Open contextual secondary action palette").Style(s.FontSize(12))
-		ui.Text("• Cmd/Ctrl + D: Detach active inline tool into an independent resizable window").Style(s.FontSize(12))
-		ui.Text("• Cmd/Ctrl + Shift + V: Attach current clipboard content as context chip").Style(s.FontSize(12))
-		ui.Text("• Backspace (on empty SubInput) / Escape: Exit active tool or dismiss panel").Style(s.FontSize(12))
-	})
+		ui.Text(i18n.TFunc("快捷操作速查：", "Keyboard Shortcuts Cheat Sheet:")).Style(uikit.SectionHeading)
+		ui.Text(i18n.TFunc("• Alt + Space：唤起主搜索框；已打开时再次按下立即关闭", "• Alt + Space: Summon search bar; press again while open to dismiss")).Style(s.FontSize(12))
+		ui.Text(i18n.TFunc("• 按住搜索框左侧闪电图标拖动：自由调整唤起显示位置并自动记忆", "• Drag lightning bolt icon: Freely move and remember summon position")).Style(s.FontSize(12))
+		ui.Text(i18n.TFunc("• ↓ (空输入时)：展开常用与最近使用的内建工具列表", "• Down Arrow (when empty): Unfold pinned and recent tools")).Style(s.FontSize(12))
+		ui.Text(i18n.TFunc("• Cmd/Ctrl + K：打开动作面板与 nothing 实时主题切换器", "• Cmd/Ctrl + K: Open action palette & live nothing theme switcher")).Style(s.FontSize(12))
+		ui.Text(i18n.TFunc("• Cmd/Ctrl + D：将当前内联工具分离为独立可缩放/置顶窗口", "• Cmd/Ctrl + D: Detach active inline tool into an independent resizable window")).Style(s.FontSize(12))
+	}, s.Gap(8))
 }

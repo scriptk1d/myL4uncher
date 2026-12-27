@@ -13,6 +13,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
@@ -30,15 +31,19 @@ func NewProvider(cfgStore *store.ConfigStore) *Provider {
 // Manifest declares file action, directory browser, and web search features.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
-		ID:          "navigator",
-		Name:        "Files & Web Navigator",
-		Description: "Browse filesystem paths, perform file actions, open URLs, and run web search bangs",
-		Icon:        uikit.IconFolder,
+		ID:            "navigator",
+		Name:          "Files & Web Navigator",
+		NameZH:        "文件浏览与网页快搜",
+		Description:   "Browse filesystem paths, perform file actions, open URLs, and run web search bangs",
+		DescriptionZH: "本地路径 Tab 补全浏览、文件快捷动作、URL 直达与自定义网页快搜",
+		Icon:          uikit.IconFolder,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "navigator.files",
-				Title:      "File & Folder Actions",
-				Subtitle:   "Open, reveal in file manager, copy path, Quick Look, or move files to trash",
+				Title:      "File & Folder Browser",
+				TitleZH:    "本地文件与目录浏览器",
+				Subtitle:   "Open, filter, reveal in file manager, copy path, Quick Look, or move files to trash",
+				SubtitleZH: "实时浏览本地目录、按名称过滤、定位文件、复制路径或移入回收站",
 				Keywords:   []string{"files", "browse", "finder", "explorer", "文件", "目录"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
@@ -50,7 +55,9 @@ func (p *Provider) Manifest() core.ToolManifest {
 			{
 				Code:       "navigator.web_open",
 				Title:      "Open URL or Search Web",
-				Subtitle:   "Open recognized URL in default browser or search Google",
+				TitleZH:    "打开网址或网页搜索",
+				Subtitle:   "Open recognized URL in default browser or search the web",
+				SubtitleZH: "使用默认浏览器打开链接或一键搜索所选文本",
 				Keywords:   []string{"web", "url", "browser", "google", "网页", "搜索"},
 				Mode:       core.ModeInstantAction,
 				SuperPanel: true,
@@ -69,6 +76,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 	if trimmed == "" {
 		return nil
 	}
+	zh := i18n.PeekZH()
 	var out []core.Candidate
 
 	// 1. Web Search Bangs (e.g. "gh mygo", "g golang")
@@ -80,13 +88,17 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 				if strings.ToLower(bang.Prefix) == prefix {
 					targetURL := strings.ReplaceAll(bang.URLTemplate, "%s", url.QueryEscape(searchTerm))
 					bCopy := bang
+					badge := "Web Bang"
+					if zh {
+						badge = "网页快搜"
+					}
 					out = append(out, core.Candidate{
 						ID:          "bang:" + bCopy.Prefix,
 						FeatureCode: "navigator.web_open",
 						ToolID:      "navigator",
 						Title:       fmt.Sprintf("%s: %s", bCopy.Name, searchTerm),
 						Subtitle:    targetURL,
-						Badge:       "Web Bang",
+						Badge:       badge,
 						Score:       1200,
 						Icon:        uikit.IconGlobe,
 						Mode:        core.ModeInstantAction,
@@ -103,12 +115,18 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 	// 2. Direct URL recognition
 	if payload.HasTag(core.PayloadURL) && !strings.ContainsAny(trimmed, " \t\r\n") {
 		targetURL := normalizeURL(trimmed)
+		title := "Open URL: " + targetURL
+		sub := "Open in default web browser"
+		if zh {
+			title = "打开链接: " + targetURL
+			sub = "在系统默认浏览器中访问该网址"
+		}
 		out = append(out, core.Candidate{
 			ID:          "url:" + targetURL,
 			FeatureCode: "navigator.web_open",
 			ToolID:      "navigator",
-			Title:       "Open URL: " + targetURL,
-			Subtitle:    "Open in default web browser",
+			Title:       title,
+			Subtitle:    sub,
 			Badge:       "URL",
 			Score:       1190,
 			Icon:        uikit.IconGlobe,
@@ -120,31 +138,36 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 		})
 	}
 
-	// 3. Live Filesystem Path Completion (e.g. "~/", "/etc", "./")
+	// 3. Live Filesystem Path Completion with Tab drill-down
 	if payload.HasTag(core.PayloadPath) {
 		expanded := core.ExpandUserPath(trimmed)
-		out = append(out, buildPathCandidates(trimmed, expanded)...)
+		out = append(out, buildPathCandidates(trimmed, expanded, zh)...)
 	}
 
 	return out
 }
 
-func buildPathCandidates(raw, expanded string) []core.Candidate {
+func buildPathCandidates(raw, expanded string, zh bool) []core.Candidate {
 	var out []core.Candidate
 	dir := expanded
 	filterPrefix := ""
 	st, err := os.Stat(expanded)
 	if err == nil && !st.IsDir() {
 		pCopy := expanded
+		fileBadge := "File"
+		if zh {
+			fileBadge = "文件"
+		}
 		out = append(out, core.Candidate{
-			ID:       "path:" + pCopy,
-			ToolID:   "navigator",
-			Title:    filepath.Base(pCopy),
-			Subtitle: pCopy,
-			Badge:    "File",
-			Score:    1160,
-			Icon:     uikit.IconFolder,
-			Mode:     core.ModeInstantAction,
+			ID:         "path:" + pCopy,
+			ToolID:     "navigator",
+			Title:      filepath.Base(pCopy),
+			Subtitle:   pCopy,
+			Badge:      fileBadge,
+			Completion: pCopy,
+			Score:      1160,
+			Icon:       uikit.IconFolder,
+			Mode:       core.ModeInstantAction,
 			Activate: func(host core.HostContext) {
 				host.HideLauncher()
 				_ = mygo.Shell.OpenPath(pCopy)
@@ -166,6 +189,7 @@ func buildPathCandidates(raw, expanded string) []core.Candidate {
 	if err != nil {
 		return out
 	}
+	sep := string(os.PathSeparator)
 	count := 0
 	for _, ent := range entries {
 		name := ent.Name()
@@ -176,19 +200,30 @@ func buildPathCandidates(raw, expanded string) []core.Candidate {
 			continue
 		}
 		full := filepath.Join(dir, name)
+		isDir := ent.IsDir()
 		badge := "File"
-		if ent.IsDir() {
-			badge = "Folder"
+		if isDir {
+			badge = "Folder · Tab"
+			if zh {
+				badge = "目录 · Tab 进入"
+			}
+		} else if zh {
+			badge = "文件"
+		}
+		completion := full
+		if isDir && !strings.HasSuffix(completion, sep) {
+			completion += sep
 		}
 		out = append(out, core.Candidate{
-			ID:       "path:" + full,
-			ToolID:   "navigator",
-			Title:    name,
-			Subtitle: full,
-			Badge:    badge,
-			Score:    1100 - count,
-			Icon:     uikit.IconFolder,
-			Mode:     core.ModeInstantAction,
+			ID:         "path:" + full,
+			ToolID:     "navigator",
+			Title:      name,
+			Subtitle:   full,
+			Badge:      badge,
+			Completion: completion,
+			Score:      1100 - count,
+			Icon:       uikit.IconFolder,
+			Mode:       core.ModeInstantAction,
 			Activate: func(host core.HostContext) {
 				host.HideLauncher()
 				_ = mygo.Shell.OpenPath(full)
@@ -198,7 +233,7 @@ func buildPathCandidates(raw, expanded string) []core.Candidate {
 			},
 		})
 		count++
-		if count >= 20 {
+		if count >= 24 {
 			break
 		}
 	}
@@ -206,18 +241,22 @@ func buildPathCandidates(raw, expanded string) []core.Candidate {
 }
 
 func fileActionItems(path string, host core.HostContext) []core.ActionItem {
+	openLbl, revLbl, cpLbl, trashLbl := "Open with Default App", "Reveal in File Manager", "Copy Full Path", "Move to Trash"
+	if i18n.PeekZH() {
+		openLbl, revLbl, cpLbl, trashLbl = "使用默认程序打开", "在文件管理器中定位", "复制完整路径", "移入回收站"
+	}
 	items := []core.ActionItem{
-		{ID: "open", Title: "Open with Default App", Detail: path, Run: func() {
+		{ID: "open", Title: openLbl, Detail: path, Run: func() {
 			host.HideLauncher()
 			_ = mygo.Shell.OpenPath(path)
 		}},
-		{ID: "reveal", Title: "Reveal in File Manager", Detail: path, Run: func() {
+		{ID: "reveal", Title: revLbl, Detail: path, Run: func() {
 			host.HideLauncher()
 			_ = mygo.Shell.RevealItem(path)
 		}},
-		{ID: "copy-path", Title: "Copy Full Path", Detail: path, Run: func() {
+		{ID: "copy-path", Title: cpLbl, Detail: path, Run: func() {
 			host.CopyText(path)
-			host.Toast("Copied path")
+			host.Toast(i18n.T("已复制路径", "Copied path"))
 		}},
 	}
 	if runtime.GOOS == "darwin" {
@@ -228,9 +267,9 @@ func fileActionItems(path string, host core.HostContext) []core.ActionItem {
 		})
 	}
 	items = append(items, core.ActionItem{
-		ID: "trash", Title: "Move to Trash", Destructive: true, Run: func() {
+		ID: "trash", Title: trashLbl, Destructive: true, Run: func() {
 			if err := mygo.Shell.TrashItem(path); err == nil {
-				host.Toast("Moved to Trash")
+				host.Toast(i18n.T("已移入回收站", "Moved to Trash"))
 			} else {
 				host.Toast("Trash failed: " + err.Error())
 			}
@@ -265,7 +304,7 @@ func (p *Provider) ExecuteInstant(featureCode string, query string, payload core
 	return true
 }
 
-// OpenSession opens an interactive directory & file action browser.
+// OpenSession opens a reactive interactive directory & file action browser.
 func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	startDir, _ := os.UserHomeDir()
 	var files []string
@@ -281,105 +320,165 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		}
 	}
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set("Enter directory path to browse…")
-	}
-	if ctx.SubInput != nil && len(files) == 0 {
-		ctx.SubInput.Set(startDir)
+		ctx.SubPlaceholder.Set(i18n.T("输入目录路径直接跳转，或输入关键字过滤当前目录文件…", "Enter directory path to jump or keyword to filter files…"))
 	}
 	return &fileSession{
-		ctx:   ctx,
-		files: files,
-		dir:   ui.NewSignal(startDir),
+		ctx:        ctx,
+		files:      files,
+		dir:        ui.NewSignal(startDir),
+		showHidden: ui.NewSignal(false),
 	}
 }
 
 type fileSession struct {
-	ctx   core.SessionContext
-	files []string
-	dir   *ui.Signal[string]
+	ctx        core.SessionContext
+	files      []string
+	dir        *ui.Signal[string]
+	showHidden *ui.Signal[bool]
 }
 
 func (fs *fileSession) ManifestID() string         { return "navigator" }
 func (fs *fileSession) FeatureCode() string        { return "navigator.files" }
-func (fs *fileSession) Title() string              { return "File Navigator" }
+func (fs *fileSession) Title() string              { return i18n.T("文件浏览", "File Navigator") }
 func (fs *fileSession) Icon() *ui.SVG              { return uikit.IconFolder }
-func (fs *fileSession) PreferredHeight() int       { return 500 }
+func (fs *fileSession) PreferredHeight() int       { return 520 }
 func (fs *fileSession) Close()                     {}
 func (fs *fileSession) Actions() []core.ActionItem { return nil }
 
 func (fs *fileSession) Render() {
 	if len(fs.files) == 0 && fs.ctx.SubInput != nil {
 		ui.Watch(fs.ctx.SubInput.Get, func(v, _ string) {
-			exp := core.ExpandUserPath(v)
-			if st, err := os.Stat(exp); err == nil && st.IsDir() {
-				fs.dir.Set(exp)
+			trimmed := strings.TrimSpace(v)
+			if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "~") || (len(trimmed) >= 3 && trimmed[1] == ':') {
+				exp := core.ExpandUserPath(trimmed)
+				if st, err := os.Stat(exp); err == nil && st.IsDir() {
+					fs.dir.Set(exp)
+				}
 			}
 		})
 	}
+
 	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(8)).Children(func() {
-		if len(fs.files) > 0 {
-			ui.Text(fmt.Sprintf("Selected Files (%d)", len(fs.files))).Style(uikit.SectionHeading)
-			for _, f := range fs.files {
-				pCopy := f
-				fs.renderFileRow(filepath.Base(pCopy), pCopy, false)
-			}
-			return
-		}
-		curDir := fs.dir.Get()
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(curDir).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
-			ui.Button("Up ↑").OnClick(func() {
-				parent := filepath.Dir(curDir)
-				fs.dir.Set(parent)
-				if fs.ctx.SubInput != nil {
-					fs.ctx.SubInput.Set(parent)
+		ui.Dynamic(func() {
+			if len(fs.files) > 0 {
+				ui.Text(fmt.Sprintf(i18n.T("已选中的文件 (%d)", "Selected Files (%d)"), len(fs.files))).Style(uikit.SectionHeading)
+				for _, f := range fs.files {
+					pCopy := f
+					st, _ := os.Stat(pCopy)
+					isDir := st != nil && st.IsDir()
+					meta := pCopy
+					if st != nil && !isDir {
+						meta = fmt.Sprintf("%s  ·  %s", formatBytes(st.Size()), pCopy)
+					}
+					fs.renderFileRow(filepath.Base(pCopy), pCopy, meta, isDir)
 				}
+				return
+			}
+
+			curDir := fs.dir.Get()
+			showDots := fs.showHidden.Get()
+			filterTerm := ""
+			if fs.ctx.SubInput != nil {
+				rawSub := strings.TrimSpace(fs.ctx.SubInput.Get())
+				if !strings.HasPrefix(rawSub, "/") && !strings.HasPrefix(rawSub, "~") && !(len(rawSub) >= 3 && rawSub[1] == ':') {
+					filterTerm = strings.ToLower(rawSub)
+				}
+			}
+
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(curDir).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
+				uikit.ToggleSwitch(fs.showHidden, "Show Hidden Files", i18n.T("隐藏文件", "Hidden"), nil)
+				uikit.SecondaryButtonSM(i18n.T("上级 ↑", "Up ↑"), func() {
+					parent := filepath.Dir(curDir)
+					fs.dir.Set(parent)
+					if fs.ctx.SubInput != nil {
+						fs.ctx.SubInput.Set("")
+					}
+				})
+				uikit.SecondaryButtonSM(i18n.T("在管理器打开", "Open Dir"), func() {
+					_ = mygo.Shell.OpenPath(curDir)
+				})
 			})
-			ui.Button("Reveal").OnClick(func() { _ = mygo.Shell.OpenPath(curDir) })
+
+			entries, err := os.ReadDir(curDir)
+			if err != nil {
+				ui.Text("Unable to read directory: " + err.Error()).Style(s.TextColor(s.Palette.Danger))
+				return
+			}
+			shown := 0
+			for _, ent := range entries {
+				name := ent.Name()
+				if !showDots && strings.HasPrefix(name, ".") {
+					continue
+				}
+				if filterTerm != "" && !strings.Contains(strings.ToLower(name), filterTerm) {
+					continue
+				}
+				full := filepath.Join(curDir, name)
+				meta := full
+				if info, err := ent.Info(); err == nil {
+					if ent.IsDir() {
+						meta = fmt.Sprintf("DIR  ·  %s", info.ModTime().Format("2006-01-02 15:04"))
+					} else {
+						meta = fmt.Sprintf("%s  ·  %s", formatBytes(info.Size()), info.ModTime().Format("2006-01-02 15:04"))
+					}
+				}
+				fs.renderFileRow(name, full, meta, ent.IsDir())
+				shown++
+				if shown >= 100 {
+					break
+				}
+			}
 		})
-		entries, err := os.ReadDir(curDir)
-		if err != nil {
-			ui.Text("Unable to read directory: " + err.Error()).Style(s.TextColor(s.Palette.Danger))
-			return
-		}
-		shown := 0
-		for _, ent := range entries {
-			if strings.HasPrefix(ent.Name(), ".") {
-				continue
-			}
-			full := filepath.Join(curDir, ent.Name())
-			fs.renderFileRow(ent.Name(), full, ent.IsDir())
-			shown++
-			if shown >= 80 {
-				break
-			}
-		}
 	})
 }
 
-func (fs *fileSession) renderFileRow(name, fullPath string, isDir bool) {
+func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 	ui.Row().Style(uikit.CardRow).Children(func() {
 		ui.Icon(uikit.IconFolder)
 		ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-			ui.Text(name).Style(s.SingleLine(true), s.FontSize(13))
-			ui.Text(fullPath).Style(s.SingleLine(true), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			ui.Text(name).Style(s.SingleLine(true), s.FontSize(13), s.FontWeight(s.Bold))
+			ui.Text(meta).Style(s.SingleLine(true), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		})
 		if isDir {
-			ui.Button("Browse").OnClick(func() {
+			ui.Button(i18n.T("进入", "Browse")).Style(uikit.SquareControl).OnClick(func() {
 				fs.dir.Set(fullPath)
 				if fs.ctx.SubInput != nil {
-					fs.ctx.SubInput.Set(fullPath)
+					fs.ctx.SubInput.Set("")
 				}
 			})
 		}
-		ui.Button("Reveal").OnClick(func() { _ = mygo.Shell.RevealItem(fullPath) })
-		ui.PrimaryButton("Open").OnClick(func() {
+		ui.Button(i18n.T("复制路径", "Copy Path")).Style(uikit.SquareControl).OnClick(func() {
+			if fs.ctx.CopyText != nil {
+				fs.ctx.CopyText(fullPath)
+			}
+			if fs.ctx.Toast != nil {
+				fs.ctx.Toast(i18n.T("已复制路径", "Copied path"))
+			}
+		})
+		ui.Button(i18n.T("定位", "Reveal")).Style(uikit.SquareControl).OnClick(func() {
+			_ = mygo.Shell.RevealItem(fullPath)
+		})
+		ui.PrimaryButton(i18n.T("打开", "Open")).Style(uikit.SquareControl).OnClick(func() {
 			if fs.ctx.RequestHide != nil {
 				fs.ctx.RequestHide()
 			}
 			_ = mygo.Shell.OpenPath(fullPath)
 		})
 	})
+}
+
+func formatBytes(b int64) string {
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(b)/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 func (p *Provider) webBangs() []store.WebBang {

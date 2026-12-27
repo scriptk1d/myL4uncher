@@ -1,6 +1,7 @@
 package apps
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
@@ -17,6 +19,7 @@ import (
 
 type indexedApp struct {
 	app    mygo.InstalledApp
+	nameZH string
 	where  string
 	target search.Target
 }
@@ -87,8 +90,20 @@ func (p *Provider) RefreshAsync() {
 			if idShort := cleanDesktopID(a.ID); idShort != "" && !strings.EqualFold(idShort, a.Name) {
 				aliases = append(aliases, idShort)
 			}
+
+			var nameZH string
+			if runtime.GOOS == "linux" && strings.HasSuffix(strings.ToLower(a.Path), ".desktop") {
+				zhTitle, extraTokens := parseDesktopEntryAliases(a.Path)
+				nameZH = zhTitle
+				aliases = append(aliases, extraTokens...)
+			}
+			if nameZH != "" && !strings.EqualFold(nameZH, a.Name) {
+				aliases = append(aliases, a.Name, nameZH)
+			}
+
 			list = append(list, indexedApp{
 				app:    a,
+				nameZH: nameZH,
 				where:  loc,
 				target: search.NewTarget("app:"+key, a.Name, loc, aliases, 15),
 			})
@@ -103,6 +118,56 @@ func (p *Provider) RefreshAsync() {
 			p.onUpdated()
 		}
 	}()
+}
+
+// parseDesktopEntryAliases extracts localized Chinese names and search keywords from a freedesktop .desktop file.
+func parseDesktopEntryAliases(path string) (string, []string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", nil
+	}
+	defer f.Close()
+
+	var nameZH string
+	var tokens []string
+	inEntry := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inEntry = line == "[Desktop Entry]"
+			if !inEntry && nameZH != "" {
+				break
+			}
+			continue
+		}
+		if !inEntry {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || v == "" {
+			continue
+		}
+		switch k {
+		case "Name[zh_CN]", "Name[zh_TW]", "Name[zh]":
+			if nameZH == "" {
+				nameZH = v
+			}
+			tokens = append(tokens, v)
+		case "GenericName", "GenericName[zh_CN]":
+			tokens = append(tokens, v)
+		case "Keywords", "Keywords[zh_CN]":
+			for _, kw := range strings.Split(v, ";") {
+				if kw = strings.TrimSpace(kw); kw != "" {
+					tokens = append(tokens, kw)
+				}
+			}
+		}
+	}
+	return nameZH, tokens
 }
 
 func (p *Provider) scanExtraDirs() []mygo.InstalledApp {
@@ -146,51 +211,73 @@ func (p *Provider) scanExtraDirs() []mygo.InstalledApp {
 // Manifest returns the built-in manifest for application search and system commands.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
-		ID:          "apps",
-		Name:        "Applications & System",
-		Description: "Launch installed applications with Pinyin/fuzzy matching and run system actions",
-		Icon:        uikit.IconApps,
+		ID:            "apps",
+		Name:          "Applications & System",
+		NameZH:        "应用启动与系统命令",
+		Description:   "Launch installed applications with Pinyin/fuzzy matching and run system actions",
+		DescriptionZH: "支持拼音全拼/首字母/模糊匹配启动本地应用及系统快捷操作",
+		Icon:          uikit.IconApps,
 		Features: []core.FeatureSpec{
 			{
-				Code:     "apps.theme_toggle",
-				Title:    "Toggle Dark / Light Mode",
-				Subtitle: "Switch application appearance between dark and light themes",
-				Keywords: []string{"dark", "light", "theme", "appearance", "深色", "浅色", "暗黑", "主题"},
-				Mode:     core.ModeInstantAction,
-				Triggers: []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "theme"}},
+				Code:       "apps.theme_toggle",
+				Title:      "Toggle Dark / Light Mode",
+				TitleZH:    "切换深色 / 浅色主题",
+				Subtitle:   "Switch application appearance between dark and light themes",
+				SubtitleZH: "在深色与浅色界面外观之间一键切换",
+				Keywords:   []string{"dark", "light", "theme", "appearance", "深色", "浅色", "暗黑", "主题"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "theme"}},
 			},
 			{
-				Code:     "apps.reload_index",
-				Title:    "Reload Application Index",
-				Subtitle: "Rescan installed desktop applications and clear cached icons",
-				Keywords: []string{"reload", "refresh", "reindex", "rescan", "刷新应用", "重建索引"},
-				Mode:     core.ModeInstantAction,
-				Triggers: []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "reindex"}},
+				Code:       "apps.open_downloads",
+				Title:      "Open Downloads Folder",
+				TitleZH:    "打开下载目录 (Downloads)",
+				Subtitle:   "Open user's Downloads directory in the system file manager",
+				SubtitleZH: "在系统文件管理器中打开当前用户的 Downloads 下载文件夹",
+				Keywords:   []string{"downloads", "dl", "下载", "下载目录"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "downloads"}},
 			},
 			{
-				Code:     "apps.open_userdata",
-				Title:    "Open Data Directory",
-				Subtitle: "Reveal myL4uncher configuration, clipboard, and notes folder",
-				Keywords: []string{"userdata", "config folder", "data dir", "数据目录", "配置目录"},
-				Mode:     core.ModeInstantAction,
-				Triggers: []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "userdata"}},
+				Code:       "apps.reload_index",
+				Title:      "Reload Application Index",
+				TitleZH:    "刷新重建应用索引",
+				Subtitle:   "Rescan installed desktop applications and clear cached icons",
+				SubtitleZH: "重新扫描系统已安装应用与附加目录并清空图标缓存",
+				Keywords:   []string{"reload", "refresh", "reindex", "rescan", "刷新应用", "重建索引"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "reindex"}},
+			},
+			{
+				Code:       "apps.open_userdata",
+				Title:      "Open Data Directory",
+				TitleZH:    "打开配置与数据目录",
+				Subtitle:   "Reveal myL4uncher configuration, clipboard, and notes folder",
+				SubtitleZH: "打开存放配置文件、剪贴板历史和随手记的本地目录",
+				Keywords:   []string{"userdata", "config folder", "data dir", "数据目录", "配置目录"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "userdata"}},
 			},
 			{
 				Code:       "settings.open",
 				Title:      "Settings & Preferences",
-				Subtitle:   "Configure global shortcuts, appearance, built-in tools, and web bangs",
+				TitleZH:    "设置与偏好中心",
+				Subtitle:   "Configure global shortcuts, Gaussian blur, opacity, built-in tools, and web bangs",
+				SubtitleZH: "配置全局快捷键、高斯模糊、透明度、内建工具开关与网页快搜",
 				Keywords:   []string{"settings", "preferences", "config", "hotkey", "shortcut", "设置", "偏好", "快捷键"},
 				Mode:       core.ModeWindow,
 				SuperPanel: true,
 				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "settings"}},
 			},
 			{
-				Code:     "apps.quit",
-				Title:    "Quit myL4uncher",
-				Subtitle: "Exit the background launcher process completely",
-				Keywords: []string{"quit", "exit", "退出"},
-				Mode:     core.ModeInstantAction,
-				Triggers: []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "quit"}},
+				Code:       "apps.quit",
+				Title:      "Quit myL4uncher",
+				TitleZH:    "退出 myL4uncher",
+				Subtitle:   "Exit the background launcher process completely",
+				SubtitleZH: "完全退出后台常驻启动器进程",
+				Keywords:   []string{"quit", "exit", "退出"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "quit"}},
 			},
 		},
 	}
@@ -199,10 +286,17 @@ func (p *Provider) Manifest() core.ToolManifest {
 // DynamicCandidates matches installed applications against query.
 func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.Candidate {
 	q := strings.TrimSpace(query)
-	// When a non-empty clipboard payload chip is explicitly attached and query is empty,
-	// let context-matched built-in tools take priority over the full installed app list.
 	if q == "" && !payload.IsEmpty() {
 		return nil
+	}
+	if q == "" {
+		return nil
+	}
+
+	zh := i18n.PeekZH()
+	badgeLabel := "Application"
+	if zh {
+		badgeLabel = "应用程序"
 	}
 
 	p.mu.RLock()
@@ -211,22 +305,23 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 
 	var out []core.Candidate
 	for _, item := range snapshot {
-		if q == "" {
-			continue
-		}
 		score, ok := search.Score(item.target, q)
 		if !ok {
 			continue
 		}
 		appCopy := item.app
+		displayTitle := appCopy.Name
+		if zh && item.nameZH != "" {
+			displayTitle = item.nameZH
+		}
 		whereCopy := item.where
 		id := item.target.ID
 		out = append(out, core.Candidate{
 			ID:       id,
 			ToolID:   "apps",
-			Title:    appCopy.Name,
+			Title:    displayTitle,
 			Subtitle: whereCopy,
-			Badge:    "Application",
+			Badge:    badgeLabel,
 			Score:    score,
 			Icon:     uikit.IconApps,
 			Bitmap:   func() *ui.Bitmap { return p.iconBitmap(appCopy) },
@@ -236,10 +331,14 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 				_ = mygo.Shell.LaunchApp(appCopy)
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
+				openLbl, revLbl, cpLbl := "Open Application", "Reveal in File Manager", "Copy Application Path"
+				if i18n.PeekZH() {
+					openLbl, revLbl, cpLbl = "启动应用程序", "在文件管理器中显示", "复制应用路径"
+				}
 				actions := []core.ActionItem{
 					{
 						ID:    "launch",
-						Title: "Open Application",
+						Title: openLbl,
 						Run: func() {
 							host.HideLauncher()
 							_ = mygo.Shell.LaunchApp(appCopy)
@@ -250,7 +349,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 					actions = append(actions,
 						core.ActionItem{
 							ID:     "reveal",
-							Title:  "Reveal in File Manager",
+							Title:  revLbl,
 							Detail: appCopy.Path,
 							Run: func() {
 								host.HideLauncher()
@@ -259,11 +358,11 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 						},
 						core.ActionItem{
 							ID:     "copy-path",
-							Title:  "Copy Application Path",
+							Title:  cpLbl,
 							Detail: appCopy.Path,
 							Run: func() {
 								host.CopyText(appCopy.Path)
-								host.Toast("Copied application path")
+								host.Toast(i18n.T("已复制应用路径", "Copied application path"))
 							},
 						},
 					)
@@ -292,14 +391,21 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 		if p.cfgStore != nil {
 			_ = p.cfgStore.Update(func(c *store.Config) { c.ThemeMode = next })
 		}
-		host.Toast("Switched to " + next + " theme")
+		host.Toast(i18n.T("已切换主题模式: ", "Switched theme: ") + next)
+		return true
+	case "apps.open_downloads":
+		if home, err := os.UserHomeDir(); err == nil {
+			dl := filepath.Join(home, "Downloads")
+			host.HideLauncher()
+			_ = mygo.Shell.OpenPath(dl)
+		}
 		return true
 	case "apps.reload_index":
 		p.iconMu.Lock()
 		p.icons = map[string]*ui.Bitmap{}
 		p.iconMu.Unlock()
 		p.RefreshAsync()
-		host.Toast("Refreshing application index…")
+		host.Toast(i18n.T("正在后台刷新应用索引…", "Refreshing application index…"))
 		return true
 	case "apps.open_userdata":
 		if p.dataDir != "" {

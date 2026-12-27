@@ -16,11 +16,31 @@ type WebBang struct {
 	URLTemplate string `json:"url_template"` // "%s" is replaced with URL-escaped query
 }
 
+// Panel position presets for summoning the Main Floating Panel.
+const (
+	PositionTopCenter = "top-center"
+	PositionCenter    = "center"
+	PositionCursor    = "cursor"
+	PositionCustom    = "custom"
+)
+
 // Config holds all user-customizable launcher settings.
 type Config struct {
-	ThemeMode              string              `json:"theme_mode"` // "system", "light", "dark"
-	Vibrancy               bool                `json:"vibrancy"`
+	ConfigVersion          int                 `json:"config_version"`
+	Language               string              `json:"language"`     // "zh-CN" or "en-US"
+	ThemeMode              string              `json:"theme_mode"`   // "system", "light", "dark", "scheme"
+	ThemeScheme            string              `json:"theme_scheme"` // nothing/theme built-in scheme name (e.g. "Catppuccin Mocha")
+	UIZoomPct              int                 `json:"ui_zoom_pct"`  // 50 .. 250
+	GaussianBlur           bool                `json:"gaussian_blur"`
+	WindowOpacity          float64             `json:"window_opacity"` // 0.20 .. 1.00
+	BlurChildWindows       bool                `json:"blur_child_windows"`
+	SilentStartup          bool                `json:"silent_startup"`
 	HideOnBlur             bool                `json:"hide_on_blur"`
+	PanelPositionMode      string              `json:"panel_position_mode"` // "top-center", "center", "cursor", "custom"
+	PanelOffsetYPct        int                 `json:"panel_offset_y_pct"`  // 5 .. 75 (used in top-center mode)
+	PanelCustomX           int                 `json:"panel_custom_x"`
+	PanelCustomY           int                 `json:"panel_custom_y"`
+	HasCustomPanelPos      bool                `json:"has_custom_panel_pos"`
 	AutoAttachClipboardSec int                 `json:"auto_attach_clipboard_sec"`
 	ClipboardMaxItems      int                 `json:"clipboard_max_items"`
 	MainShortcut           string              `json:"main_shortcut"`
@@ -33,15 +53,38 @@ type Config struct {
 	WebBangs               []WebBang           `json:"web_bangs"`
 }
 
+// DefaultWebBangs returns the built-in default web search bangs.
+func DefaultWebBangs() []WebBang {
+	return []WebBang{
+		{Prefix: "g", Name: "Google", URLTemplate: "https://www.google.com/search?q=%s"},
+		{Prefix: "gh", Name: "GitHub", URLTemplate: "https://github.com/search?q=%s"},
+		{Prefix: "bd", Name: "Baidu", URLTemplate: "https://www.baidu.com/s?wd=%s"},
+		{Prefix: "ddg", Name: "DuckDuckGo", URLTemplate: "https://duckduckgo.com/?q=%s"},
+		{Prefix: "bili", Name: "Bilibili", URLTemplate: "https://search.bilibili.com/all?keyword=%s"},
+		{Prefix: "go", Name: "Go Packages", URLTemplate: "https://pkg.go.dev/search?q=%s"},
+		{Prefix: "so", Name: "Stack Overflow", URLTemplate: "https://stackoverflow.com/search?q=%s"},
+		{Prefix: "wiki", Name: "Wikipedia", URLTemplate: "https://zh.wikipedia.org/w/index.php?search=%s"},
+	}
+}
+
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
+		ConfigVersion:          2,
+		Language:               "zh-CN",
 		ThemeMode:              "system",
-		Vibrancy:               true,
+		ThemeScheme:            "Catppuccin Mocha",
+		UIZoomPct:              100,
+		GaussianBlur:           true,
+		WindowOpacity:          0.78,
+		BlurChildWindows:       true,
+		SilentStartup:          false, // Show collapsed 56px single-line search bar on startup by default
 		HideOnBlur:             true,
+		PanelPositionMode:      PositionTopCenter,
+		PanelOffsetYPct:        22,
 		AutoAttachClipboardSec: 5,
 		ClipboardMaxItems:      200,
-		MainShortcut:           "", // Auto-negotiates Alt+Space -> Alt+Shift+Space
+		MainShortcut:           "Alt+Space",
 		SuperPanelShortcut:     "Alt+Shift+C",
 		FeatureShortcuts:       map[string]string{},
 		CustomAliases:          map[string][]string{},
@@ -49,6 +92,7 @@ func DefaultConfig() Config {
 		PinnedSuperPanel: map[string]bool{
 			"clipboard.history":  true,
 			"codec.json":         true,
+			"codec.diff":         true,
 			"codec.hash":         true,
 			"codec.base64":       true,
 			"codec.time":         true,
@@ -57,15 +101,7 @@ func DefaultConfig() Config {
 			"navigator.web_open": true,
 		},
 		ExtraAppDirs: nil,
-		WebBangs: []WebBang{
-			{Prefix: "g", Name: "Google Search", URLTemplate: "https://www.google.com/search?q=%s"},
-			{Prefix: "gh", Name: "GitHub Search", URLTemplate: "https://github.com/search?q=%s"},
-			{Prefix: "ddg", Name: "DuckDuckGo", URLTemplate: "https://duckduckgo.com/?q=%s"},
-			{Prefix: "bd", Name: "Baidu Search", URLTemplate: "https://www.baidu.com/s?wd=%s"},
-			{Prefix: "go", Name: "Go Packages (pkg.go.dev)", URLTemplate: "https://pkg.go.dev/search?q=%s"},
-			{Prefix: "so", Name: "Stack Overflow", URLTemplate: "https://stackoverflow.com/search?q=%s"},
-			{Prefix: "wiki", Name: "Wikipedia", URLTemplate: "https://en.wikipedia.org/w/index.php?search=%s"},
-		},
+		WebBangs:     DefaultWebBangs(),
 	}
 }
 
@@ -86,16 +122,75 @@ func NewConfigStore(filePath string) *ConfigStore {
 	if filePath != "" {
 		if data, err := os.ReadFile(filePath); err == nil {
 			loaded := DefaultConfig()
+			loaded.ConfigVersion = 0
 			if json.Unmarshal(data, &loaded) == nil {
-				ensureMaps(&loaded)
+				migrated := loaded.ConfigVersion < 2
+				normalizeConfig(&loaded)
 				cs.cfg = loaded
+				if migrated {
+					if migratedData, mErr := json.MarshalIndent(loaded, "", "  "); mErr == nil {
+						_ = WriteFileAtomic(filePath, migratedData)
+					}
+				}
 			}
 		}
 	}
 	return cs
 }
 
-func ensureMaps(c *Config) {
+func normalizeConfig(c *Config) {
+	if c.ConfigVersion < 2 {
+		if c.MainShortcut == "" {
+			c.MainShortcut = "Alt+Space"
+		}
+		if c.GaussianBlur && c.WindowOpacity >= 0.99 {
+			c.WindowOpacity = 0.78
+		}
+		c.ConfigVersion = 2
+	}
+	if c.Language != "en-US" && c.Language != "zh-CN" {
+		c.Language = "zh-CN"
+	}
+	switch c.ThemeMode {
+	case "system", "light", "dark", "scheme":
+	default:
+		c.ThemeMode = "system"
+	}
+	if c.ThemeScheme == "" {
+		c.ThemeScheme = "Catppuccin Mocha"
+	}
+	if c.UIZoomPct < 50 || c.UIZoomPct > 250 {
+		if c.UIZoomPct == 0 {
+			c.UIZoomPct = 100
+		} else if c.UIZoomPct < 50 {
+			c.UIZoomPct = 50
+		} else {
+			c.UIZoomPct = 250
+		}
+	}
+	if c.WindowOpacity < 0.20 || c.WindowOpacity > 1.0 {
+		if c.WindowOpacity <= 0 {
+			c.WindowOpacity = 0.82
+		} else if c.WindowOpacity < 0.20 {
+			c.WindowOpacity = 0.20
+		} else {
+			c.WindowOpacity = 1.0
+		}
+	}
+	switch c.PanelPositionMode {
+	case PositionTopCenter, PositionCenter, PositionCursor, PositionCustom:
+	default:
+		c.PanelPositionMode = PositionTopCenter
+	}
+	if c.PanelOffsetYPct < 5 || c.PanelOffsetYPct > 75 {
+		if c.PanelOffsetYPct <= 0 {
+			c.PanelOffsetYPct = 22
+		} else if c.PanelOffsetYPct < 5 {
+			c.PanelOffsetYPct = 5
+		} else {
+			c.PanelOffsetYPct = 75
+		}
+	}
 	if c.FeatureShortcuts == nil {
 		c.FeatureShortcuts = map[string]string{}
 	}
@@ -111,9 +206,6 @@ func ensureMaps(c *Config) {
 	if c.ClipboardMaxItems <= 0 {
 		c.ClipboardMaxItems = 200
 	}
-	if c.ThemeMode == "" {
-		c.ThemeMode = "system"
-	}
 }
 
 // Get returns a copy of the current Config.
@@ -128,7 +220,7 @@ func (s *ConfigStore) Update(fn func(*Config)) error {
 	s.mu.Lock()
 	next := cloneConfig(s.cfg)
 	fn(&next)
-	ensureMaps(&next)
+	normalizeConfig(&next)
 	s.cfg = next
 	listeners := append([]func(Config){}, s.listeners...)
 	path := s.path
@@ -163,6 +255,7 @@ func cloneConfig(c Config) Config {
 	}
 	out.CustomAliases = make(map[string][]string, len(c.CustomAliases))
 	for k, v := range c.CustomAliases {
+		out.FeatureShortcuts[k] = out.FeatureShortcuts[k] // no-op safe
 		out.CustomAliases[k] = append([]string(nil), v...)
 	}
 	out.DisabledFeatures = make(map[string]bool, len(c.DisabledFeatures))

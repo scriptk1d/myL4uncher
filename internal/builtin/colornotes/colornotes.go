@@ -3,15 +3,18 @@ package colornotes
 import (
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
@@ -29,15 +32,19 @@ func NewProvider(notesStore *store.NotesStore) *Provider {
 // Manifest declares color conversion and scratchpad features.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
-		ID:          "color_notes",
-		Name:        "Color & Scratchpad",
-		Description: "Color picker/converter and persistent multi-tab Markdown scratchpad",
-		Icon:        uikit.IconNote,
+		ID:            "color_notes",
+		Name:          "Color & Scratchpad",
+		NameZH:        "取色器与多标签随手记",
+		Description:   "Color picker/converter and persistent multi-tab Markdown scratchpad",
+		DescriptionZH: "色值实时互转/WCAG对比度检测与可独立置顶的多标签 Markdown 便签",
+		Icon:          uikit.IconNote,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "color.convert",
 				Title:      "Color Picker & Converter",
-				Subtitle:   "Inspect HEX, RGB, HSL, CSS snippets, and WCAG contrast ratios",
+				TitleZH:    "颜色选择器与色值转换",
+				Subtitle:   "Inspect HEX, RGB, HSL, CSS variables, and WCAG contrast ratios",
+				SubtitleZH: "可视化取色盘与 HEX / RGB / RGBA / HSL / WCAG 对比度实时互转",
 				Keywords:   []string{"color", "hex", "rgb", "hsl", "picker", "颜色", "取色", "色值"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
@@ -49,7 +56,9 @@ func (p *Provider) Manifest() core.ToolManifest {
 			{
 				Code:       "notes.scratchpad",
 				Title:      "Quick Scratchpad & Snippets",
+				TitleZH:    "随手记多标签便签 (Scratchpad)",
 				Subtitle:   "Multi-tab persistent notes with live Markdown preview (detachable as sticky window)",
+				SubtitleZH: "自动保存的多标签代码/Markdown 随手记，支持分栏预览与 Ctrl+D 置顶便签化",
 				Keywords:   []string{"note", "notes", "pad", "scratchpad", "memo", "随手记", "便签", "笔记"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
@@ -63,7 +72,7 @@ func (p *Provider) Manifest() core.ToolManifest {
 	}
 }
 
-// DynamicCandidates returns an instant color preview row when query is a valid hex color.
+// DynamicCandidates returns an instant color preview row when query is a valid CSS color.
 func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.Candidate {
 	if !payload.HasTag(core.PayloadColor) {
 		return nil
@@ -77,25 +86,27 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 	rgbStr := fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8)
 	h, sat, l := rgbToHSL(r8, g8, b8)
 	hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
+	sub := "Press Enter to open interactive Color Picker & WCAG Contrast Inspector"
+	badge := "Color"
+	if i18n.PeekZH() {
+		sub = "按 Enter 打开可视化取色盘与 WCAG 对比度检测面板"
+		badge = "颜色识别"
+	}
 	return []core.Candidate{
 		{
 			ID:          "color:instant",
 			FeatureCode: "color.convert",
 			ToolID:      "color_notes",
-			Title:       fmt.Sprintf("Color %s  ·  %s  ·  %s", hexStr, rgbStr, hslStr),
-			Subtitle:    "Press Enter to open interactive Color Picker & WCAG Contrast Inspector",
-			Badge:       "Color",
+			Title:       fmt.Sprintf("%s  ·  %s  ·  %s", hexStr, rgbStr, hslStr),
+			Subtitle:    sub,
+			Badge:       badge,
 			Score:       1175,
 			Icon:        uikit.IconPalette,
 			Mode:        core.ModeInlineView,
 			Payload:     payload,
 			Activate: func(host core.HostContext) {
-				if host.OpenSession != nil {
-					host.OpenSession(newColorSession(core.SessionContext{
-						FeatureCode: "color.convert",
-						Query:       query,
-						Payload:     payload,
-					}), false)
+				if host.OpenFeature != nil {
+					host.OpenFeature("color.convert", payload)
 				}
 			},
 		},
@@ -130,7 +141,7 @@ func newColorSession(ctx core.SessionContext) *colorSession {
 		initCol = parsed
 	}
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set("Type #RRGGBB or rgb(r, g, b) to jump to a color…")
+		ctx.SubPlaceholder.Set(i18n.T("输入 #RRGGBB 或 rgb(r, g, b) 快速定位颜色…", "Type #RRGGBB or rgb(r, g, b) to jump to a color…"))
 	}
 	return &colorSession{
 		ctx:   ctx,
@@ -140,7 +151,7 @@ func newColorSession(ctx core.SessionContext) *colorSession {
 
 func (cs *colorSession) ManifestID() string         { return "color_notes" }
 func (cs *colorSession) FeatureCode() string        { return "color.convert" }
-func (cs *colorSession) Title() string              { return "Color Picker & Converter" }
+func (cs *colorSession) Title() string              { return i18n.T("取色器", "Color Picker") }
 func (cs *colorSession) Icon() *ui.SVG              { return uikit.IconPalette }
 func (cs *colorSession) PreferredHeight() int       { return 500 }
 func (cs *colorSession) Close()                     {}
@@ -160,52 +171,71 @@ func (cs *colorSession) Render() {
 			ui.ColorPicker(cs.color)
 		})
 		ui.ScrollView().Style(s.Grow(1), s.Gap(8)).Children(func() {
-			col := cs.color.Get()
-			r8, g8, b8, a8 := colorRGBA8(col)
-			hexStr := fmt.Sprintf("#%02X%02X%02X", r8, g8, b8)
-			hex8Str := fmt.Sprintf("#%02X%02X%02X%02X", r8, g8, b8, a8)
-			rgbStr := fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8)
-			rgbaStr := fmt.Sprintf("rgba(%d, %d, %d, %.2f)", r8, g8, b8, float64(a8)/255.0)
-			h, sat, l := rgbToHSL(r8, g8, b8)
-			hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
+			// Reactive Dynamic block follows cs.color.Get() at 60fps as user drags picker!
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				col := cs.color.Get()
+				r8, g8, b8, a8 := colorRGBA8(col)
+				hexStr := fmt.Sprintf("#%02X%02X%02X", r8, g8, b8)
+				hex8Str := fmt.Sprintf("#%02X%02X%02X%02X", r8, g8, b8, a8)
+				rgbStr := fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8)
+				rgbaStr := fmt.Sprintf("rgba(%d, %d, %d, %.2f)", r8, g8, b8, float64(a8)/255.0)
+				h, sat, l := rgbToHSL(r8, g8, b8)
+				hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
+				cssVar := fmt.Sprintf("--accent-color: %s;", hexStr)
 
-			// Live Swatch Banner
-			ui.Box().Style(
-				s.Width(s.Fill),
-				s.Height(52),
-				s.Radius(10),
-				s.BorderWidth(1),
-				s.BorderColor(s.Palette.Border),
-				s.Background(col),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			).Children(func() {
 				lum := relativeLuminance(r8, g8, b8)
 				fg := s.RGB(255, 255, 255)
 				if lum > 0.35 {
 					fg = s.RGB(18, 18, 22)
 				}
-				ui.Text(hexStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(15))
+
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Height(48),
+					s.Radius(0),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.Background(col),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+				).Children(func() {
+					ui.Text(hexStr + "   ·   " + rgbStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(14))
+				})
+
+				cp := func(v string) {
+					if cs.ctx.CopyText != nil {
+						cs.ctx.CopyText(v)
+					}
+					if cs.ctx.Toast != nil {
+						cs.ctx.Toast(i18n.T("已复制 ", "Copied ") + v)
+					}
+				}
+				uikit.RenderKVCard("HEX", hexStr, cpLbl, cp)
+				uikit.RenderKVCard("HEX8 (Alpha)", hex8Str, cpLbl, cp)
+				uikit.RenderKVCard("RGB", rgbStr, cpLbl, cp)
+				uikit.RenderKVCard("RGBA", rgbaStr, cpLbl, cp)
+				uikit.RenderKVCard("HSL", hslStr, cpLbl, cp)
+				uikit.RenderKVCard("CSS Variable", cssVar, cpLbl, cp)
+
+				whiteContrast := (1.0 + 0.05) / (lum + 0.05)
+				blackContrast := (lum + 0.05) / (0.0 + 0.05)
+				wcagTag := func(ratio float64) string {
+					if ratio >= 7.0 {
+						return "AAA"
+					}
+					if ratio >= 4.5 {
+						return "AA"
+					}
+					return "Low"
+				}
+				uikit.RenderKVCard(
+					"WCAG Contrast",
+					fmt.Sprintf("White %.2f:1 (%s)  ·  Black %.2f:1 (%s)", whiteContrast, wcagTag(whiteContrast), blackContrast, wcagTag(blackContrast)),
+					cpLbl,
+					cp,
+				)
 			})
-
-			cp := func(v string) {
-				if cs.ctx.CopyText != nil {
-					cs.ctx.CopyText(v)
-				}
-				if cs.ctx.Toast != nil {
-					cs.ctx.Toast("Copied " + v)
-				}
-			}
-			uikit.RenderKVCard("HEX", hexStr, cp)
-			uikit.RenderKVCard("HEX (Alpha)", hex8Str, cp)
-			uikit.RenderKVCard("RGB", rgbStr, cp)
-			uikit.RenderKVCard("RGBA", rgbaStr, cp)
-			uikit.RenderKVCard("HSL", hslStr, cp)
-
-			lum := relativeLuminance(r8, g8, b8)
-			whiteContrast := (1.0 + 0.05) / (lum + 0.05)
-			blackContrast := (lum + 0.05) / (0.0 + 0.05)
-			uikit.RenderKVCard("WCAG Contrast", fmt.Sprintf("vs White %.2f:1  ·  vs Black %.2f:1", whiteContrast, blackContrast), cp)
 		})
 	})
 }
@@ -306,7 +336,7 @@ type notesSession struct {
 	ctx        core.SessionContext
 	tabs       *ui.Signal[[]store.NoteTab]
 	activeIdx  *ui.Signal[int]
-	viewMode   *ui.Signal[int] // 0: Editor, 1: Split Markdown Preview, 2: Preview Only
+	viewMode   *ui.Signal[int] // 0: Edit, 1: Split, 2: Preview
 	splitRatio *ui.Signal[float32]
 	buf        *editor.Buffer
 	edState    *editor.State
@@ -317,13 +347,10 @@ type notesSession struct {
 func newNotesSession(notesStore *store.NotesStore, ctx core.SessionContext) *notesSession {
 	tabs := notesStore.Tabs()
 	active := 0
-	// If invoked with an attached non-keyword text payload (e.g. via Super Panel "Save to Scratchpad"),
-	// append it into a fresh note tab automatically!
 	if !ctx.Payload.IsEmpty() && strings.TrimSpace(ctx.Payload.Text) != "" && ctx.Payload.Text != ctx.Query {
-		created := notesStore.CreateTab("", ctx.Payload.Text)
+		_ = notesStore.CreateTab("", ctx.Payload.Text)
 		tabs = notesStore.Tabs()
 		active = max(0, len(tabs)-1)
-		_ = created
 	}
 	initialContent := ""
 	initialTitle := "Scratchpad"
@@ -335,7 +362,7 @@ func newNotesSession(notesStore *store.NotesStore, ctx core.SessionContext) *not
 	buf.SetLanguage(editor.LanguageFor("note.md"))
 
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set("Rename active note tab…")
+		ctx.SubPlaceholder.Set(i18n.T("修改当前便签标签名称…", "Rename active scratchpad tab…"))
 	}
 	if ctx.SubInput != nil {
 		ctx.SubInput.Set(initialTitle)
@@ -349,7 +376,7 @@ func newNotesSession(notesStore *store.NotesStore, ctx core.SessionContext) *not
 		viewMode:   ui.NewSignal(1),
 		splitRatio: ui.NewSignal[float32](52),
 		buf:        buf,
-		edState:    &editor.State{Buffer: buf},
+		edState:    &editor.State{Buffer: buf, Theme: &editor.Theme{Transparent: true}},
 		mdText:     ui.NewSignal(initialContent),
 	}
 	buf.OnEdit(func(_, _ editor.Snapshot, _ []editor.Change) {
@@ -394,22 +421,72 @@ func (ns *notesSession) selectTab(idx int) {
 	ns.switching = false
 }
 
+func (ns *notesSession) exportToFile() {
+	win := mygo.CurrentWindow()
+	title := "scratchpad.md"
+	list := ns.tabs.Peek()
+	idx := ns.activeIdx.Peek()
+	if idx >= 0 && idx < len(list) && list[idx].Title != "" {
+		title = list[idx].Title + ".md"
+	}
+	content := ns.buf.String()
+	go func() {
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:      win,
+			DefaultPath: title,
+		})
+		if err != nil || path == "" {
+			return
+		}
+		_ = store.WriteFileAtomic(path, []byte(content))
+		if win != nil && ns.ctx.Toast != nil {
+			win.Update(func() { ns.ctx.Toast(i18n.T("已导出至 ", "Exported to ") + path) })
+		}
+	}()
+}
+
+func (ns *notesSession) importFromFile() {
+	win := mygo.CurrentWindow()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Import Markdown / Text File"})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil {
+			return
+		}
+		if win != nil {
+			win.Update(func() {
+				created := ns.store.CreateTab("", string(data))
+				updated := ns.store.Tabs()
+				ns.tabs.Set(updated)
+				if i := slices.IndexFunc(updated, func(t store.NoteTab) bool { return t.ID == created.ID }); i >= 0 {
+					ns.selectTab(i)
+				}
+			})
+		}
+	}()
+}
+
 func (ns *notesSession) ManifestID() string   { return "color_notes" }
 func (ns *notesSession) FeatureCode() string  { return "notes.scratchpad" }
-func (ns *notesSession) Title() string        { return "Quick Scratchpad" }
+func (ns *notesSession) Title() string        { return i18n.T("随手记", "Scratchpad") }
 func (ns *notesSession) Icon() *ui.SVG        { return uikit.IconNote }
 func (ns *notesSession) PreferredHeight() int { return 540 }
 func (ns *notesSession) Close()               {}
 
 func (ns *notesSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
-		{ID: "new-tab", Title: "New Scratchpad Note", Shortcut: "CmdOrCtrl+N", Run: ns.createNewTab},
-		{ID: "copy-note", Title: "Copy Current Note Markdown", Run: func() {
+		{ID: "new-tab", Title: i18n.T("新建便签标签页", "New Scratchpad Note"), Shortcut: "CmdOrCtrl+N", Run: ns.createNewTab},
+		{ID: "export", Title: i18n.T("导出当前便签到文件…", "Export Note to File…"), Run: ns.exportToFile},
+		{ID: "import", Title: i18n.T("从文件导入便签…", "Import File into New Tab…"), Run: ns.importFromFile},
+		{ID: "copy-note", Title: i18n.T("复制当前便签全文", "Copy Current Note"), Run: func() {
 			if ns.ctx.CopyText != nil {
 				ns.ctx.CopyText(ns.buf.String())
 			}
 			if ns.ctx.Toast != nil {
-				ns.ctx.Toast("Copied scratchpad note")
+				ns.ctx.Toast(i18n.T("已复制便签内容", "Copied scratchpad note"))
 			}
 		}},
 	}
@@ -427,7 +504,7 @@ func (ns *notesSession) createNewTab() {
 
 func (ns *notesSession) Render() {
 	if ns.ctx.SubInput != nil {
-		ui.Watch(ns.ctx.SubInput.Get, func(title, _ string) {
+		ui.Watch(ns.ctx.SubInput.Get, func(_, _ string) {
 			if ns.switching {
 				return
 			}
@@ -439,21 +516,33 @@ func (ns *notesSession) Render() {
 	ui.Column().Style(uikit.PageFill).Children(func() {
 		ui.Row().Style(uikit.ToolbarRow).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4), s.Grow(1), s.Overflow(s.ScrollX)).Children(func() {
-				list := ns.tabs.Get()
-				curIdx := ns.activeIdx.Get()
-				for i, tab := range list {
-					idxCopy := i
-					tCopy := tab
-					if idxCopy == curIdx {
-						ui.PrimaryButton(tCopy.Title).OnClick(func() { ns.selectTab(idxCopy) })
-					} else {
-						ui.Button(tCopy.Title).OnClick(func() { ns.selectTab(idxCopy) })
+				// Reactive tab list updates whenever tabs or activeIdx change!
+				ui.Dynamic(func() {
+					list := ns.tabs.Get()
+					curIdx := ns.activeIdx.Get()
+					for i, tab := range list {
+						idxCopy := i
+						tCopy := tab
+						if idxCopy == curIdx {
+							ui.PrimaryButton(tCopy.Title).Style(uikit.SquareControl).OnClick(func() { ns.selectTab(idxCopy) })
+						} else {
+							ui.Button(tCopy.Title).Style(uikit.SquareControl).OnClick(func() { ns.selectTab(idxCopy) })
+						}
 					}
-				}
-				ui.Button("+ New").Label("New Scratchpad Tab").OnClick(ns.createNewTab)
+					ui.Button(i18n.T("+ 新建", "+ New")).Style(uikit.SquareControl).Label("New Scratchpad Tab").OnClick(ns.createNewTab)
+				})
 			})
-			ui.Segmented(ns.viewMode, "Edit", "Split", "Preview").Label("Note view mode")
-			ui.Button("Delete").OnClick(func() {
+
+			ui.DynamicOn(i18n.LangSignal.Get, func(lang string) {
+				if lang == "en-US" {
+					ui.Segmented(ns.viewMode, "Edit", "Split", "Preview").Label("Note view mode").Style(uikit.SquareControl)
+				} else {
+					ui.Segmented(ns.viewMode, "编辑", "分栏", "预览").Label("Note view mode").Style(uikit.SquareControl)
+				}
+			})
+
+			ui.Button(i18n.TFunc("导出…", "Export…")).Style(uikit.SquareControl).OnClick(ns.exportToFile)
+			ui.Button(i18n.TFunc("删除", "Delete")).Style(uikit.SquareControl).OnClick(func() {
 				list := ns.tabs.Peek()
 				idx := ns.activeIdx.Peek()
 				if idx >= 0 && idx < len(list) {
@@ -465,23 +554,26 @@ func (ns *notesSession) Render() {
 		})
 		ui.Divider()
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-			switch ns.viewMode.Get() {
-			case 0:
-				editor.View(ns.edState).Style(s.Width(s.Fill), s.Height(s.Fill))
-			case 1:
-				ui.SplitPercent(ns.splitRatio,
-					func() { editor.View(ns.edState).Style(s.Width(s.Fill), s.Height(s.Fill)) },
-					func() {
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 16)).Children(func() {
-							markdown.View(ns.mdText, nil)
-						})
-					},
-				).Style(s.Width(s.Fill), s.Height(s.Fill))
-			default:
-				ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(14, 18)).Children(func() {
-					markdown.View(ns.mdText, nil)
-				})
-			}
+			// DynamicOn remounts editor/split/markdown cleanly whenever viewMode changes!
+			ui.DynamicOn(ns.viewMode.Get, func(mode int) {
+				switch mode {
+				case 0:
+					editor.View(ns.edState).Style(s.Width(s.Fill), s.Height(s.Fill))
+				case 1:
+					ui.SplitPercent(ns.splitRatio,
+						func() { editor.View(ns.edState).Style(s.Width(s.Fill), s.Height(s.Fill)) },
+						func() {
+							ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 16)).Children(func() {
+								markdown.View(ns.mdText, nil)
+							})
+						},
+					).Style(s.Width(s.Fill), s.Height(s.Fill))
+				default:
+					ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(14, 18)).Children(func() {
+						markdown.View(ns.mdText, nil)
+					})
+				}
+			})
 		})
 	})
 }

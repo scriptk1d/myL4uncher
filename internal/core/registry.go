@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 )
@@ -82,17 +83,25 @@ func (r *Registry) RecordUse(id string) {
 }
 
 // Search evaluates query and optional attached payload across all enabled built-ins.
-func (r *Registry) Search(query string, attached Payload, limit int) []Candidate {
+// When query is empty and attached is empty, it returns nil so the launcher stays as a
+// single-line collapsed Omni-Bar unless unfoldEmpty is true (e.g. user pressed Down arrow).
+func (r *Registry) Search(query string, attached Payload, limit int, unfoldEmpty ...bool) []Candidate {
 	if limit <= 0 {
 		limit = 40
 	}
+	qTrimmed := strings.TrimSpace(query)
+	showEmpty := len(unfoldEmpty) > 0 && unfoldEmpty[0]
+	if qTrimmed == "" && attached.IsEmpty() && !showEmpty {
+		return nil
+	}
+
 	cfg := store.DefaultConfig()
 	if r.cfgStore != nil {
 		cfg = r.cfgStore.Get()
 	}
+	zh := cfg.Language != "en-US"
 
 	effectivePayload := attached
-	qTrimmed := strings.TrimSpace(query)
 	if effectivePayload.IsEmpty() && qTrimmed != "" {
 		effectivePayload = InspectText(query)
 	}
@@ -123,12 +132,12 @@ func (r *Registry) Search(query string, attached Payload, limit int) []Candidate
 			if cfg.DisabledFeatures[feat.Code] || seenFeature[feat.Code] {
 				continue
 			}
-			score, badge, matched := r.matchFeature(feat, man, qTrimmed, attached, effectivePayload, cfg)
+			score, badge, matched := r.matchFeature(feat, man, qTrimmed, attached, effectivePayload, cfg, zh, showEmpty)
 			if !matched {
 				continue
 			}
 			seenFeature[feat.Code] = true
-			cand := r.featureToCandidate(p, man, feat, query, effectivePayload, score+r.frecencyBoost("feat:"+feat.Code), badge)
+			cand := r.featureToCandidate(p, man, feat, query, effectivePayload, score+r.frecencyBoost("feat:"+feat.Code), badge, zh)
 			candidates = append(candidates, cand)
 		}
 	}
@@ -155,6 +164,7 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 	if r.cfgStore != nil {
 		cfg = r.cfgStore.Get()
 	}
+	zh := cfg.Language != "en-US"
 
 	r.mu.RLock()
 	providers := slices.Clone(r.providers)
@@ -162,7 +172,6 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 
 	var candidates []Candidate
 
-	// Include top instant dynamic results when payload has math/url/path/timestamp
 	if !payload.IsEmpty() && payload.Text != "" && len(payload.Files) == 0 && len(payload.ImagePNG) == 0 {
 		for _, p := range providers {
 			if p.Manifest().ID == "apps" {
@@ -179,6 +188,13 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 		}
 	}
 
+	pinnedLabel := "Pinned"
+	matchedLabel := "Matched"
+	if zh {
+		pinnedLabel = "常用"
+		matchedLabel = "智能匹配"
+	}
+
 	for _, p := range providers {
 		man := p.Manifest()
 		for _, feat := range man.Features {
@@ -186,13 +202,13 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 				continue
 			}
 			bestScore := -1
-			badge := "Pinned"
+			badge := pinnedLabel
 
 			if !payload.IsEmpty() {
 				for _, tr := range feat.Triggers {
 					if s, ok := evalPayloadTrigger(tr, payload); ok && s > bestScore {
 						bestScore = s
-						badge = "Matched"
+						badge = matchedLabel
 					}
 				}
 			}
@@ -203,7 +219,7 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 			if bestScore < 0 {
 				continue
 			}
-			cand := r.featureToCandidate(p, man, feat, payload.Text, payload, bestScore, badge)
+			cand := r.featureToCandidate(p, man, feat, payload.Text, payload, bestScore, badge, zh)
 			candidates = append(candidates, cand)
 		}
 	}
@@ -227,12 +243,19 @@ func (r *Registry) matchFeature(
 	attached Payload,
 	effective Payload,
 	cfg store.Config,
+	zh bool,
+	showEmpty bool,
 ) (int, string, bool) {
 	bestScore := -1
-	badge := man.Name
+	badge := man.LocalizedName(zh)
 
-	// Build keyword list = TriggerKeyword rules + FeatureSpec.Keywords + User CustomAliases
 	var aliases []string
+	if feat.Title != "" {
+		aliases = append(aliases, feat.Title)
+	}
+	if feat.TitleZH != "" {
+		aliases = append(aliases, feat.TitleZH)
+	}
 	aliases = append(aliases, feat.Keywords...)
 	aliases = append(aliases, cfg.CustomAliases[feat.Code]...)
 	for _, tr := range feat.Triggers {
@@ -241,24 +264,27 @@ func (r *Registry) matchFeature(
 		}
 	}
 
-	// Empty query with no attached payload: surface recently used or core built-in features
 	if qTrimmed == "" && attached.IsEmpty() {
+		if !showEmpty {
+			return 0, "", false
+		}
 		boost := r.frecencyBoost("feat:" + feat.Code)
-		if boost > 0 || feat.SuperPanel {
-			return 220 + boost, man.Name, true
+		if boost > 0 || feat.SuperPanel || cfg.PinnedSuperPanel[feat.Code] {
+			return 220 + boost, badge, true
 		}
 		return 0, "", false
 	}
 
-	// 1. Keyword / Pinyin / Alias matching against typed query
+	displayTitle := feat.LocalizedTitle(zh)
+	displaySub := feat.LocalizedSubtitle(zh)
+
 	if qTrimmed != "" {
-		target := search.NewTarget(feat.Code, feat.Title, feat.Subtitle, aliases, 0)
+		target := search.NewTarget(feat.Code, displayTitle, displaySub, aliases, 0)
 		if s, ok := search.Score(target, qTrimmed); ok {
 			bestScore = s
 		}
 	}
 
-	// 2. Context / Regex / File / Image / Over matching against attached payload or typed input
 	checkPayload := attached
 	isExplicitAttach := !attached.IsEmpty()
 	if !isExplicitAttach {
@@ -270,15 +296,12 @@ func (r *Registry) matchFeature(
 			if tr.Kind == TriggerKeyword {
 				continue
 			}
-			// Universal "over" triggers only activate automatically when an explicit payload chip is attached,
-			// or when no higher keyword match exists on multi-word raw text.
 			if tr.Kind == TriggerOver && !isExplicitAttach {
 				continue
 			}
 			if s, ok := evalPayloadTrigger(tr, checkPayload); ok {
-				// Filter by typed query if user both attached a payload AND typed a filter term!
 				if isExplicitAttach && qTrimmed != "" {
-					target := search.NewTarget(feat.Code, feat.Title, feat.Subtitle, aliases, 0)
+					target := search.NewTarget(feat.Code, displayTitle, displaySub, aliases, 0)
 					qs, qok := search.Score(target, qTrimmed)
 					if !qok {
 						continue
@@ -287,7 +310,11 @@ func (r *Registry) matchFeature(
 				}
 				if s > bestScore {
 					bestScore = s
-					badge = "Auto Match"
+					if zh {
+						badge = "智能识别"
+					} else {
+						badge = "Auto Match"
+					}
 				}
 			}
 		}
@@ -362,14 +389,17 @@ func (r *Registry) featureToCandidate(
 	payload Payload,
 	score int,
 	badge string,
+	zh bool,
 ) Candidate {
 	id := "feat:" + feat.Code
+	title := feat.LocalizedTitle(zh)
+	sub := feat.LocalizedSubtitle(zh)
 	return Candidate{
 		ID:          id,
 		FeatureCode: feat.Code,
 		ToolID:      man.ID,
-		Title:       feat.Title,
-		Subtitle:    feat.Subtitle,
+		Title:       title,
+		Subtitle:    sub,
 		Badge:       badge,
 		Score:       score,
 		Icon:        man.Icon,
@@ -389,6 +419,10 @@ func (r *Registry) featureToCandidate(
 					return
 				}
 			}
+			if host.OpenFeature != nil && feat.Mode == ModeInlineView {
+				host.OpenFeature(feat.Code, payload)
+				return
+			}
 			if host.OpenSession != nil {
 				sess := p.OpenSession(SessionContext{
 					FeatureCode: feat.Code,
@@ -403,10 +437,16 @@ func (r *Registry) featureToCandidate(
 		SecondaryActions: func(host HostContext) []ActionItem {
 			var actions []ActionItem
 			if feat.Mode == ModeInlineView {
+				detachTitle := "Open in Detached Window"
+				detachDetail := "Launch tool in a standalone resizable window"
+				if i18n.PeekZH() {
+					detachTitle = "在独立窗口中打开"
+					detachDetail = "将工具分离为可自由缩放与置顶的独立窗口"
+				}
 				actions = append(actions, ActionItem{
 					ID:       "open-detached",
-					Title:    "Open in Detached Window",
-					Detail:   "Launch tool in a standalone resizable window",
+					Title:    detachTitle,
+					Detail:   detachDetail,
 					Shortcut: "CmdOrCtrl+D",
 					Run: func() {
 						r.RecordUse(id)

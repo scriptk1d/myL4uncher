@@ -1,6 +1,6 @@
 module github.com/scriptk1d/myL4uncher
 
-go 1.27.3
+go 1.27.5
 
 require github.com/egoist/mygo v1.0.0-beta.17
 
@@ -15,6 +15,7 @@ require (
 	github.com/mewkiz/flac v1.0.14 // indirect
 	github.com/mewkiz/pkg v0.0.0-20250417130911-3f050ff8c56d // indirect
 	github.com/mewpkg/term v0.0.0-20241026122259-37a80af23985 // indirect
+	github.com/scriptk1d/nothing v0.1.0 // indirect
 	github.com/tphakala/go-aac v0.7.1 // indirect
 	github.com/tphakala/go-mp3 v0.4.0 // indirect
 	github.com/tphakala/simd v1.16.0 // indirect

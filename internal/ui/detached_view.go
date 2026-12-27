@@ -5,8 +5,10 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/command"
+	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/palette"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
@@ -19,11 +21,10 @@ type DetachedHost struct {
 	SetAlwaysOnTop func(bool)
 	CloseWindow    func()
 
-	paletteState *command.State
-	paletteActs  map[string]func()
+	paletteCtrl *palette.Controller
 }
 
-// NewDetachedHost creates a controller for a detached built-in tool window.
+// NewDetachedHost creates a controller for a detached built-in tool window powered by `nothing`.
 func NewDetachedHost(
 	sess core.ToolSession,
 	subInput *ui.Signal[string],
@@ -35,10 +36,12 @@ func NewDetachedHost(
 		subInput = ui.NewSignal("")
 	}
 	if subPlaceholder == nil {
-		subPlaceholder = ui.NewSignal("Filter or type input…")
+		subPlaceholder = ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
 	}
-	pal := command.NewState()
-	pal.Label = sess.Title() + " Actions"
+	pal := nothing.NewPaletteController()
+	if st := pal.State(); st != nil {
+		st.Label = sess.Title() + " Actions"
+	}
 	return &DetachedHost{
 		Session:        sess,
 		SubInput:       subInput,
@@ -46,76 +49,70 @@ func NewDetachedHost(
 		AlwaysOnTop:    ui.NewSignal(false),
 		SetAlwaysOnTop: setOnTop,
 		CloseWindow:    closeWin,
-		paletteState:   pal,
-		paletteActs:    map[string]func(){},
+		paletteCtrl:    pal,
 	}
 }
 
-// View renders the detached tool window header bar (with SubInput & Always-on-Top pin) and tool body.
+// View renders the sharp-cornered detached tool window header bar and tool body.
 func (d *DetachedHost) View() {
-	ui.Shortcut(ui.Cmd, ui.KeyK, func() { d.paletteState.Open.Set(true) })
+	c := ui.Current()
+	uikit.ApplyRootSurface(c, false, true)
+
+	ui.Shortcut(ui.Cmd, ui.KeyK, func() { d.paletteCtrl.Toggle() })
 	ui.Shortcut(ui.Cmd, ui.KeyW, func() {
 		if d.CloseWindow != nil {
 			d.CloseWindow()
 		}
 	})
 
-	itemsMemo := ui.NewMemoFunc(func() []command.Item {
-		d.paletteActs = map[string]func(){}
-		var items []command.Item
+	palette.Mount(d.paletteCtrl, func() []palette.Entry {
+		zh := i18n.IsZH()
+		var entries []palette.Entry
 		for i, act := range d.Session.Actions() {
 			aCopy := act
-			id := fmt.Sprintf("act:%d:%s", i, aCopy.ID)
-			d.paletteActs[id] = aCopy.Run
-			items = append(items, command.Item{
-				ID:     id,
-				Title:  aCopy.Title,
-				Detail: aCopy.Detail,
+			entries = append(entries, palette.Entry{
+				ID:       fmt.Sprintf("act:%d:%s", i, aCopy.ID),
+				Title:    aCopy.Title,
+				Detail:   aCopy.Detail,
+				OnSelect: aCopy.Run,
 			})
 		}
-		d.paletteActs["win:ontop"] = d.toggleOnTop
-		items = append(items, command.Item{
-			ID:    "win:ontop",
-			Title: "Toggle Always on Top",
+		onTopLabel := "Toggle Always on Top"
+		if zh {
+			onTopLabel = "切换窗口置顶"
+		}
+		entries = append(entries, palette.Entry{
+			ID:       "win:ontop",
+			Title:    onTopLabel,
+			OnSelect: d.toggleOnTop,
 		})
-		return items
+		return entries
 	}, nil)
 
-	command.Palette(d.paletteState, itemsMemo, func(id string) {
-		if fn := d.paletteActs[id]; fn != nil {
-			fn()
-		}
-	})
-
-	ui.Column().Style(uikit.PageFill).Children(func() {
+	ui.Column().Style(uikit.RootFrameStyle(false)).Children(func() {
 		ui.Row().Style(
 			s.Direction(s.Horizontal),
-			s.Padding(10, 14),
+			s.Height(46),
+			s.Padding(0, 14),
 			s.Gap(10),
 			s.Align(s.Center),
 			s.Width(s.Fill),
-		).Children(func() {
+			s.Radius(0),
+		).MaterialFunc(uikit.HeaderBlurMaterial).Children(func() {
 			ui.Row().Style(uikit.ChipAccent).Children(func() {
 				if ic := d.Session.Icon(); ic != nil {
-					ui.Icon(ic).Style(s.FontSize(15))
+					ui.Icon(ic).Style(s.Width(13), s.Height(13))
 				}
-				ui.Text(d.Session.Title()).Style(s.FontSize(13), s.FontWeight(s.Bold))
+				ui.Text(d.Session.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 			})
 
-			ui.TextInput(d.SubInput).
-				Placeholder(d.SubPlaceholder).
-				Label("Detached Tool SubInput").
-				Style(s.Grow(1))
+			uikit.SearchInput(d.SubInput, func() string { return d.SubPlaceholder.Get() }, nil)
 
 			if len(d.Session.Actions()) > 0 {
-				ui.Button("Actions").OnClick(func() { d.paletteState.Open.Set(true) })
+				uikit.SecondaryButtonSM(i18n.TFunc("动作", "Actions"), func() { d.paletteCtrl.Open() })
 			}
 
-			pinText := "Pin Top"
-			if d.AlwaysOnTop.Get() {
-				pinText = "Pinned Top"
-			}
-			ui.Button(pinText).Label("Always on Top").OnClick(d.toggleOnTop)
+			uikit.IconButton(uikit.IconPin, i18n.T("窗口置顶", "Always on Top"), d.AlwaysOnTop.Get, d.toggleOnTop)
 		})
 		ui.Divider()
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {

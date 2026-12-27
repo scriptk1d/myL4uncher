@@ -9,16 +9,33 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
+	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/palette"
 	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
 const (
 	PanelWidth         = 720
-	PanelCompactHeight = 104
-	PanelMaxListHeight = 468
-	PanelRowHeight     = 54
+	PanelCompactHeight = 56  // Single-line collapsed uTools-style Omni-Bar height
+	PanelEmptyHeight   = 144 // Shown only when a non-empty query yields 0 matches
+	PanelMaxListHeight = 472
+	PanelRowHeight     = 52
 )
+
+// MatchesAccelerator reports whether (mods, key) matches a human-readable accelerator string (e.g. "Alt+Space").
+func MatchesAccelerator(mods ui.Modifiers, key ui.Key, accel string) bool {
+	if strings.TrimSpace(accel) == "" {
+		return false
+	}
+	ks, err := ui.ParseKeyShortcut(accel)
+	if err != nil || ks.Key == 0 {
+		return false
+	}
+	relevant := mods & (ui.Super | ui.Ctrl | ui.Alt | ui.Shift)
+	return relevant == ks.Mods && key == ks.Key
+}
 
 // PanelCallbacks connects the pure mygo/ui PanelController to OS window operations.
 type PanelCallbacks struct {
@@ -29,6 +46,7 @@ type PanelCallbacks struct {
 	OnOpenSettings   func()
 	OnCopyText       func(text string)
 	OnReadClip       func() core.Payload
+	OnSelectTheme    func(scheme string)
 }
 
 // PanelController manages the reactive state of the Main Floating Panel (Omni-Bar + Results + Inline Tool).
@@ -38,6 +56,7 @@ type PanelController struct {
 
 	Query          *ui.Signal[string]
 	Attached       *ui.Signal[core.Payload]
+	UnfoldEmpty    *ui.Signal[bool]
 	SubInput       *ui.Signal[string]
 	SubPlaceholder *ui.Signal[string]
 	Pinned         *ui.Signal[bool]
@@ -45,43 +64,45 @@ type PanelController struct {
 	ChosenID       *ui.Signal[string]
 	ShortcutHint   *ui.Signal[string]
 
-	candidates   *ui.Memo[[]core.Candidate]
-	listEl       *ui.ListElement[core.Candidate, string]
-	mainInputEl  ui.Element
-	subInputEl   ui.Element
-	paletteState     *command.State
-	paletteActs      map[string]func()
+	candidates       *ui.Memo[[]core.Candidate]
+	listEl           *ui.ListElement[core.Candidate, string]
+	mainInputEl      ui.Element
+	subInputEl       ui.Element
+	paletteCtrl      *palette.Controller
 	toastFn          func(string)
 	mainInputMounted bool
 	subInputMounted  bool
 }
 
-// NewPanelController constructs a Main Floating Panel controller.
+// NewPanelController constructs a Main Floating Panel controller powered by `github.com/scriptk1d/nothing`.
 func NewPanelController(registry *core.Registry, cb PanelCallbacks) *PanelController {
-	pal := command.NewState()
-	pal.Label = "Actions"
-	pal.Placeholder = "Filter actions…"
+	pal := nothing.NewPaletteController()
+	if st := pal.State(); st != nil {
+		st.Label = "Actions"
+		st.Placeholder = "Filter actions & themes…"
+	}
 
 	return &PanelController{
 		registry:       registry,
 		cb:             cb,
 		Query:          ui.NewSignal(""),
 		Attached:       ui.NewSignalFunc(core.Payload{}, nil),
+		UnfoldEmpty:    ui.NewSignal(false),
 		SubInput:       ui.NewSignal(""),
-		SubPlaceholder: ui.NewSignal("Filter or type input…"),
+		SubPlaceholder: ui.NewSignal(""),
 		Pinned:         ui.NewSignal(false),
 		ActiveSession:  ui.NewSignalFunc[core.ToolSession](nil, nil),
 		ChosenID:       ui.NewSignal(""),
 		ShortcutHint:   ui.NewSignal("Alt+Space"),
-		paletteState:   pal,
-		paletteActs:    map[string]func(){},
+		paletteCtrl:    pal,
 	}
 }
 
-// PrepareSummon resets or attaches recent clipboard payload when the panel is summoned.
+// PrepareSummon resets to a collapsed single-line bar (unless an active tool is pinned/open or recentPayload is non-empty).
 func (p *PanelController) PrepareSummon(recentPayload core.Payload) {
 	if p.ActiveSession.Peek() == nil {
 		p.Query.Set("")
+		p.UnfoldEmpty.Set(false)
 		p.Attached.Set(recentPayload)
 	}
 	p.FocusInput()
@@ -126,8 +147,8 @@ func (p *PanelController) MountFeature(featureCode string, payload core.Payload)
 		}
 	}
 	p.SubInput = ui.NewSignal("")
-	p.SubPlaceholder = ui.NewSignal("Filter or type input…")
-	sess := prov.OpenSession(p.makeSessionContext(feat.Code, "", payload))
+	p.SubPlaceholder = ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
+	sess := prov.OpenSession(p.makeSessionContext(feat.Code, p.Query.Peek(), payload))
 	if sess == nil {
 		return false
 	}
@@ -158,8 +179,10 @@ func (p *PanelController) ExitSession() {
 		return
 	}
 	sess.Close()
+	p.subInputMounted = false
 	p.ActiveSession.Set(nil)
-	p.SubInput.Set("")
+	p.SubInput = ui.NewSignal("")
+	p.UnfoldEmpty.Set(false)
 	p.syncHeight()
 	if p.mainInputMounted {
 		p.mainInputEl.Focus()
@@ -170,11 +193,10 @@ func (p *PanelController) ExitSession() {
 func (p *PanelController) DetachActive() {
 	sess := p.ActiveSession.Peek()
 	if sess == nil {
-		// If in Root Search Mode, detach the currently highlighted candidate if it supports inline sessions!
 		if cand, ok := p.selectedCandidate(); ok && cand.Mode == core.ModeInlineView && cand.FeatureCode != "" {
 			if _, _, prov, found := p.registry.LookupFeature(cand.FeatureCode); found && p.cb.OnDetachSession != nil {
 				subSig := ui.NewSignal("")
-				subPh := ui.NewSignal("Filter or type input…")
+				subPh := ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
 				newSess := prov.OpenSession(core.SessionContext{
 					FeatureCode:    cand.FeatureCode,
 					Query:          p.Query.Peek(),
@@ -196,10 +218,12 @@ func (p *PanelController) DetachActive() {
 	}
 	detachedSub := p.SubInput
 	detachedPh := p.SubPlaceholder
+	p.subInputMounted = false
 	p.SubInput = ui.NewSignal("")
-	p.SubPlaceholder = ui.NewSignal("Filter or type input…")
+	p.SubPlaceholder = ui.NewSignal("")
 	p.ActiveSession.Set(nil)
 	p.Query.Set("")
+	p.UnfoldEmpty.Set(false)
 	p.syncHeight()
 	p.hide()
 	p.cb.OnDetachSession(sess, detachedSub, detachedPh)
@@ -215,8 +239,11 @@ func (p *PanelController) makeSessionContext(featureCode, query string, payload 
 		RequestHide:    p.hide,
 		RequestExit:    p.ExitSession,
 		DetachWindow:   p.DetachActive,
-		Toast:          p.toast,
-		CopyText:       p.copyText,
+		SwitchFeature: func(nextCode string, nextPayload core.Payload) {
+			p.MountFeature(nextCode, nextPayload)
+		},
+		Toast:    p.toast,
+		CopyText: p.copyText,
 	}
 }
 
@@ -230,6 +257,13 @@ func (p *PanelController) hostContext() core.HostContext {
 				p.cb.OnOpenSettings()
 			}
 		},
+		OpenFeature: func(featureCode string, payload core.Payload) {
+			eff := payload
+			if eff.IsEmpty() {
+				eff = p.effectivePayload()
+			}
+			p.MountFeature(featureCode, eff)
+		},
 		OpenSession: func(sess core.ToolSession, asWindow bool) {
 			if sess == nil {
 				return
@@ -241,16 +275,9 @@ func (p *PanelController) hostContext() core.HostContext {
 				}
 				return
 			}
-			// Re-open with fresh dedicated SubInput signals so detaching later preserves live reactive bindings!
-			if _, _, prov, ok := p.registry.LookupFeature(sess.FeatureCode()); ok {
-				p.SubInput = ui.NewSignal("")
-				p.SubPlaceholder = ui.NewSignal("Filter or type input…")
-				bound := prov.OpenSession(p.makeSessionContext(sess.FeatureCode(), p.Query.Peek(), p.effectivePayload()))
-				if bound != nil {
-					sess.Close()
-					p.EnterSession(bound)
-					return
-				}
+			if p.MountFeature(sess.FeatureCode(), p.effectivePayload()) {
+				sess.Close()
+				return
 			}
 			p.EnterSession(sess)
 		},
@@ -288,7 +315,7 @@ func (p *PanelController) syncHeight() {
 		return
 	}
 	if sess := p.ActiveSession.Peek(); sess != nil {
-		target := clampHeight(sess.PreferredHeight()+92, 360, 620)
+		target := clampHeight(sess.PreferredHeight()+88, 340, 620)
 		p.cb.OnResizeHeight(target)
 		return
 	}
@@ -296,17 +323,18 @@ func (p *PanelController) syncHeight() {
 	if p.candidates != nil {
 		list = p.candidates.Peek()
 	} else {
-		list = p.registry.Search(p.Query.Peek(), p.Attached.Peek(), 40)
+		list = p.registry.Search(p.Query.Peek(), p.Attached.Peek(), 45, p.UnfoldEmpty.Peek())
 	}
-	if len(list) == 0 && strings.TrimSpace(p.Query.Peek()) == "" && p.Attached.Peek().IsEmpty() {
+	hasQueryOrAttach := strings.TrimSpace(p.Query.Peek()) != "" || !p.Attached.Peek().IsEmpty() || p.UnfoldEmpty.Peek()
+	if len(list) == 0 && !hasQueryOrAttach {
 		p.cb.OnResizeHeight(PanelCompactHeight)
 		return
 	}
 	if len(list) == 0 {
-		p.cb.OnResizeHeight(168)
+		p.cb.OnResizeHeight(PanelEmptyHeight)
 		return
 	}
-	h := clampHeight(96+len(list)*PanelRowHeight, 168, PanelMaxListHeight)
+	h := clampHeight(100+len(list)*PanelRowHeight, 152, PanelMaxListHeight)
 	p.cb.OnResizeHeight(h)
 }
 
@@ -315,37 +343,46 @@ func clampHeight(v, lo, hi int) int { return max(lo, min(v, hi)) }
 var (
 	omniRowStyle = s.Of(
 		s.Direction(s.Horizontal),
-		s.Padding(12, 16),
+		s.Height(PanelCompactHeight),
+		s.Padding(0, 14),
 		s.Gap(10),
 		s.Align(s.Center),
 		s.Width(s.Fill),
+		s.NoShrink(true),
+		s.Radius(0),
 	)
 	omniInputStyle = s.Of(
 		s.Grow(1),
-		s.FontSize(20),
+		s.FontSize(18),
+		s.Radius(0),
+		s.BorderWidth(0),
 		s.Background(s.Transparent),
 		s.BorderColor(s.Transparent),
 		s.Focused(s.BorderColor(s.Transparent)),
 	)
 	candRowBase = s.Of(
 		s.Direction(s.Horizontal),
-		s.Padding(7, 12),
+		s.Height(PanelRowHeight),
+		s.Padding(0, 12),
 		s.Gap(12),
 		s.Align(s.Center),
-		s.Radius(10),
+		s.Radius(0),
 		s.Width(s.Fill),
 	)
 	candRowSelected = s.Of(
 		candRowBase,
-		s.Background(s.Palette.Accent.Alpha(0.88)),
+		s.Background(s.Palette.Accent.Alpha(0.90)),
 		s.TextColor(s.Palette.AccentText),
 	)
 	footerRowStyle = s.Of(
 		s.Direction(s.Horizontal),
-		s.Padding(7, 16),
+		s.Height(30),
+		s.Padding(0, 14),
 		s.Gap(14),
 		s.Align(s.Center),
 		s.Width(s.Fill),
+		s.NoShrink(true),
+		s.Radius(0),
 	)
 	footerHintStyle = s.Of(
 		s.FontSize(11),
@@ -358,20 +395,31 @@ func (p *PanelController) View() {
 	c := ui.Current()
 	p.toastFn = c.Toast
 
-	vibrant := c.Vibrancy()
-	c.Root().Style(s.Dynamic(func() s.Attr {
-		if vibrant.Get() {
-			return s.Background(s.Transparent)
-		}
-		return s.Background(s.Palette.Surface)
-	}))
+	uikit.ApplyRootSurface(c, true, false)
 
 	p.candidates = ui.NewMemoFunc(func() []core.Candidate {
+		_ = i18n.LangSignal.Get()
 		if p.ActiveSession.Get() != nil {
 			return nil
 		}
-		return p.registry.Search(p.Query.Get(), p.Attached.Get(), 45)
+		return p.registry.Search(p.Query.Get(), p.Attached.Get(), 45, p.UnfoldEmpty.Get())
 	}, nil)
+
+	isExpanded := ui.NewMemo(func() bool {
+		if p.ActiveSession.Get() != nil {
+			return true
+		}
+		if len(p.candidates.Get()) > 0 {
+			return true
+		}
+		return strings.TrimSpace(p.Query.Get()) != "" || !p.Attached.Get().IsEmpty() || p.UnfoldEmpty.Get()
+	})
+
+	ui.Watch(p.Query.Get, func(q, _ string) {
+		if q != "" && p.UnfoldEmpty.Peek() {
+			p.UnfoldEmpty.Set(false)
+		}
+	})
 
 	ui.WatchFunc(p.candidates.Get, func(list, _ []core.Candidate) {
 		if len(list) > 0 {
@@ -390,36 +438,77 @@ func (p *PanelController) View() {
 	}, nil)
 
 	p.registerShortcuts()
-	p.renderActionPalette()
+	p.mountActionPalette()
 
-	ui.Column().Style(uikit.PageFill).Children(func() {
-		p.renderOmniBar()
-		ui.Divider()
-
-		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-			sess := p.ActiveSession.Get()
-			if sess != nil {
-				sess.Render()
-				return
+	ui.Column().
+		OnKey(func(ev ui.KeyEvent) bool {
+			// Pressing Alt+Space (or the user's configured summon shortcut) while the panel is open closes it immediately!
+			if MatchesAccelerator(ev.Mods, ev.Key, p.ShortcutHint.Peek()) || MatchesAccelerator(ev.Mods, ev.Key, "Alt+Space") {
+				p.hide()
+				return true
 			}
-			p.renderCandidateList()
-		})
+			return false
+		}).
+		Style(uikit.RootFrameStyle(true)).
+		Children(func() {
+			p.renderOmniBar()
 
-		ui.Divider()
-		p.renderFooter()
-	})
+			ui.Show(isExpanded.Get, func() {
+				ui.Divider()
+				ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+					ui.DynamicOn(p.ActiveSession.Get, func(sess core.ToolSession) {
+						if sess != nil {
+							sess.Render()
+							return
+						}
+						p.renderCandidateSection()
+					})
+				})
+				ui.Divider()
+				p.renderFooter()
+			})
+		})
 }
 
 func (p *PanelController) registerShortcuts() {
+	// Bind the active summon shortcut inside the window too so pressing Alt+Space again always hides the panel!
+	ui.DynamicOn(p.ShortcutHint.Get, func(acc string) {
+		if ks, err := ui.ParseKeyShortcut(acc); err == nil && ks.Key != 0 {
+			ui.Shortcut(ks.Mods, ks.Key, p.hide)
+		}
+		if !strings.EqualFold(acc, "Alt+Space") {
+			ui.Shortcut(ui.Alt, ui.KeySpace, p.hide)
+		}
+	})
+
 	ui.Shortcut(0, ui.KeyEscape, p.handleEscape)
 	ui.Shortcut(0, ui.KeyDown, func() {
-		if p.ActiveSession.Peek() == nil {
-			p.moveChoice(1)
+		if p.ActiveSession.Peek() != nil {
+			return
 		}
+		if len(p.candidates.Peek()) == 0 && strings.TrimSpace(p.Query.Peek()) == "" && p.Attached.Peek().IsEmpty() {
+			p.UnfoldEmpty.Set(true)
+			return
+		}
+		p.moveChoice(1)
 	})
 	ui.Shortcut(0, ui.KeyUp, func() {
 		if p.ActiveSession.Peek() == nil {
 			p.moveChoice(-1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyTab, func() {
+		if p.ActiveSession.Peek() != nil {
+			return
+		}
+		if cand, ok := p.selectedCandidate(); ok {
+			if cand.Completion != "" {
+				p.Query.Set(cand.Completion)
+				return
+			}
+			if cand.Mode == core.ModeInlineView {
+				p.activateSelected()
+			}
 		}
 	})
 	ui.Shortcut(0, ui.KeyEnter, func() {
@@ -435,7 +524,7 @@ func (p *PanelController) registerShortcuts() {
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyD, p.DetachActive)
-	ui.Shortcut(ui.Cmd, ui.KeyK, func() { p.paletteState.Open.Set(true) })
+	ui.Shortcut(ui.Cmd, ui.KeyK, func() { p.paletteCtrl.Toggle() })
 	ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
 		if p.cb.OnOpenSettings != nil {
 			p.hide()
@@ -448,15 +537,15 @@ func (p *PanelController) registerShortcuts() {
 			if !clipPayload.IsEmpty() {
 				p.ExitSession()
 				p.Attached.Set(clipPayload)
-				p.toast("Attached clipboard context")
+				p.toast(i18n.T("已附加剪贴板内容", "Attached clipboard context"))
 			}
 		}
 	})
 }
 
 func (p *PanelController) handleEscape() {
-	if p.paletteState.Open.Peek() {
-		p.paletteState.Open.Set(false)
+	if p.paletteCtrl.IsOpen() {
+		p.paletteCtrl.Close()
 		return
 	}
 	if p.ActiveSession.Peek() != nil {
@@ -475,115 +564,160 @@ func (p *PanelController) handleEscape() {
 		p.Query.Set("")
 		return
 	}
+	if p.UnfoldEmpty.Peek() {
+		p.UnfoldEmpty.Set(false)
+		return
+	}
 	p.hide()
 }
 
+func (p *PanelController) interceptSummonTextKey(tk ui.TextKey) bool {
+	if MatchesAccelerator(tk.Mods, tk.Key, p.ShortcutHint.Peek()) || MatchesAccelerator(tk.Mods, tk.Key, "Alt+Space") {
+		p.hide()
+		return true
+	}
+	return false
+}
+
 func (p *PanelController) renderOmniBar() {
-	ui.Row().Style(omniRowStyle).Children(func() {
-		sess := p.ActiveSession.Get()
-		if sess != nil {
-			// Active Tool Chip + SubInput + Actions + Detach + Pin
-			ui.Row().Style(uikit.ChipAccent).OnClick(p.ExitSession).Label("Exit " + sess.Title()).Children(func() {
-				if ic := sess.Icon(); ic != nil {
-					ui.Icon(ic).Style(s.FontSize(15))
+	// Making the entire Omni-Bar row a DragWindow handle allows dragging any non-input empty area
+	// or the leading Bolt grip icon to reposition the summon bar while preserving input focus!
+	ui.Row().
+		DragWindow().
+		OnWindowDoubleClick(func() {}).
+		Style(omniRowStyle).
+		MaterialFunc(uikit.HeaderBlurMaterial).
+		Children(func() {
+			ui.DynamicOn(p.ActiveSession.Get, func(sess core.ToolSession) {
+				if sess != nil {
+					ui.Row().Style(uikit.ChipAccent, s.Cursor(s.CursorPointer)).OnClick(p.ExitSession).Label("Exit " + sess.Title()).Children(func() {
+						if ic := sess.Icon(); ic != nil {
+							ui.Icon(ic).Style(s.Width(13), s.Height(13))
+						}
+						ui.Text(sess.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+						ui.Text("×").Style(s.FontSize(13), s.Opacity(0.75))
+					})
+
+					p.subInputEl = ui.TextInput(p.SubInput).
+						Placeholder(p.SubPlaceholder).
+						OnTextKey(p.interceptSummonTextKey).
+						Label("Tool SubInput").
+						FocusRing(false).
+						Style(omniInputStyle)
+					p.subInputMounted = true
+
+					uikit.IconButton(uikit.IconApps, i18n.T("动作与主题面板 (Ctrl+K)", "Tool Actions (Cmd/Ctrl+K)"), nil, func() {
+						p.paletteCtrl.Open()
+					})
+					uikit.IconButton(uikit.IconDetach, i18n.T("分离为独立窗口 (Ctrl+D)", "Detach Window (Cmd/Ctrl+D)"), nil, p.DetachActive)
+					return
 				}
-				ui.Text(sess.Title()).Style(s.FontSize(13), s.FontWeight(s.Bold))
-				ui.Text("×").Style(s.FontSize(13), s.Opacity(0.75))
+
+				// Root Search Bar — Leading drag handle with move cursor & tooltip
+				ui.Box().
+					DragWindow().
+					OnWindowDoubleClick(func() {}).
+					Tooltip(i18n.TFunc("按住此处拖动可调整唤起位置（自动记忆）", "Drag here to reposition launcher bar (remembered automatically)")).
+					Style(
+						s.Width(28),
+						s.Height(28),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Cursor(s.CursorMove),
+						s.NoShrink(true),
+					).
+					Children(func() {
+						ui.Icon(uikit.IconBolt).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent))
+					})
+
+				ui.Show(func() bool { return !p.Attached.Get().IsEmpty() }, func() {
+					ui.Row().Style(uikit.ChipPayload, s.Cursor(s.CursorPointer)).OnClick(func() {
+						p.Attached.Set(core.Payload{})
+					}).Label("Clear attached payload").Children(func() {
+						ui.Text(func() string { return p.Attached.Get().Label }).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+						ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
+				})
+
+				p.mainInputEl = ui.TextInput(p.Query).
+					Placeholder(i18n.TFunc(
+						"搜索应用、=数学运算、json、cb、~/路径…",
+						"Search apps, =math, json, cb, ~/path…",
+					)).
+					OnTextKey(p.interceptSummonTextKey).
+					OnSubmit(p.activateSelected).
+					Label("Search apps and tools").
+					FocusRing(false).
+					Style(omniInputStyle)
+				p.mainInputMounted = true
+
+				if p.cb.OnReadClip != nil {
+					ui.Show(func() bool { return p.Attached.Get().IsEmpty() }, func() {
+						uikit.IconButton(uikit.IconClipboard, i18n.T("附加当前剪贴板 (Ctrl+Shift+V)", "Attach Clipboard"), nil, func() {
+							if cp := p.cb.OnReadClip(); !cp.IsEmpty() {
+								p.Attached.Set(cp)
+							}
+						})
+					})
+				}
 			})
 
-			p.subInputEl = ui.TextInput(p.SubInput).
-				Placeholder(p.SubPlaceholder).
-				Label("Tool SubInput").
-				Style(omniInputStyle)
-			p.subInputMounted = true
-
-			ui.Button("Actions").Label("Tool Actions").OnClick(func() {
-				p.paletteState.Open.Set(true)
-			})
-			ui.Button("Detach").Label("Detach to Window").OnClick(p.DetachActive)
-		} else {
-			// Root Search Icon + Optional Attached Payload Chip + Main Search Input
-			ui.Icon(uikit.IconBolt).Style(s.FontSize(20), s.TextColor(s.Palette.Accent))
-
-			att := p.Attached.Get()
-			if !att.IsEmpty() {
-				ui.Row().Style(uikit.ChipPayload).OnClick(func() {
-					p.Attached.Set(core.Payload{})
-				}).Label("Clear attached payload").Children(func() {
-					ui.Text(att.Label).Style(s.FontSize(12), s.FontWeight(s.Bold))
-					ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			uikit.IconButton(
+				uikit.IconPin,
+				i18n.T("固定面板（失焦不隐藏）", "Pin Panel (Keep Open on Blur)"),
+				p.Pinned.Get,
+				func() { p.Pinned.Update(func(v bool) bool { return !v }) },
+			)
+			if p.cb.OnOpenSettings != nil {
+				uikit.IconButton(uikit.IconSettings, i18n.T("打开设置 (Ctrl+,)", "Settings (Cmd/Ctrl+,)"), nil, func() {
+					p.hide()
+					p.cb.OnOpenSettings()
 				})
 			}
+		})
+}
 
-			p.mainInputEl = ui.TextInput(p.Query).
-				Placeholder("Hi, myL4uncher — search apps, =math, json, cb, ~/path…").
-				OnSubmit(p.activateSelected).
-				Label("Search apps and tools").
-				Style(omniInputStyle)
-			p.mainInputMounted = true
-
-			if p.cb.OnReadClip != nil && att.IsEmpty() {
-				ui.Button("Paste Chip").Label("Attach Clipboard").OnClick(func() {
-					if cp := p.cb.OnReadClip(); !cp.IsEmpty() {
-						p.Attached.Set(cp)
+func (p *PanelController) renderCandidateSection() {
+	ui.Show(func() bool { return len(p.candidates.Get()) == 0 }, func() {
+		ui.Box().Style(s.Padding(18, 18)).Children(func() {
+			ui.Text(i18n.TFunc("未找到匹配的应用或内建工具", "No matching applications or built-in tools")).
+				Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
+		})
+	}, func() {
+		p.listEl = ui.List(p.candidates, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
+			ui.Row().Style(s.Dynamic(func() s.Attr {
+				if r.Selected() {
+					return candRowSelected
+				}
+				return candRowBase
+			})).Children(func() {
+				p.renderCandidateIcon(cand)
+				ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+					ui.Text(cand.Title).Style(s.SingleLine(true), s.FontSize(13.5), s.FontWeight(s.Semibold))
+					if cand.Subtitle != "" {
+						ui.Text(cand.Subtitle).Style(s.SingleLine(true), s.FontSize(11), s.Opacity(0.76))
 					}
 				})
-			}
-		}
-
-		pinLabel := "Pin"
-		if p.Pinned.Get() {
-			pinLabel = "Pinned"
-		}
-		ui.Button(pinLabel).Label("Toggle Keep Open on Blur").OnClick(func() {
-			p.Pinned.Update(func(v bool) bool { return !v })
-		})
+				if cand.Badge != "" {
+					ui.Text(cand.Badge).Style(s.Dynamic(func() s.Attr {
+						if r.Selected() {
+							return s.Of(uikit.BadgePill, s.Background(s.Palette.AccentText.Alpha(0.18)), s.TextColor(s.Palette.AccentText), s.BorderColor(s.Transparent))
+						}
+						return uikit.BadgePill
+					}))
+				}
+			})
+		}).Select(p.ChosenID).
+			RowHeight(PanelRowHeight).
+			RowLabel(func(c core.Candidate) string { return c.Title }).
+			RowStyle(s.Of(s.Padding(0), s.Radius(0), s.Background(s.Transparent))).
+			OnActivate(func(core.Candidate) { p.activateSelected() }).
+			Style(s.Grow(1), s.Width(s.Fill), s.Padding(6), s.Background(s.Transparent))
 	})
 }
 
-func (p *PanelController) renderCandidateList() {
-	list := p.candidates.Get()
-	if len(list) == 0 {
-		if strings.TrimSpace(p.Query.Get()) != "" || !p.Attached.Get().IsEmpty() {
-			ui.Box().Style(s.Padding(20, 22)).Children(func() {
-				ui.Text("No matching applications or tools found").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(14))
-			})
-		}
-		return
-	}
-
-	p.listEl = ui.List(p.candidates, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
-		ui.Row().Style(s.Dynamic(func() s.Attr {
-			if r.Selected() {
-				return candRowSelected
-			}
-			return candRowBase
-		})).Children(func() {
-			p.renderCandidateIcon(cand)
-			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-				ui.Text(cand.Title).Style(s.SingleLine(true), s.FontSize(14), s.FontWeight(s.Bold))
-				if cand.Subtitle != "" {
-					ui.Text(cand.Subtitle).Style(s.SingleLine(true), s.FontSize(11), s.Opacity(0.76))
-				}
-			})
-			if cand.Badge != "" {
-				ui.Text(cand.Badge).Style(s.Dynamic(func() s.Attr {
-					if r.Selected() {
-						return s.Of(uikit.BadgePill, s.Background(s.Palette.AccentText.Alpha(0.18)), s.TextColor(s.Palette.AccentText), s.BorderColor(s.Transparent))
-					}
-					return uikit.BadgePill
-				}))
-			}
-		})
-	}).Select(p.ChosenID).
-		RowLabel(func(c core.Candidate) string { return c.Title }).
-		RowStyle(s.Of(s.Padding(0), s.Background(s.Transparent))).
-		OnActivate(func(core.Candidate) { p.activateSelected() }).
-		Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill), s.Padding(6, 8), s.Background(s.Transparent))
-}
-
 func (p *PanelController) renderCandidateIcon(cand core.Candidate) {
-	iconStyle := s.Of(s.Width(28), s.Height(28), s.NoShrink(true))
+	iconStyle := s.Of(s.Width(28), s.Height(28), s.Radius(0), s.NoShrink(true))
 	if cand.Bitmap != nil {
 		if bmp := cand.Bitmap(); bmp != nil {
 			ui.Image(bmp).Style(iconStyle)
@@ -591,8 +725,8 @@ func (p *PanelController) renderCandidateIcon(cand core.Candidate) {
 		}
 	}
 	if cand.Icon != nil {
-		ui.Box().Style(iconStyle, s.Radius(7), s.Background(s.Palette.Surface.Alpha(0.5)), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Icon(cand.Icon).Style(s.FontSize(17))
+		ui.Box().Style(iconStyle, s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
 		})
 		return
 	}
@@ -600,102 +734,139 @@ func (p *PanelController) renderCandidateIcon(cand core.Candidate) {
 }
 
 func (p *PanelController) renderFooter() {
-	ui.Row().Style(footerRowStyle).Children(func() {
-		sess := p.ActiveSession.Get()
-		if sess != nil {
-			ui.Text(fmt.Sprintf("%s  ·  %s Detach  ·  %s Actions", sess.Title(), uikit.FormatShortcut("CmdOrCtrl+D"), uikit.FormatShortcut("CmdOrCtrl+K"))).
-				Style(footerHintStyle, s.Grow(1))
-			ui.Text("⌫/Esc Exit Tool").Style(footerHintStyle)
-			return
-		}
-		count := len(p.candidates.Get())
-		leftText := uikit.FormatShortcut(p.ShortcutHint.Get()) + " Summon"
-		if count > 0 {
-			leftText += "  ·  " + strconv.Itoa(count) + " matches"
-		}
-		ui.Text(leftText).Style(footerHintStyle, s.Grow(1))
-		ui.Text(fmt.Sprintf("↑↓ Choose   ↵ Open   %s Actions   %s Settings", uikit.FormatShortcut("CmdOrCtrl+K"), uikit.FormatShortcut("CmdOrCtrl+,"))).
-			Style(footerHintStyle)
-	})
+	ui.Row().
+		DragWindow().
+		OnWindowDoubleClick(func() {}).
+		Style(footerRowStyle).
+		Children(func() {
+			ui.Text(func() string {
+				zh := i18n.IsZH()
+				if sess := p.ActiveSession.Get(); sess != nil {
+					if zh {
+						return fmt.Sprintf("%s  ·  %s 分离窗口  ·  %s 动作面板", sess.Title(), uikit.FormatShortcut("CmdOrCtrl+D"), uikit.FormatShortcut("CmdOrCtrl+K"))
+					}
+					return fmt.Sprintf("%s  ·  %s Detach  ·  %s Actions", sess.Title(), uikit.FormatShortcut("CmdOrCtrl+D"), uikit.FormatShortcut("CmdOrCtrl+K"))
+				}
+				count := len(p.candidates.Get())
+				hk := uikit.FormatShortcut(p.ShortcutHint.Get())
+				if zh {
+					return fmt.Sprintf("%s 呼出/关闭  ·  %d 项结果  ·  拖动闪电图标可移动位置", hk, count)
+				}
+				return hk + " Toggle  ·  " + strconv.Itoa(count) + " matches  ·  Drag bolt to move"
+			}).Style(footerHintStyle, s.Grow(1))
+
+			ui.Text(func() string {
+				zh := i18n.IsZH()
+				if p.ActiveSession.Get() != nil {
+					if zh {
+						return "⌫ / Esc 退出工具"
+					}
+					return "⌫ / Esc Exit Tool"
+				}
+				if zh {
+					return fmt.Sprintf("↑↓ 选择   ↵ 打开   Tab 补全   %s 动作   %s 设置", uikit.FormatShortcut("CmdOrCtrl+K"), uikit.FormatShortcut("CmdOrCtrl+,"))
+				}
+				return fmt.Sprintf("↑↓ Choose   ↵ Open   Tab Complete   %s Actions   %s Settings", uikit.FormatShortcut("CmdOrCtrl+K"), uikit.FormatShortcut("CmdOrCtrl+,"))
+			}).Style(footerHintStyle)
+		})
 }
 
-func (p *PanelController) renderActionPalette() {
-	itemsMemo := ui.NewMemoFunc(func() []command.Item {
-		p.paletteActs = map[string]func(){}
-		var out []command.Item
+func (p *PanelController) mountActionPalette() {
+	palette.Mount(p.paletteCtrl, func() []palette.Entry {
+		zh := i18n.IsZH()
+		var out []palette.Entry
 
 		if sess := p.ActiveSession.Get(); sess != nil {
 			for idx, act := range sess.Actions() {
 				aCopy := act
-				id := fmt.Sprintf("sess:%d:%s", idx, aCopy.ID)
-				p.paletteActs[id] = aCopy.Run
-				out = append(out, command.Item{
-					ID:     id,
-					Title:  aCopy.Title,
-					Detail: aCopy.Detail,
+				out = append(out, palette.Entry{
+					ID:       fmt.Sprintf("sess:%d:%s", idx, aCopy.ID),
+					Title:    aCopy.Title,
+					Detail:   aCopy.Detail,
+					OnSelect: aCopy.Run,
 				})
 			}
-			p.paletteActs["sys:detach"] = p.DetachActive
-			out = append(out, command.Item{
-				ID:       "sys:detach",
-				Title:    "Detach Tool into Standalone Window",
-				Detail:   "Keep this tool open while freeing the launcher bar",
-				Keywords: "detach window float",
-			})
-			p.paletteActs["sys:exit"] = p.ExitSession
-			out = append(out, command.Item{
-				ID:     "sys:exit",
-				Title:  "Exit Tool Back to Search",
-				Detail: "Close active inline tool view",
-			})
-			return out
+			detachTitle, detachDetail := "Detach Tool into Standalone Window", "Keep this tool open while freeing the launcher bar"
+			exitTitle, exitDetail := "Exit Tool Back to Search", "Close active inline tool view"
+			if zh {
+				detachTitle, detachDetail = "分离为独立窗口", "保留当前工具状态并在独立可缩放窗口中继续使用"
+				exitTitle, exitDetail = "退出当前工具", "返回主搜索栏"
+			}
+			out = append(out,
+				palette.Entry{
+					ID: "sys:detach", Title: detachTitle, Detail: detachDetail,
+					Keywords: "detach window float", Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyD},
+					OnSelect: p.DetachActive,
+				},
+				palette.Entry{
+					ID: "sys:exit", Title: exitTitle, Detail: exitDetail,
+					OnSelect: p.ExitSession,
+				},
+			)
+		} else {
+			_ = p.ChosenID.Get()
+			if cand, ok := p.selectedCandidate(); ok {
+				host := p.hostContext()
+				cCopy := cand
+				openPrefix := "Open / Run: "
+				if zh {
+					openPrefix = "打开 / 执行: "
+				}
+				out = append(out, palette.Entry{
+					ID:     "cand:primary",
+					Title:  openPrefix + cCopy.Title,
+					Detail: cCopy.Subtitle,
+					OnSelect: func() {
+						if cCopy.Activate != nil {
+							cCopy.Activate(host)
+						}
+					},
+				})
+				if cand.SecondaryActions != nil {
+					for idx, act := range cand.SecondaryActions(host) {
+						aCopy := act
+						out = append(out, palette.Entry{
+							ID:       fmt.Sprintf("cand:%d:%s", idx, aCopy.ID),
+							Title:    aCopy.Title,
+							Detail:   aCopy.Detail,
+							OnSelect: aCopy.Run,
+						})
+					}
+				}
+			}
 		}
 
-		if cand, ok := p.selectedCandidate(); ok {
-			host := p.hostContext()
-			if cand.SecondaryActions != nil {
-				for idx, act := range cand.SecondaryActions(host) {
-					aCopy := act
-					id := fmt.Sprintf("cand:%d:%s", idx, aCopy.ID)
-					p.paletteActs[id] = aCopy.Run
-					out = append(out, command.Item{
-						ID:     id,
-						Title:  aCopy.Title,
-						Detail: aCopy.Detail,
-					})
-				}
+		if p.cb.OnOpenSettings != nil {
+			setTitle := "Open Settings & Preferences"
+			if zh {
+				setTitle = "打开设置与偏好中心"
 			}
-			cCopy := cand
-			p.paletteActs["cand:primary"] = func() {
-				if cCopy.Activate != nil {
-					cCopy.Activate(host)
-				}
-			}
-			out = slices.Insert(out, 0, command.Item{
-				ID:     "cand:primary",
-				Title:  "Open / Run: " + cCopy.Title,
-				Detail: cCopy.Subtitle,
+			out = append(out, palette.Entry{
+				ID:       "sys:settings",
+				Title:    setTitle,
+				Keywords: "settings preferences hotkeys 设置",
+				Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyComma},
+				OnSelect: func() {
+					p.hide()
+					p.cb.OnOpenSettings()
+				},
 			})
 		}
-		if p.cb.OnOpenSettings != nil {
-			p.paletteActs["sys:settings"] = func() {
-				p.hide()
-				p.cb.OnOpenSettings()
+
+		for _, te := range palette.ThemeEntries(uikit.ThemeMgr, true) {
+			entry := te
+			schemeName := strings.TrimPrefix(entry.ID, "theme:")
+			entry.OnSelect = func() {
+				uikit.ThemeModeSignal.Set("scheme")
+				uikit.ThemeSchemeSignal.Set(schemeName)
+				if p.cb.OnSelectTheme != nil {
+					p.cb.OnSelectTheme(schemeName)
+				}
 			}
-			out = append(out, command.Item{
-				ID:       "sys:settings",
-				Title:    "Open Settings & Shortcut Preferences",
-				Keywords: "settings preferences hotkeys",
-			})
+			out = append(out, entry)
 		}
 		return out
 	}, nil)
-
-	command.Palette(p.paletteState, itemsMemo, func(id string) {
-		if fn, ok := p.paletteActs[id]; ok && fn != nil {
-			fn()
-		}
-	})
 }
 
 func (p *PanelController) selectedCandidate() (core.Candidate, bool) {
