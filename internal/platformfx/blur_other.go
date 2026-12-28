@@ -28,6 +28,13 @@ func ApplyWindowBlur(win *mygo.Window, enabled bool, style string) {
 	win.SetVibrancy(VibrancyForStyle(enabled, style))
 }
 
+// SetWindowBlurRegion updates OS window Vibrancy on macOS and Windows (where top-anchored SetBounds resizes the window).
+func SetWindowBlurRegion(win *mygo.Window, enabled bool, style string, widthDIP, heightDIP int) {
+	_ = widthDIP
+	_ = heightDIP
+	ApplyWindowBlur(win, enabled, style)
+}
+
 // AttachBlurLifecycle synchronizes MyGo's official window Vibrancy when the window is shown.
 func AttachBlurLifecycle(win *mygo.Window, getState func() (bool, string)) {
 	if win == nil {
@@ -42,3 +49,7 @@ func AttachBlurLifecycle(win *mygo.Window, getState func() (bool, string)) {
 		ApplyWindowBlur(win, enabled, style)
 	}
 }
+
+// UseFixedPanelCanvas reports whether the launcher panel should keep a constant OS canvas height.
+// macOS and Windows support top-left-anchored SetBounds natively without compositor recentering.
+func UseFixedPanelCanvas() bool { return false }

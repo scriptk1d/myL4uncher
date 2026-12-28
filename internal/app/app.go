@@ -63,10 +63,17 @@ type Application struct {
 	lastTraySignature string
 	lastLang          string
 	lastZoomPct       int
+	lastWindowOpacity float64
 	lastGaussianBlur  bool
 	lastBlurStyle     string
 	lastBlurChildren  bool
 	lastPanelLogicalH int
+	lastPanelRegionW  int
+	lastPanelRegionH  int
+	fixedPanelCanvas  bool
+	panelTopX         int
+	panelTopY         int
+	hasPanelTopAnchor bool
 
 	appCountSig   *ui.Signal[int]
 	portalNoteSig *ui.Signal[string]
@@ -124,6 +131,7 @@ func New() *Application {
 		activeToolKeys:    map[string]string{},
 		lastLang:          cfg.Language,
 		lastZoomPct:       cfg.UIZoomPct,
+		lastWindowOpacity: cfg.WindowOpacity,
 		lastGaussianBlur:  cfg.GaussianBlur,
 		lastBlurStyle:     cfg.BlurStyle,
 		lastBlurChildren:  cfg.BlurChildWindows,
@@ -187,13 +195,7 @@ func (a *Application) Ready() {
 				heightDIP = launcherui.PanelCompactHeight
 			}
 			a.lastPanelLogicalH = heightDIP
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-				targetW, targetH := a.scaledPanelSize(heightDIP)
-				w, curH := a.panelWin.Size()
-				if w != targetW || curH != targetH {
-					a.panelWin.SetSize(targetW, targetH)
-				}
-			}
+			a.syncMainPanelGeometry(heightDIP)
 		},
 		OnDetachSession: func(sess core.ToolSession, subInput *ui.Signal[string], subPh *ui.Signal[string]) {
 			a.openDetachedWindow(sess, subInput, subPh)
@@ -214,9 +216,18 @@ func (a *Application) Ready() {
 		},
 	})
 
-	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur, cfg.BlurStyle)
+	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
+
+	a.fixedPanelCanvas = platformfx.UseFixedPanelCanvas()
+	a.panelCtrl.FixedCanvas = a.fixedPanelCanvas
+	initPanelW, initPanelH := a.scaledPanelSize(launcherui.PanelCompactHeight)
+	if a.fixedPanelCanvas {
+		initPanelW, initPanelH = a.scaledPanelSize(launcherui.PanelCanvasHeight)
+	}
 
 	// Official MyGo launcher panel setup (`examples/launcher/main.go`), with 0px sharp corners.
+	// On Linux (Wayland/X11), `panelWin` keeps a fixed transparent canvas height (`PanelCanvasHeight`)
+	// and clips input + compositor blur to the active top region so Wayland never recenters the input box.
 	a.panelWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:         "myL4uncher",
 		Panel:         true,
@@ -226,15 +237,16 @@ func (a *Application) Ready() {
 		DisableShadow: true,
 		Vibrancy:      vibrancy,
 		CornerRadius:  0,
-		Width:         a.scaleDIP(launcherui.PanelWidth),
-		Height:        a.scaleDIP(launcherui.PanelCompactHeight),
+		Width:         initPanelW,
+		Height:        initPanelH,
 		DisableResize: true,
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.panelCtrl.View),
 	})
+	a.syncMainPanelGeometry(launcherui.PanelCompactHeight)
 	platformfx.AttachBlurLifecycle(a.panelWin, func() (bool, string) {
 		c := a.cfgStore.Get()
-		return c.GaussianBlur, c.BlurStyle
+		return c.GaussianBlur && c.WindowOpacity < 0.999, c.BlurStyle
 	})
 	a.panelWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
@@ -293,6 +305,7 @@ func (a *Application) Ready() {
 			})
 		})
 		x, y := a.panelWin.Position()
+		a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = x, y, true
 		cur := a.cfgStore.Get()
 		if cur.HasCustomPanelPos && cur.PanelPositionMode == store.PositionCustom && cur.PanelCustomX == x && cur.PanelCustomY == y {
 			return
@@ -366,7 +379,7 @@ func (a *Application) Ready() {
 	})
 	platformfx.AttachBlurLifecycle(a.superWin, func() (bool, string) {
 		c := a.cfgStore.Get()
-		return c.GaussianBlur, c.BlurStyle
+		return c.GaussianBlur && c.WindowOpacity < 0.999, c.BlurStyle
 	})
 	a.superWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
@@ -468,7 +481,8 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 	zoomChanged := updated.UIZoomPct != prevZoom
 	osBlurChanged := updated.GaussianBlur != a.lastGaussianBlur ||
 		updated.BlurChildWindows != a.lastBlurChildren ||
-		updated.BlurStyle != a.lastBlurStyle
+		updated.BlurStyle != a.lastBlurStyle ||
+		(updated.WindowOpacity >= 0.999) != (a.lastWindowOpacity >= 0.999)
 	langChanged := updated.Language != a.lastLang
 
 	signalsDiffer := i18n.LangSignal.Peek() != updated.Language ||
@@ -481,6 +495,7 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct
 
 	a.lastZoomPct = updated.UIZoomPct
+	a.lastWindowOpacity = updated.WindowOpacity
 	a.lastGaussianBlur = updated.GaussianBlur
 	a.lastBlurStyle = updated.BlurStyle
 	a.lastBlurChildren = updated.BlurChildWindows
@@ -523,8 +538,14 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 
 		if zoomChanged {
 			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-				pw, ph := a.scaledPanelSize(a.lastPanelLogicalH)
-				a.panelWin.SetSize(pw, ph)
+				if a.fixedPanelCanvas {
+					cw, ch := a.scaledPanelSize(launcherui.PanelCanvasHeight)
+					a.panelWin.SetSize(cw, ch)
+					a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
+					a.syncMainPanelGeometry(a.lastPanelLogicalH)
+				} else {
+					a.syncMainPanelGeometry(a.lastPanelLogicalH)
+				}
 				if a.panelWin.IsVisible() {
 					a.positionMainPanel()
 				}
@@ -546,9 +567,10 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		}
 
 		if osBlurChanged {
-			platformfx.ApplyWindowBlur(a.panelWin, updated.GaussianBlur, updated.BlurStyle)
-			platformfx.ApplyWindowBlur(a.superWin, updated.GaussianBlur, updated.BlurStyle)
-			childBlur := updated.GaussianBlur && updated.BlurChildWindows
+			mainBlur := updated.GaussianBlur && updated.WindowOpacity < 0.999
+			platformfx.ApplyWindowBlur(a.panelWin, mainBlur, updated.BlurStyle)
+			platformfx.ApplyWindowBlur(a.superWin, mainBlur, updated.BlurStyle)
+			childBlur := mainBlur && updated.BlurChildWindows
 			if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
 				platformfx.ApplyWindowBlur(a.settingsWin, childBlur, updated.BlurStyle)
 			}
@@ -632,6 +654,40 @@ func (a *Application) ShowMainWithFeature(featureCode string, payload core.Paylo
 	}
 }
 
+func (a *Application) syncMainPanelGeometry(heightDIP int) {
+	if a.panelWin == nil || a.panelWin.IsDestroyed() {
+		return
+	}
+	if heightDIP <= 0 {
+		heightDIP = launcherui.PanelCompactHeight
+	}
+	targetW, targetH := a.scaledPanelSize(heightDIP)
+	if a.fixedPanelCanvas {
+		if targetW == a.lastPanelRegionW && targetH == a.lastPanelRegionH {
+			return
+		}
+		a.lastPanelRegionW, a.lastPanelRegionH = targetW, targetH
+		a.panelWin.SetInputRegion([]mygo.Rectangle{{X: 0, Y: 0, Width: targetW, Height: targetH}})
+		cfg := a.cfgStore.Get()
+		platformfx.SetWindowBlurRegion(a.panelWin, cfg.GaussianBlur && cfg.WindowOpacity < 0.999, cfg.BlurStyle, targetW, targetH)
+		return
+	}
+	b := a.panelWin.Bounds()
+	topX, topY := b.X, b.Y
+	if a.hasPanelTopAnchor {
+		topX, topY = a.panelTopX, a.panelTopY
+	}
+	if b.Width != targetW || b.Height != targetH || b.X != topX || b.Y != topY {
+		a.isPositioningMain.Store(true)
+		a.panelWin.SetBounds(mygo.Rectangle{X: topX, Y: topY, Width: targetW, Height: targetH})
+		cfg := a.cfgStore.Get()
+		platformfx.ApplyWindowBlur(a.panelWin, cfg.GaussianBlur && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
+		time.AfterFunc(80*time.Millisecond, func() {
+			a.isPositioningMain.Store(false)
+		})
+	}
+}
+
 func (a *Application) positionMainPanel() {
 	if a.panelWin == nil {
 		return
@@ -640,10 +696,7 @@ func (a *Application) positionMainPanel() {
 	cursor := mygo.Screen.CursorScreenPoint()
 	d := mygo.Screen.DisplayNearestPoint(cursor)
 	area := d.WorkArea
-	curW, curH := a.panelWin.Size()
-	if curW <= 0 || curH <= 0 {
-		curW, curH = a.scaledPanelSize(a.lastPanelLogicalH)
-	}
+	visW, visH := a.scaledPanelSize(max(launcherui.PanelCompactHeight, a.lastPanelLogicalH))
 
 	var x, y int
 	switch {
@@ -655,26 +708,34 @@ func (a *Application) positionMainPanel() {
 		x = cfg.PanelCustomX
 		y = cfg.PanelCustomY
 	case cfg.PanelPositionMode == store.PositionCenter:
-		x = area.X + (area.Width-curW)/2
-		y = area.Y + (area.Height-curH)/2
+		// Anchor top Y to a constant reference height (rather than current result count)
+		// so the input bar never jumps vertically across queries or re-summons.
+		anchorH := min(area.Height, a.scaleDIP(320))
+		x = area.X + (area.Width-visW)/2
+		y = area.Y + (area.Height-anchorH)/2
 	case cfg.PanelPositionMode == store.PositionCursor:
-		x = cursor.X - curW/2
+		x = cursor.X - visW/2
 		y = cursor.Y - a.scaleDIP(28)
 	default: // PositionTopCenter
 		pct := max(5, min(75, cfg.PanelOffsetYPct))
-		x = area.X + (area.Width-curW)/2
+		x = area.X + (area.Width-visW)/2
 		y = area.Y + (area.Height*pct)/100
 	}
 
 	if area.Width > 0 && area.Height > 0 {
-		maxX := max(area.X, area.X+area.Width-min(curW, area.Width))
-		maxY := max(area.Y, area.Y+area.Height-min(curH, area.Height))
+		maxX := max(area.X, area.X+area.Width-min(visW, area.Width))
+		maxY := max(area.Y, area.Y+area.Height-min(visH, area.Height))
 		x = max(area.X, min(x, maxX))
 		y = max(area.Y, min(y, maxY))
 	}
 
+	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = x, y, true
 	a.isPositioningMain.Store(true)
-	a.panelWin.SetPosition(x, y)
+	if a.fixedPanelCanvas {
+		a.panelWin.SetPosition(x, y)
+	} else {
+		a.panelWin.SetBounds(mygo.Rectangle{X: x, Y: y, Width: visW, Height: visH})
+	}
 	time.AfterFunc(80*time.Millisecond, func() {
 		a.isPositioningMain.Store(false)
 	})
@@ -773,7 +834,7 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		a.panelWin.Hide()
 	}
 	cfg := a.cfgStore.Get()
-	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
+	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
 
 	var win *mygo.Window
 	closeWin := func() {
@@ -811,7 +872,7 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 	a.detachedWins = append(a.detachedWins, win)
 	platformfx.AttachBlurLifecycle(win, func() (bool, string) {
 		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.BlurChildWindows, c.BlurStyle
+		return c.GaussianBlur && c.BlurChildWindows && c.WindowOpacity < 0.999, c.BlurStyle
 	})
 	win.OnClosed(func() {
 		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *mygo.Window) bool { return w == win })
@@ -838,7 +899,7 @@ func (a *Application) OpenSettings() {
 	}
 
 	cfg := a.cfgStore.Get()
-	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
+	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
 
 	ctrl := launcherui.NewSettingsController(a.cfgStore, a.registry, launcherui.SettingsHooks{
 		ApplyTheme: applyThemeMode,
@@ -893,7 +954,7 @@ func (a *Application) OpenSettings() {
 	})
 	platformfx.AttachBlurLifecycle(a.settingsWin, func() (bool, string) {
 		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.BlurChildWindows, c.BlurStyle
+		return c.GaussianBlur && c.BlurChildWindows && c.WindowOpacity < 0.999, c.BlurStyle
 	})
 	a.settingsWin.OnClosed(func() {
 		a.settingsWin = nil

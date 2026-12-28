@@ -737,3 +737,59 @@ func TestSummonedPanelZeroTextZeroRightIconsAndOfficialGlass(t *testing.T) {
 	}
 	assertZeroUntracked(t, "SummonedPanelOfficialGlass", tt)
 }
+
+func TestPanelOmniBarTopYNeverJumpsAcrossResultHeights(t *testing.T) {
+	_, _, reg := buildTestRegistry(t)
+	var resizedHeights []int
+	panel := NewPanelController(reg, PanelCallbacks{
+		OnResizeHeight: func(h int) {
+			resizedHeights = append(resizedHeights, h)
+		},
+	})
+	panel.FixedCanvas = true
+	tt := ui.NewTester(panel.View, PanelWidth, PanelCanvasHeight)
+	defer tt.Close()
+
+	panel.PrepareSummon(core.Payload{})
+	tt.Advance(0)
+
+	inputNode, ok := tt.Find("Search apps and tools")
+	if !ok {
+		t.Fatal("expected Omni-Bar search input node")
+	}
+	baseY := inputNode.Y
+
+	queries := []struct {
+		q    string
+		minH int
+		maxH int
+		desc string
+	}{
+		{"a", 200, PanelMaxListHeight, "many results"},
+		{"json", 152, PanelMaxListHeight, "filtered results"},
+		{"=2+2*10", 152, 260, "single math result"},
+		{"zzzz_no_such_candidate_xyz", PanelEmptyHeight, PanelEmptyHeight, "zero-match empty state"},
+		{"", PanelCompactHeight, PanelCompactHeight, "collapsed empty bar"},
+	}
+
+	for _, tc := range queries {
+		panel.Query.Set(tc.q)
+		tt.Advance(0)
+
+		node, found := tt.Find("Search apps and tools")
+		if !found {
+			t.Fatalf("%s (%q): search input missing", tc.desc, tc.q)
+		}
+		gotY := node.Y
+		if gotY != baseY {
+			t.Fatalf("%s (%q): Omni-Bar input jumped vertically from Y=%v to Y=%v", tc.desc, tc.q, baseY, gotY)
+		}
+		visH := panel.VisibleHeight.Peek()
+		if visH < tc.minH || visH > tc.maxH {
+			t.Fatalf("%s (%q): VisibleHeight=%d outside [%d, %d]", tc.desc, tc.q, visH, tc.minH, tc.maxH)
+		}
+	}
+	if len(resizedHeights) == 0 {
+		t.Fatal("expected OnResizeHeight notifications")
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
@@ -220,117 +219,109 @@ func (sc *SettingsController) View() {
 
 	sc.installWatchers(c)
 
-	ui.Row().Style(uikit.RootFrameStyle(false, true)).Children(func() {
-		// Left Navigation Rail
-		ui.Column().
-			Style(uikit.SidebarRailStyle()).
-			Children(func() {
-				ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
-					ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
-					uikit.StatusBadge("nothing", components.ToneAccent)
+	ui.Row().
+		Style(uikit.RootFrameStyle(false, true)).
+		Draw(func(painter *ui.Painter, box ui.Rect) {
+			uikit.PaintNSGlassRim(painter, box, true)
+		}).
+		Children(func() {
+			// Left Navigation Rail
+			ui.Column().
+				Style(uikit.SidebarRailStyle()).
+				Children(func() {
+					ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
+						ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
+						uikit.StatusBadge("nothing", components.ToneAccent)
+					})
+
+					sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
+					sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
+					sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
+					sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
+					sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
 				})
 
-				sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
-				sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
-				sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
-				sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
-				sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
-			})
-
-		// Right Content Pane with official MyGo floating `glass.Glass` / `glass.ScrollEdge` header over `ScrollView`.
-		ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
-			ui.ScrollView().
-				Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(68, 24, 20, 24)).
-				ScrollbarInsets(s.Pad(60, 0, 0, 0)).
-				Children(func() {
-					ui.DynamicOn(sc.section.Get, func(sec string) {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-							switch sec {
+			// Right Content Column modeled directly on `examples/liquid-glass/main.go:166-174`
+			// (clean non-overlapping header row above Divider + ScrollView so scrolled cards never smear text).
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+				ui.Row().
+					Style(
+						s.Height(50),
+						s.NoShrink(true),
+						s.Padding(0, 24),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Gap(10),
+						s.Width(s.Fill),
+						s.Radius(0),
+					).
+					Children(func() {
+						ui.Text(func() string {
+							zh := i18n.IsZH()
+							switch sc.section.Get() {
 							case "shortcuts":
-								sc.renderShortcutsPage(c)
+								if zh {
+									return "全局快捷键"
+								}
+								return "Global Shortcuts"
 							case "tools":
-								sc.renderToolsPage(c)
+								if zh {
+									return "内建工具与自定义触发词"
+								}
+								return "Built-in Tools & Custom Keyword Aliases"
 							case "bangs":
-								sc.renderBangsPage(c)
+								if zh {
+									return "网页快搜 (Web Search Bangs)"
+								}
+								return "Web Search Bangs"
 							case "data":
-								sc.renderDataAndAboutPage(c)
+								if zh {
+									return "索引、存储管理与关于"
+								}
+								return "Application Index, Storage & About"
 							default:
-								sc.renderGeneralPage(c)
+								if zh {
+									return "常规与外观"
+								}
+								return "General & Appearance"
 							}
-						})
-					})
-				})
+						}).Style(s.FontSize(16), s.FontWeight(s.Bold), s.Grow(1), s.SingleLine(true))
 
-			// Official MyGo scroll-edge mask (`examples/gallery/glass.go:72-86`) so scrolled cards
-			// fade cleanly before reaching the top window edge above the floating glass bar.
-			ui.Box().
-				Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Height(62)).
-				IgnoreInput(true).
-				Material(glass.ScrollEdge{})
-
-			// Floating header bar over scrolling content (`examples/gallery/glass.go:14, 86`).
-			ui.Row().
-				Style(
-					s.Position(s.Absolute),
-					s.Top(12),
-					s.Left(24),
-					s.Right(24),
-					s.Height(42),
-					s.Padding(0, 14),
-					s.Direction(s.Horizontal),
-					s.Align(s.Center),
-					s.Gap(10),
-					s.Radius(0),
-				).
-				MaterialFunc(func() ui.Material {
-					return uikit.FloatingBarMaterial(true)
-				}).
-				Children(func() {
-					ui.Text(func() string {
-						zh := i18n.IsZH()
-						switch sc.section.Get() {
-						case "shortcuts":
-							if zh {
-								return "全局快捷键"
-							}
-							return "Global Shortcuts"
-						case "tools":
-							if zh {
-								return "内建工具与自定义触发词"
-							}
-							return "Built-in Tools & Custom Keyword Aliases"
-						case "bangs":
-							if zh {
-								return "网页快搜 (Web Search Bangs)"
-							}
-							return "Web Search Bangs"
-						case "data":
-							if zh {
-								return "索引、存储管理与关于"
-							}
-							return "Application Index, Storage & About"
-						default:
-							if zh {
-								return "常规与外观"
-							}
-							return "General & Appearance"
-						}
-					}).Style(s.FontSize(16), s.FontWeight(s.Bold), s.Grow(1), s.SingleLine(true))
-
-					ui.Show(func() bool { return sc.section.Get() == "bangs" }, func() {
-						uikit.SecondaryButtonSM(i18n.TFunc("恢复默认规则", "Reset Defaults"), func() {
-							defaults := store.DefaultWebBangs()
-							_ = sc.cfgStore.Update(func(cfg *store.Config) {
-								cfg.WebBangs = slices.Clone(defaults)
+						ui.Show(func() bool { return sc.section.Get() == "bangs" }, func() {
+							uikit.SecondaryButtonSM(i18n.TFunc("恢复默认规则", "Reset Defaults"), func() {
+								defaults := store.DefaultWebBangs()
+								_ = sc.cfgStore.Update(func(cfg *store.Config) {
+									cfg.WebBangs = slices.Clone(defaults)
+								})
+								sc.bangsList.Set(defaults)
+								c.Toast(i18n.T("已恢复默认网页快搜", "Restored default web bangs"))
 							})
-							sc.bangsList.Set(defaults)
-							c.Toast(i18n.T("已恢复默认网页快搜", "Restored default web bangs"))
 						})
 					})
-				})
+				ui.Divider()
+				ui.ScrollView().
+					Style(s.Grow(1), s.Width(s.Fill), s.Padding(18, 24, 22, 24)).
+					Children(func() {
+						ui.DynamicOn(sc.section.Get, func(sec string) {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+								switch sec {
+								case "shortcuts":
+									sc.renderShortcutsPage(c)
+								case "tools":
+									sc.renderToolsPage(c)
+								case "bangs":
+									sc.renderBangsPage(c)
+								case "data":
+									sc.renderDataAndAboutPage(c)
+								default:
+									sc.renderGeneralPage(c)
+								}
+							})
+						})
+					})
+			})
 		})
-	})
 }
 
 func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en string) {

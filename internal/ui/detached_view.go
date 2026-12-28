@@ -95,6 +95,9 @@ func (d *DetachedHost) View() {
 
 	ui.Column().
 		Style(uikit.RootFrameStyle(false, true)).
+		Draw(func(painter *ui.Painter, box ui.Rect) {
+			uikit.PaintNSGlassRim(painter, box, true)
+		}).
 		Children(func() {
 			ui.Row().Style(
 				s.Direction(s.Horizontal),

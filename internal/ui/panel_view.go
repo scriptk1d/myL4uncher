@@ -21,6 +21,7 @@ const (
 	PanelCompactHeight = 56  // Single-line collapsed Omni-Bar height
 	PanelEmptyHeight   = 144 // Shown only when a non-empty query yields 0 matches
 	PanelMaxListHeight = 472
+	PanelCanvasHeight  = 620 // Fixed OS surface canvas height on Linux so top Omni-Bar never shifts on Wayland
 	PanelRowHeight     = 52
 )
 
@@ -66,6 +67,8 @@ type PanelController struct {
 	ActiveSession  *ui.Signal[core.ToolSession]
 	ChosenID       *ui.Signal[string]
 	ShortcutHint   *ui.Signal[string]
+	VisibleHeight  *ui.Signal[int]
+	FixedCanvas    bool
 
 	candidates       *ui.Memo[[]core.Candidate]
 	listEl           *ui.ListElement[core.Candidate, string]
@@ -97,6 +100,7 @@ func NewPanelController(registry *core.Registry, cb PanelCallbacks) *PanelContro
 		ActiveSession:  ui.NewSignalFunc[core.ToolSession](nil, nil),
 		ChosenID:       ui.NewSignal(""),
 		ShortcutHint:   ui.NewSignal("Alt+Space"),
+		VisibleHeight:  ui.NewSignal(PanelCompactHeight),
 		paletteCtrl:    pal,
 	}
 }
@@ -334,14 +338,12 @@ func (p *PanelController) hide() {
 	}
 }
 
-func (p *PanelController) syncHeight() {
-	if p.cb.OnResizeHeight == nil {
-		return
+func (p *PanelController) computeTargetHeight() int {
+	if p.paletteCtrl != nil && p.paletteCtrl.IsOpen() {
+		return PanelCanvasHeight
 	}
 	if sess := p.ActiveSession.Peek(); sess != nil {
-		target := clampHeight(sess.PreferredHeight()+88, 340, 620)
-		p.cb.OnResizeHeight(target)
-		return
+		return clampHeight(sess.PreferredHeight()+88, 340, PanelCanvasHeight)
 	}
 	var list []core.Candidate
 	if p.candidates != nil {
@@ -351,15 +353,22 @@ func (p *PanelController) syncHeight() {
 	}
 	hasQueryOrAttach := strings.TrimSpace(p.Query.Peek()) != "" || !p.Attached.Peek().IsEmpty() || p.UnfoldEmpty.Peek()
 	if len(list) == 0 && !hasQueryOrAttach {
-		p.cb.OnResizeHeight(PanelCompactHeight)
-		return
+		return PanelCompactHeight
 	}
 	if len(list) == 0 {
-		p.cb.OnResizeHeight(PanelEmptyHeight)
-		return
+		return PanelEmptyHeight
 	}
-	h := clampHeight(100+len(list)*PanelRowHeight, 152, PanelMaxListHeight)
-	p.cb.OnResizeHeight(h)
+	return clampHeight(100+len(list)*PanelRowHeight, 152, PanelMaxListHeight)
+}
+
+func (p *PanelController) syncHeight() {
+	target := p.computeTargetHeight()
+	if p.VisibleHeight != nil && p.VisibleHeight.Peek() != target {
+		p.VisibleHeight.Set(target)
+	}
+	if p.cb.OnResizeHeight != nil {
+		p.cb.OnResizeHeight(target)
+	}
 }
 
 func clampHeight(v, lo, hi int) int { return max(lo, min(v, hi)) }
@@ -462,40 +471,72 @@ func (p *PanelController) View() {
 	ui.WatchFunc(p.ActiveSession.Get, func(_, _ core.ToolSession) {
 		p.syncHeight()
 	}, nil)
+	if st := p.paletteCtrl.State(); st != nil && st.Open != nil {
+		ui.Watch(st.Open.Get, func(_, _ bool) {
+			p.syncHeight()
+		})
+	}
+	p.syncHeight()
 
 	p.registerShortcuts()
 	p.mountActionPalette()
 
+	// Top-anchored layout container: on Linux (Wayland/X11), the OS window keeps a constant
+	// fixed canvas height (`PanelCanvasHeight`) while this outer box clips the visible glass card
+	// to `VisibleHeight` at Y=0, preventing Wayland compositors from recentering the window on type.
 	ui.Column().
-		OnKey(func(ev ui.KeyEvent) bool {
-			hint := p.ShortcutHint.Peek()
-			if hint == "" {
-				hint = "Alt+Space"
-			}
-			if MatchesAccelerator(ev.Mods, ev.Key, hint) {
-				p.hide()
-				return true
-			}
-			return false
-		}).
-		Style(uikit.RootFrameStyle(true, false)).
+		Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.Start), s.Background(s.Transparent)).
 		Children(func() {
-			p.renderOmniBar()
-
-			ui.Show(isExpanded.Get, func() {
-				ui.Divider()
-				ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-					ui.DynamicOn(p.ActiveSession.Get, func(sess core.ToolSession) {
-						if sess != nil {
-							sess.Render()
-							return
+			ui.Box().
+				Style(
+					s.Width(s.Fill),
+					s.MaxHeight(s.Fill),
+					s.NoShrink(true),
+					s.Overflow(s.Clip),
+					s.Dynamic(func() s.Attr {
+						h := p.VisibleHeight.Get()
+						if p.FixedCanvas && h > 0 {
+							return s.Height(float32(h))
 						}
-						p.renderCandidateSection()
-					})
+						return s.Height(s.Fill)
+					}),
+				).
+				Children(func() {
+					ui.Column().
+						OnKey(func(ev ui.KeyEvent) bool {
+							hint := p.ShortcutHint.Peek()
+							if hint == "" {
+								hint = "Alt+Space"
+							}
+							if MatchesAccelerator(ev.Mods, ev.Key, hint) {
+								p.hide()
+								return true
+							}
+							return false
+						}).
+						Style(uikit.RootFrameStyle(true, false)).
+						Draw(func(painter *ui.Painter, box ui.Rect) {
+							uikit.PaintNSGlassRim(painter, box, false)
+						}).
+						Children(func() {
+							p.renderOmniBar()
+
+							ui.Show(isExpanded.Get, func() {
+								ui.Divider()
+								ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+									ui.DynamicOn(p.ActiveSession.Get, func(sess core.ToolSession) {
+										if sess != nil {
+											sess.Render()
+											return
+										}
+										p.renderCandidateSection()
+									})
+								})
+								ui.Divider()
+								p.renderFooter()
+							})
+						})
 				})
-				ui.Divider()
-				p.renderFooter()
-			})
 		})
 }
 

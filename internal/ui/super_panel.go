@@ -110,6 +110,9 @@ func (sp *SuperPanelController) View() {
 			return false
 		}).
 		Style(uikit.RootFrameStyle(true, false)).
+		Draw(func(painter *ui.Painter, box ui.Rect) {
+			uikit.PaintNSGlassRim(painter, box, false)
+		}).
 		Children(func() {
 			ui.Row().
 				DragWindow().
