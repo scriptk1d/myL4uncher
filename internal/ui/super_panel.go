@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"slices"
 
 	s "github.com/egoist/mygo/style"
@@ -126,7 +127,7 @@ func (sp *SuperPanelController) View() {
 					ui.Icon(uikit.IconBolt).Style(s.TextColor(s.Palette.Accent), s.Width(15), s.Height(15))
 					ui.Text(func() string {
 						pay := sp.Payload.Get()
-						if !pay.IsEmpty() {
+						if !pay.IsEmpty() && strings.TrimSpace(pay.Label) != "" {
 							return pay.Label
 						}
 						if i18n.IsZH() {

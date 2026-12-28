@@ -107,20 +107,26 @@ func DefaultConfig() Config {
 	}
 }
 
-// ConfigStore manages thread-safe reading and atomic persistence of Config.
+// ConfigStore manages thread-safe reading and coalesced background atomic persistence of Config.
 type ConfigStore struct {
 	mu        sync.RWMutex
 	writeMu   sync.Mutex
 	path      string
 	cfg       Config
+	dirty     bool
 	listeners []func(Config)
+	saveCh    chan struct{}
 }
 
 // NewConfigStore loads config from filePath or initializes DefaultConfig.
 func NewConfigStore(filePath string) *ConfigStore {
 	cs := &ConfigStore{
-		path: filePath,
-		cfg:  DefaultConfig(),
+		path:   filePath,
+		cfg:    DefaultConfig(),
+		saveCh: make(chan struct{}, 1),
+	}
+	if filePath != "" {
+		go cs.writerLoop()
 	}
 	if filePath != "" {
 		if data, err := os.ReadFile(filePath); err == nil {
@@ -218,31 +224,59 @@ func (s *ConfigStore) Get() Config {
 	return cloneConfig(s.cfg)
 }
 
-// Update mutates the config atomically, saves to disk, and notifies listeners.
+func (s *ConfigStore) writerLoop() {
+	for range s.saveCh {
+		_ = s.Flush()
+	}
+}
+
+// Flush synchronously writes any pending config changes to disk.
+func (s *ConfigStore) Flush() error {
+	s.mu.Lock()
+	if !s.dirty || s.path == "" {
+		s.mu.Unlock()
+		return nil
+	}
+	snap := cloneConfig(s.cfg)
+	path := s.path
+	s.dirty = false
+	s.mu.Unlock()
+
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	s.writeMu.Lock()
+	err = WriteFileAtomic(path, data)
+	s.writeMu.Unlock()
+	return err
+}
+
+// Update mutates the config atomically in memory, schedules coalesced async disk persistence
+// (never blocking the UI thread on fsync), and notifies listeners.
 func (s *ConfigStore) Update(fn func(*Config)) error {
 	s.mu.Lock()
 	next := cloneConfig(s.cfg)
 	fn(&next)
 	normalizeConfig(&next)
 	s.cfg = next
+	if s.path != "" {
+		s.dirty = true
+	}
 	listeners := append([]func(Config){}, s.listeners...)
-	path := s.path
+	hasPath := s.path != ""
 	s.mu.Unlock()
 
-	var err error
-	if path != "" {
-		var data []byte
-		data, err = json.MarshalIndent(next, "", "  ")
-		if err == nil {
-			s.writeMu.Lock()
-			err = WriteFileAtomic(path, data)
-			s.writeMu.Unlock()
+	if hasPath {
+		select {
+		case s.saveCh <- struct{}{}:
+		default:
 		}
 	}
 	for _, l := range listeners {
 		l(cloneConfig(next))
 	}
-	return err
+	return nil
 }
 
 // OnChange registers a listener called whenever Config is updated.

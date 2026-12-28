@@ -646,14 +646,30 @@ func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurfac
 	wlDisplayFlush(wlDisplay)
 }
 
+var (
+	x11AtomMu       sync.Mutex
+	x11CachedDpy    uintptr
+	x11AtomBlur     uintptr
+	x11AtomCardinal uintptr
+
+	blurGenMu sync.Mutex
+	blurGen   = map[*mygo.Window]uint64{}
+)
+
 func applyX11Blur(gdkDisplay, gdkSurface uintptr, enabled bool) {
 	xDpy := gdkX11GetXDisplay(gdkDisplay)
 	xid := gdkX11GetSurfaceXID(gdkSurface)
 	if xDpy == 0 || xid == 0 {
 		return
 	}
-	atomBlur := xInternAtom(xDpy, cstr("_KDE_NET_WM_BLUR_BEHIND_REGION"), 0)
-	atomCardinal := xInternAtom(xDpy, cstr("CARDINAL"), 0)
+	x11AtomMu.Lock()
+	if x11CachedDpy != xDpy || x11AtomBlur == 0 || x11AtomCardinal == 0 {
+		x11AtomBlur = xInternAtom(xDpy, cstr("_KDE_NET_WM_BLUR_BEHIND_REGION"), 0)
+		x11AtomCardinal = xInternAtom(xDpy, cstr("CARDINAL"), 0)
+		x11CachedDpy = xDpy
+	}
+	atomBlur, atomCardinal := x11AtomBlur, x11AtomCardinal
+	x11AtomMu.Unlock()
 	if atomBlur == 0 || atomCardinal == 0 {
 		return
 	}
@@ -722,28 +738,43 @@ func tryApplyNow(win *mygo.Window, enabled bool) bool {
 }
 
 // ApplyWindowBlur enables or disables OS compositor Gaussian background blur on win
-// and clears any opaque toolkit subsurface backdrop.
+// and clears any opaque toolkit subsurface backdrop. Hidden windows are skipped because
+// AttachBlurLifecycle re-applies blur on OnShow.
 func ApplyWindowBlur(win *mygo.Window, enabled bool) {
-	if win == nil || win.IsDestroyed() {
+	if win == nil || win.IsDestroyed() || !win.IsVisible() {
 		return
 	}
 	loadBridge()
 	if !bridgeOK {
 		return
 	}
+	blurGenMu.Lock()
+	blurGen[win]++
+	gen := blurGen[win]
+	blurGenMu.Unlock()
+
 	var attempt func(tries int)
 	attempt = func(tries int) {
-		if win.IsDestroyed() {
+		blurGenMu.Lock()
+		cur := blurGen[win]
+		blurGenMu.Unlock()
+		if cur != gen || win.IsDestroyed() || !win.IsVisible() {
 			return
 		}
 		win.Update(func() {
+			blurGenMu.Lock()
+			stillCurrent := blurGen[win] == gen
+			blurGenMu.Unlock()
+			if !stillCurrent || win.IsDestroyed() || !win.IsVisible() {
+				return
+			}
 			if tryApplyNow(win, enabled) || tries <= 0 {
 				return
 			}
-			time.AfterFunc(40*time.Millisecond, func() { attempt(tries - 1) })
+			time.AfterFunc(50*time.Millisecond, func() { attempt(tries - 1) })
 		})
 	}
-	attempt(25)
+	attempt(8)
 }
 
 // AttachBlurLifecycle automatically applies compositor Gaussian blur and transparent

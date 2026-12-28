@@ -6,12 +6,14 @@ import (
 	"image/color"
 	"image/png"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -58,12 +60,16 @@ type Application struct {
 	detachedWins []*mygo.Window
 	tray         *mygo.Tray
 	trayMenu     *mygo.Menu
-	lastLang     string
+	lastLang          string
+	lastZoomPct       int
+	lastGaussianBlur  bool
+	lastBlurChildren  bool
+	lastPanelLogicalH int
 
 	appCountSig   *ui.Signal[int]
 	portalNoteSig *ui.Signal[string]
 
-	isPositioningMain bool
+	isPositioningMain atomic.Bool
 	lastBlurHideAt    time.Time
 
 	hkMu             sync.Mutex
@@ -107,9 +113,13 @@ func New() *Application {
 		noteStore:      noteStore,
 		registry:       registry,
 		activeToolKeys: map[string]string{},
-		lastLang:       cfg.Language,
-		appCountSig:    ui.NewSignal(0),
-		portalNoteSig:  ui.NewSignal(""),
+		lastLang:          cfg.Language,
+		lastZoomPct:       cfg.UIZoomPct,
+		lastGaussianBlur:  cfg.GaussianBlur,
+		lastBlurChildren:  cfg.BlurChildWindows,
+		lastPanelLogicalH: launcherui.PanelCompactHeight,
+		appCountSig:       ui.NewSignal(0),
+		portalNoteSig:     ui.NewSignal(""),
 	}
 
 	a.appsProv = apps.NewProvider(cfgStore, dataDir, func() {
@@ -158,10 +168,15 @@ func (a *Application) Ready() {
 			}
 		},
 		OnResizeHeight: func(heightDIP int) {
-			if a.panelWin != nil {
+			if heightDIP <= 0 {
+				heightDIP = launcherui.PanelCompactHeight
+			}
+			a.lastPanelLogicalH = heightDIP
+			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+				targetW, targetH := a.scaledPanelSize(heightDIP)
 				w, curH := a.panelWin.Size()
-				if w != launcherui.PanelWidth || curH != heightDIP {
-					a.panelWin.SetSize(launcherui.PanelWidth, heightDIP)
+				if w != targetW || curH != targetH {
+					a.panelWin.SetSize(targetW, targetH)
 				}
 			}
 		},
@@ -197,8 +212,8 @@ func (a *Application) Ready() {
 		Transparent:   true,
 		Vibrancy:      vibrancy,
 		CornerRadius:  0,
-		Width:         launcherui.PanelWidth,
-		Height:        launcherui.PanelCompactHeight,
+		Width:         a.scaleDIP(launcherui.PanelWidth),
+		Height:        a.scaleDIP(launcherui.PanelCompactHeight),
 		DisableResize: true,
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.panelCtrl.View),
@@ -223,7 +238,7 @@ func (a *Application) Ready() {
 		}
 	})
 	a.panelWin.OnMove(func() {
-		if a.isPositioningMain || a.panelWin == nil || !a.panelWin.IsVisible() {
+		if a.isPositioningMain.Load() || a.panelWin == nil || !a.panelWin.IsVisible() {
 			return
 		}
 		x, y := a.panelWin.Position()
@@ -291,8 +306,8 @@ func (a *Application) Ready() {
 		Transparent:   true,
 		Vibrancy:      vibrancy,
 		CornerRadius:  0,
-		Width:         launcherui.SuperPanelWidth,
-		Height:        launcherui.SuperPanelHeight,
+		Width:         a.scaleDIP(launcherui.SuperPanelWidth),
+		Height:        a.scaleDIP(launcherui.SuperPanelHeight),
 		DisableResize: true,
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.superCtrl.View),
@@ -311,6 +326,9 @@ func (a *Application) Ready() {
 	a.cfgStore.OnChange(func(updated store.Config) {
 		a.applyVisualSettings(updated)
 	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		_ = a.cfgStore.Flush()
+	})
 
 	a.registerInitialHotkeys(cfg)
 	a.startClipboardDaemon()
@@ -324,45 +342,147 @@ func (a *Application) Ready() {
 	}
 }
 
-// broadcastUIUpdate runs fn on the main UI loop and wakes every open window surface.
-func (a *Application) broadcastUIUpdate(fn func()) {
-	if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-		a.panelWin.Update(fn)
-		return
+func (a *Application) scaleDIP(logical int) int {
+	z := float64(uikit.ZoomCtrl.Percent.Peek()) / 100.0
+	if z <= 0 {
+		z = 1.0
 	}
-	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
-		a.settingsWin.Update(fn)
-		return
-	}
-	fn()
+	return int(math.Ceil(float64(logical) * z))
 }
 
-func (a *Application) applyVisualSettings(updated store.Config) {
-	a.broadcastUIUpdate(func() {
-		i18n.Set(updated.Language)
-		uikit.OpacitySignal.Set(updated.WindowOpacity)
-		uikit.GaussianBlurSignal.Set(updated.GaussianBlur)
-		uikit.BlurChildWindowsSignal.Set(updated.BlurChildWindows)
-		uikit.ThemeModeSignal.Set(updated.ThemeMode)
-		uikit.ThemeSchemeSignal.Set(updated.ThemeScheme)
-		uikit.ZoomCtrl.Set(updated.UIZoomPct)
-	})
+func (a *Application) clampToWorkArea(w, h int) (int, int) {
+	cursor := mygo.Screen.CursorScreenPoint()
+	area := mygo.Screen.DisplayNearestPoint(cursor).WorkArea
+	if area.Width > 32 && w > area.Width-24 {
+		w = area.Width - 24
+	}
+	if area.Height > 32 && h > area.Height-32 {
+		h = area.Height - 32
+	}
+	return w, h
+}
 
-	platformfx.ApplyWindowBlur(a.panelWin, updated.GaussianBlur)
-	platformfx.ApplyWindowBlur(a.superWin, updated.GaussianBlur)
-	childBlur := updated.GaussianBlur && updated.BlurChildWindows
+func (a *Application) scaledPanelSize(logicalH int) (int, int) {
+	if logicalH <= 0 {
+		logicalH = launcherui.PanelCompactHeight
+	}
+	return a.clampToWorkArea(a.scaleDIP(launcherui.PanelWidth), a.scaleDIP(logicalH))
+}
+
+func (a *Application) scaledSuperPanelSize() (int, int) {
+	return a.clampToWorkArea(a.scaleDIP(launcherui.SuperPanelWidth), a.scaleDIP(launcherui.SuperPanelHeight))
+}
+
+// broadcastUIUpdate runs fn once on the main UI thread and schedules a frame on every open window.
+func (a *Application) broadcastUIUpdate(fn func()) {
+	var wins []*mygo.Window
+	if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+		wins = append(wins, a.panelWin)
+	}
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
-		platformfx.ApplyWindowBlur(a.settingsWin, childBlur)
+		wins = append(wins, a.settingsWin)
+	}
+	if a.superWin != nil && !a.superWin.IsDestroyed() {
+		wins = append(wins, a.superWin)
 	}
 	for _, dw := range a.detachedWins {
 		if dw != nil && !dw.IsDestroyed() {
-			platformfx.ApplyWindowBlur(dw, childBlur)
+			wins = append(wins, dw)
 		}
 	}
-	if updated.Language != a.lastLang {
-		a.lastLang = updated.Language
-		a.refreshTrayMenu()
+	if len(wins) == 0 {
+		fn()
+		return
 	}
+	wins[0].Update(fn)
+	for _, w := range wins[1:] {
+		if w.IsVisible() {
+			w.Update(func() {})
+		}
+	}
+}
+
+func (a *Application) applyVisualSettings(updated store.Config) {
+	prevZoom := a.lastZoomPct
+	if prevZoom <= 0 {
+		prevZoom = 100
+	}
+	zoomChanged := updated.UIZoomPct != prevZoom
+	blurChanged := updated.GaussianBlur != a.lastGaussianBlur || updated.BlurChildWindows != a.lastBlurChildren
+	langChanged := updated.Language != a.lastLang
+
+	a.lastZoomPct = updated.UIZoomPct
+	a.lastGaussianBlur = updated.GaussianBlur
+	a.lastBlurChildren = updated.BlurChildWindows
+	if langChanged {
+		a.lastLang = updated.Language
+	}
+
+	a.broadcastUIUpdate(func() {
+		if i18n.LangSignal.Peek() != updated.Language {
+			i18n.Set(updated.Language)
+		}
+		if uikit.OpacitySignal.Peek() != updated.WindowOpacity {
+			uikit.OpacitySignal.Set(updated.WindowOpacity)
+		}
+		if uikit.GaussianBlurSignal.Peek() != updated.GaussianBlur {
+			uikit.GaussianBlurSignal.Set(updated.GaussianBlur)
+		}
+		if uikit.BlurChildWindowsSignal.Peek() != updated.BlurChildWindows {
+			uikit.BlurChildWindowsSignal.Set(updated.BlurChildWindows)
+		}
+		if uikit.ThemeModeSignal.Peek() != updated.ThemeMode {
+			uikit.ThemeModeSignal.Set(updated.ThemeMode)
+		}
+		if uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme {
+			uikit.ThemeSchemeSignal.Set(updated.ThemeScheme)
+		}
+		if uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct {
+			uikit.ZoomCtrl.Set(updated.UIZoomPct)
+		}
+
+		if zoomChanged {
+			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+				pw, ph := a.scaledPanelSize(a.lastPanelLogicalH)
+				a.panelWin.SetSize(pw, ph)
+				if a.panelWin.IsVisible() {
+					a.positionMainPanel()
+				}
+			}
+			if a.superWin != nil && !a.superWin.IsDestroyed() {
+				sw, sh := a.scaledSuperPanelSize()
+				a.superWin.SetSize(sw, sh)
+			}
+			if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
+				curW, curH := a.settingsWin.Size()
+				if curW > 0 && curH > 0 {
+					ratio := float64(updated.UIZoomPct) / float64(prevZoom)
+					nw := max(a.scaleDIP(740), int(math.Round(float64(curW)*ratio)))
+					nh := max(a.scaleDIP(480), int(math.Round(float64(curH)*ratio)))
+					nw, nh = a.clampToWorkArea(nw, nh)
+					a.settingsWin.SetSize(nw, nh)
+				}
+			}
+		}
+
+		if blurChanged {
+			platformfx.ApplyWindowBlur(a.panelWin, updated.GaussianBlur)
+			platformfx.ApplyWindowBlur(a.superWin, updated.GaussianBlur)
+			childBlur := updated.GaussianBlur && updated.BlurChildWindows
+			if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
+				platformfx.ApplyWindowBlur(a.settingsWin, childBlur)
+			}
+			for _, dw := range a.detachedWins {
+				if dw != nil && !dw.IsDestroyed() {
+					platformfx.ApplyWindowBlur(dw, childBlur)
+				}
+			}
+		}
+
+		if langChanged {
+			a.refreshTrayMenu()
+		}
+	})
 }
 
 // ToggleMain hides or summons the Main Floating Panel (`Alt+Space` press once = summon, press again = close).
@@ -436,9 +556,9 @@ func (a *Application) positionMainPanel() {
 	cursor := mygo.Screen.CursorScreenPoint()
 	d := mygo.Screen.DisplayNearestPoint(cursor)
 	area := d.WorkArea
-	_, curH := a.panelWin.Size()
-	if curH <= 0 {
-		curH = launcherui.PanelCompactHeight
+	curW, curH := a.panelWin.Size()
+	if curW <= 0 || curH <= 0 {
+		curW, curH = a.scaledPanelSize(a.lastPanelLogicalH)
 	}
 
 	var x, y int
@@ -451,32 +571,28 @@ func (a *Application) positionMainPanel() {
 		x = cfg.PanelCustomX
 		y = cfg.PanelCustomY
 	case cfg.PanelPositionMode == store.PositionCenter:
-		x = area.X + (area.Width-launcherui.PanelWidth)/2
+		x = area.X + (area.Width-curW)/2
 		y = area.Y + (area.Height-curH)/2
 	case cfg.PanelPositionMode == store.PositionCursor:
-		x = cursor.X - launcherui.PanelWidth/2
-		y = cursor.Y - 28
+		x = cursor.X - curW/2
+		y = cursor.Y - a.scaleDIP(28)
 	default: // PositionTopCenter
 		pct := max(5, min(75, cfg.PanelOffsetYPct))
-		x = area.X + (area.Width-launcherui.PanelWidth)/2
+		x = area.X + (area.Width-curW)/2
 		y = area.Y + (area.Height*pct)/100
 	}
 
 	if area.Width > 0 && area.Height > 0 {
-		maxX := max(area.X, area.X+area.Width-launcherui.PanelWidth)
+		maxX := max(area.X, area.X+area.Width-min(curW, area.Width))
 		maxY := max(area.Y, area.Y+area.Height-min(curH, area.Height))
 		x = max(area.X, min(x, maxX))
 		y = max(area.Y, min(y, maxY))
 	}
 
-	a.isPositioningMain = true
+	a.isPositioningMain.Store(true)
 	a.panelWin.SetPosition(x, y)
 	time.AfterFunc(80*time.Millisecond, func() {
-		if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-			a.panelWin.Update(func() { a.isPositioningMain = false })
-		} else {
-			a.isPositioningMain = false
-		}
+		a.isPositioningMain.Store(false)
 	})
 }
 
@@ -496,12 +612,14 @@ func (a *Application) ToggleSuperPanel() {
 	payload := a.readLiveClipboardPayload()
 	a.superCtrl.LoadContext(payload)
 
+	spW, spH := a.scaledSuperPanelSize()
+	a.superWin.SetSize(spW, spH)
 	cursor := mygo.Screen.CursorScreenPoint()
 	area := mygo.Screen.DisplayNearestPoint(cursor).WorkArea
 	x := cursor.X + 8
 	y := cursor.Y + 8
-	x = max(area.X+4, min(x, area.X+max(4, area.Width-launcherui.SuperPanelWidth-4)))
-	y = max(area.Y+4, min(y, area.Y+max(4, area.Height-launcherui.SuperPanelHeight-4)))
+	x = max(area.X+4, min(x, area.X+max(4, area.Width-spW-4)))
+	y = max(area.Y+4, min(y, area.Y+max(4, area.Height-spH-4)))
 
 	a.superWin.SetPosition(x, y)
 	a.superWin.Show()
@@ -595,8 +713,8 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		Transparent:  true,
 		Vibrancy:     vibrancy,
 		CornerRadius: 0,
-		Width:        860,
-		Height:       max(500, sess.PreferredHeight()+70),
+		Width:        a.scaleDIP(860),
+		Height:       a.scaleDIP(max(500, sess.PreferredHeight()+70)),
 		MinWidth:     520,
 		MinHeight:    360,
 		Page:         components.BuildWindowPageOptions(false),
@@ -668,16 +786,18 @@ func (a *Application) OpenSettings() {
 	ctrl.RefreshOpenAtLogin()
 	a.settingsCtrl = ctrl
 
+	setW, setH := a.clampToWorkArea(a.scaleDIP(940), a.scaleDIP(640))
+	setMinW, setMinH := a.clampToWorkArea(min(setW, a.scaleDIP(740)), min(setH, a.scaleDIP(480)))
 	a.settingsWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:        "myL4uncher Settings",
 		StateKey:     "settings",
 		Transparent:  true,
 		Vibrancy:     vibrancy,
 		CornerRadius: 0,
-		Width:        940,
-		Height:       640,
-		MinWidth:     740,
-		MinHeight:    480,
+		Width:        setW,
+		Height:       setH,
+		MinWidth:     setMinW,
+		MinHeight:    setMinH,
 		Page:         components.BuildWindowPageOptions(false),
 		Content:      ui.View(ctrl.View),
 	})

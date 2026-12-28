@@ -159,7 +159,9 @@ func ApplyRootSurface(c *ui.Context, isFramelessPanel bool, isChildWindow bool) 
 	// translucent theme Background/Surface tokens composite cleanly over the OS desktop blur!
 	c.Root().Style(s.Of(s.Radius(0), s.Background(s.Transparent)))
 
-	ZoomCtrl.AttachContext(c)
+	// Apply zoom strictly via each window's own reactive Effect (never ZoomCtrl.AttachContext,
+	// which stores a single ctx pointer and would mutate/corrupt other or closed windows).
+	c.SetZoom(float32(ZoomCtrl.Percent.Peek()) / 100.0)
 	ui.Effect(func() {
 		c.SetZoom(ZoomCtrl.Factor())
 	})

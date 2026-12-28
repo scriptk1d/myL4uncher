@@ -351,7 +351,7 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 
 func (js *jsonSession) ManifestID() string   { return "codec" }
 func (js *jsonSession) FeatureCode() string  { return "codec.json" }
-func (js *jsonSession) Title() string        { return "JSON Workbench" }
+func (js *jsonSession) Title() string        { return i18n.T("JSON 工作台", "JSON Workbench") }
 func (js *jsonSession) Icon() *ui.SVG        { return uikit.IconCode }
 func (js *jsonSession) PreferredHeight() int { return 540 }
 func (js *jsonSession) Close()               {}
@@ -977,7 +977,7 @@ func newURLSession(ctx core.SessionContext) *urlSession {
 
 func (us *urlSession) ManifestID() string   { return "codec" }
 func (us *urlSession) FeatureCode() string  { return "codec.url" }
-func (us *urlSession) Title() string        { return "URL Codec" }
+func (us *urlSession) Title() string        { return i18n.T("URL 编解码", "URL Codec") }
 func (us *urlSession) Icon() *ui.SVG        { return uikit.IconGlobe }
 func (us *urlSession) PreferredHeight() int { return 460 }
 func (us *urlSession) Close()               {}
@@ -1056,7 +1056,7 @@ func newJWTSession(ctx core.SessionContext) *jwtSession {
 
 func (js *jwtSession) ManifestID() string   { return "codec" }
 func (js *jwtSession) FeatureCode() string  { return "codec.jwt" }
-func (js *jwtSession) Title() string        { return "JWT Inspector" }
+func (js *jwtSession) Title() string        { return i18n.T("JWT 解析器", "JWT Inspector") }
 func (js *jwtSession) Icon() *ui.SVG        { return uikit.IconCode }
 func (js *jwtSession) PreferredHeight() int { return 520 }
 func (js *jwtSession) Close()               {}

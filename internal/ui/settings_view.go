@@ -445,8 +445,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		})
 
 		// Interface Language
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("界面语言", "Interface Language")).Style(s.Grow(1), s.FontSize(12.5))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("界面语言", "Interface Language")).Style(s.Grow(1), s.MinWidth(120), s.FontSize(12.5))
 			ui.Dynamic(func() {
 				cur := sc.langMode.Get()
 				uikit.ChipButton("简体中文", "切换为简体中文", cur == "zh-CN", func() { sc.langMode.Set("zh-CN") })
@@ -455,8 +455,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		})
 
 		// Theme Mode
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("主题色彩模式", "Color Theme Mode")).Style(s.Grow(1), s.FontSize(12.5))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("主题色彩模式", "Color Theme Mode")).Style(s.Grow(1), s.MinWidth(120), s.FontSize(12.5))
 			ui.Dynamic(func() {
 				zh := i18n.IsZH()
 				cur := sc.themeMode.Get()
@@ -472,8 +472,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		})
 
 		// `nothing/theme` Featured OKLab Scheme Chips + Full 400+ Select
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("OKLab 配色方案 (nothing 主题库)", "OKLab Color Scheme (nothing)")).Style(s.Grow(1), s.FontSize(12.5))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("OKLab 配色方案 (nothing 主题库)", "OKLab Color Scheme (nothing)")).Style(s.Grow(1), s.MinWidth(160), s.FontSize(12.5))
 			featured := theme.Featured()
 			ui.Select(sc.themeScheme, featured).Label("Color Scheme").Style(s.Width(210), uikit.SquareControl)
 		})
@@ -491,8 +491,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		})
 
 		// UI Zoom (from `nothing/components.ZoomController`)
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("界面缩放比例 (UI Zoom)", "Interface Zoom Scale")).Style(s.Grow(1), s.FontSize(12.5))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(i18n.TFunc("界面缩放比例 (UI Zoom)", "Interface Zoom Scale")).Style(s.Grow(1), s.MinWidth(150), s.FontSize(12.5))
 			ui.SelectNamed(sc.zoomPct, []string{"80", "90", "100", "110", "125", "150"}, func(v string) string {
 				p, _ := strconv.Atoi(v)
 				return components.FormatZoomMultiplier(p)

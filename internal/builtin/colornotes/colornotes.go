@@ -169,7 +169,7 @@ func newColorSession(ctx core.SessionContext) *colorSession {
 		initCol = parsed
 	}
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set(i18n.T("输入 #RRGGBB、rgb(r,g,b)、rgba(...) 或 hsl(h,s%,l%)…", "Type #RRGGBB, rgb(...), rgba(...), or hsl(...) to jump…"))
+		ctx.SubPlaceholder.Set(i18n.T("输入 #RRGGBB、rgb(...)、hsl(...) 或 oklch(...)…", "Type #RRGGBB, rgb(...), hsl(...), or oklch(...) to jump…"))
 	}
 	return &colorSession{
 		ctx:   ctx,

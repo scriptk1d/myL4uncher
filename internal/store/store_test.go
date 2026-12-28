@@ -32,6 +32,7 @@ func TestConfigStoreCloneAndExcludedPatterns(t *testing.T) {
 	}
 
 	// Reload from disk to verify persistence.
+	_ = cs.Flush()
 	reloaded := NewConfigStore(path).Get()
 	if !slices.Equal(reloaded.ExcludedAppPatterns, []string{"uninstall", "*helper*"}) {
 		t.Fatalf("reloaded ExcludedAppPatterns mismatch: %v", reloaded.ExcludedAppPatterns)
