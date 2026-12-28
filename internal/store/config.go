@@ -75,20 +75,20 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:          2,
+		ConfigVersion:          3,
 		Language:               "zh-CN",
 		ThemeMode:              "system",
 		ThemeScheme:            "Catppuccin Mocha",
 		UIZoomPct:              100,
 		GaussianBlur:           true,
-		BlurStyle:              BlurStyleFrosted,
+		BlurStyle:              BlurStyleLiquidGlass,
 		WindowOpacity:          0.78,
 		BlurChildWindows:       true,
 		SilentStartup:          false, // Show collapsed 56px single-line search bar on startup by default
 		HideOnBlur:             true,
 		PanelPositionMode:      PositionTopCenter,
 		PanelOffsetYPct:        22,
-		AutoAttachClipboardSec: 5,
+		AutoAttachClipboardSec: 0, // Keep summoned search bar completely clean without auto-attached text
 		ClipboardMaxItems:      200,
 		MainShortcut:           "Alt+Space",
 		SuperPanelShortcut:     "Alt+Shift+C",
@@ -138,7 +138,7 @@ func NewConfigStore(filePath string) *ConfigStore {
 			loaded := DefaultConfig()
 			loaded.ConfigVersion = 0
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 2
+				migrated := loaded.ConfigVersion < 3
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -160,7 +160,12 @@ func normalizeConfig(c *Config) {
 		if c.GaussianBlur && c.WindowOpacity >= 0.99 {
 			c.WindowOpacity = 0.78
 		}
-		c.ConfigVersion = 2
+	}
+	if c.ConfigVersion < 3 {
+		if c.AutoAttachClipboardSec == 5 {
+			c.AutoAttachClipboardSec = 0
+		}
+		c.ConfigVersion = 3
 	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"
@@ -183,7 +188,7 @@ func normalizeConfig(c *Config) {
 		}
 	}
 	if c.BlurStyle != BlurStyleFrosted && c.BlurStyle != BlurStyleLiquidGlass {
-		c.BlurStyle = BlurStyleFrosted
+		c.BlurStyle = BlurStyleLiquidGlass
 	}
 	if c.WindowOpacity < 0.10 || c.WindowOpacity > 1.0 {
 		if c.WindowOpacity <= 0 {
@@ -207,6 +212,9 @@ func normalizeConfig(c *Config) {
 		} else {
 			c.PanelOffsetYPct = 75
 		}
+	}
+	if c.AutoAttachClipboardSec < 0 {
+		c.AutoAttachClipboardSec = 0
 	}
 	if c.FeatureShortcuts == nil {
 		c.FeatureShortcuts = map[string]string{}

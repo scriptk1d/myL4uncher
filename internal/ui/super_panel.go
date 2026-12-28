@@ -73,7 +73,7 @@ var spRowBase = s.Of(
 	s.Width(s.Fill),
 )
 
-// View renders the zero-radius translucent Super Panel UI.
+// View renders the zero-radius translucent Super Panel UI using official MyGo `plugins/glass`.
 func (sp *SuperPanelController) View() {
 	c := ui.Current()
 	uikit.ApplyRootSurface(c, true, false)
@@ -110,15 +110,11 @@ func (sp *SuperPanelController) View() {
 			return false
 		}).
 		Style(uikit.RootFrameStyle(true, false)).
-		Draw(func(painter *ui.Painter, box ui.Rect) {
-			uikit.DrawLiquidGlassBezel(painter, box, false)
-		}).
 		Children(func() {
 			ui.Row().
 				DragWindow().
 				OnWindowDoubleClick(func() {}).
 				Style(s.Direction(s.Horizontal), s.Height(40), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).
-				MaterialFunc(uikit.HeaderBlurMaterial).
 				Children(func() {
 					ui.Icon(uikit.IconBolt).Style(s.TextColor(s.Palette.Accent), s.Width(15), s.Height(15))
 					ui.Text(func() string {
@@ -143,27 +139,35 @@ func (sp *SuperPanelController) View() {
 					})
 				}, func() {
 					sp.listEl = ui.List(sp.Items, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
-						ui.Row().Style(s.Dynamic(func() s.Attr {
-							if r.Selected() {
-								return uikit.SelectedRowStyle(spRowBase)
-							}
-							return spRowBase
-						})).Children(func() {
-							if cand.Icon != nil {
-								ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15))
-							}
-							ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
-								ui.Text(cand.Title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
-								ui.Text(cand.Subtitle).Style(s.FontSize(11), s.Opacity(0.82), s.SingleLine(true))
-							})
-							ui.Text(func() string {
-								idx := r.Index()
-								if idx >= 0 && idx < 9 {
-									return fmt.Sprintf("%d", idx+1)
+						ui.Row().
+							Style(s.Dynamic(func() s.Attr {
+								if r.Selected() {
+									return uikit.SelectedRowStyle(spRowBase, false)
 								}
-								return ""
-							}).Style(s.FontSize(11), s.Opacity(0.72))
-						})
+								return spRowBase
+							})).
+							MaterialFunc(func() ui.Material {
+								if r.Selected() {
+									return uikit.SelectedRowMaterial(false)
+								}
+								return nil
+							}).
+							Children(func() {
+								if cand.Icon != nil {
+									ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15))
+								}
+								ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+									ui.Text(cand.Title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+									ui.Text(cand.Subtitle).Style(s.FontSize(11), s.Opacity(0.82), s.SingleLine(true))
+								})
+								ui.Text(func() string {
+									idx := r.Index()
+									if idx >= 0 && idx < 9 {
+										return fmt.Sprintf("%d", idx+1)
+									}
+									return ""
+								}).Style(s.FontSize(11), s.Opacity(0.72))
+							})
 					}).Select(sp.ChosenID).
 						RowHeight(46).
 						RowLabel(func(c core.Candidate) string { return c.Title }).

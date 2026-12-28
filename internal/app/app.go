@@ -41,7 +41,7 @@ var (
 )
 
 // Application coordinates stores, built-in providers, global shortcuts, system tray,
-// clipboard monitoring, Gaussian blur/transparency, and all four pure-Go native UI surfaces.
+// non-blocking clipboard observation, official MyGo Vibrancy, and all four native UI surfaces.
 type Application struct {
 	dataDir   string
 	cfgStore  *store.ConfigStore
@@ -84,6 +84,9 @@ type Application struct {
 	hotkeysPaused    bool
 
 	clipMu          sync.RWMutex
+	clipDirty       atomic.Bool
+	clipReading     atomic.Bool
+	clipChangedAtNS atomic.Int64
 	lastClipPayload core.Payload
 	lastClipAt      time.Time
 	ignoreClipUntil time.Time
@@ -95,7 +98,7 @@ func New() *Application {
 	cfgStore := store.NewConfigStore(filepath.Join(dataDir, "config.json"))
 	cfg := cfgStore.Get()
 
-	// Sync reactive global appearance, `nothing` OKLab theme & language signals before any view mounts.
+	// Sync reactive global appearance, `nothing` OKLab theme, and language signals before any view mounts.
 	i18n.Set(cfg.Language)
 	uikit.OpacitySignal.Set(cfg.WindowOpacity)
 	uikit.GaussianBlurSignal.Set(cfg.GaussianBlur)
@@ -202,6 +205,7 @@ func (a *Application) Ready() {
 		OnOpenSettings: a.OpenSettings,
 		OnCopyText:     a.safeCopyText,
 		OnReadClip:     a.readLiveClipboardPayload,
+		OnSyncClip:     a.syncPendingClipboard,
 		OnSelectTheme: func(scheme string) {
 			_ = a.cfgStore.Update(func(c *store.Config) {
 				c.ThemeMode = "scheme"
@@ -210,15 +214,16 @@ func (a *Application) Ready() {
 		},
 	})
 
-	vibrancy := vibrancyForStyle(cfg.GaussianBlur, cfg.BlurStyle)
+	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur, cfg.BlurStyle)
 
-	// Zero CornerRadius (100% sharp square corners) + Transparent alpha surface
+	// Official MyGo launcher panel setup (`examples/launcher/main.go`), with 0px sharp corners.
 	a.panelWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:         "myL4uncher",
 		Panel:         true,
 		Hidden:        true,
 		Frameless:     true,
 		Transparent:   true,
+		DisableShadow: true,
 		Vibrancy:      vibrancy,
 		CornerRadius:  0,
 		Width:         a.scaleDIP(launcherui.PanelWidth),
@@ -242,26 +247,22 @@ func (a *Application) Ready() {
 			a.panelCtrl.FocusInput()
 		}
 	})
+	// Follow MyGo's official launcher blur rule (`examples/launcher/main.go` & `docs-zh/launchers.md`):
+	// never keep a Wayland layer-shell `Panel: true` window visible when focus moves to Settings or
+	// another window, guarding only transient FocusOut events during an active pointer window-move grab.
 	a.panelWin.OnBlur(func() {
-		// Do not auto-hide while Settings is open or during an active X11/Wayland WM window-move grab!
-		if a.settingsWin != nil && !a.settingsWin.IsDestroyed() && a.settingsWin.IsVisible() {
-			return
-		}
 		if time.Now().UnixNano() < a.dragGuardUntilNS.Load() {
 			return
 		}
 		if !a.cfgStore.Get().HideOnBlur || a.panelCtrl.Pinned.Peek() {
 			return
 		}
-		time.AfterFunc(90*time.Millisecond, func() {
+		time.AfterFunc(80*time.Millisecond, func() {
 			if a.panelWin == nil || a.panelWin.IsDestroyed() {
 				return
 			}
 			a.panelWin.Update(func() {
 				if a.panelWin == nil || a.panelWin.IsDestroyed() || !a.panelWin.IsVisible() || a.panelWin.IsFocused() {
-					return
-				}
-				if a.settingsWin != nil && !a.settingsWin.IsDestroyed() && a.settingsWin.IsVisible() {
 					return
 				}
 				if time.Now().UnixNano() < a.dragGuardUntilNS.Load() {
@@ -278,7 +279,6 @@ func (a *Application) Ready() {
 		if a.isPositioningMain.Load() || a.panelWin == nil || !a.panelWin.IsVisible() {
 			return
 		}
-		// Extend drag focus guard throughout the WM move grab and restore keyboard focus once the drag settles.
 		a.dragGuardUntilNS.Store(time.Now().Add(700 * time.Millisecond).UnixNano())
 		seq := a.dragFocusSeq.Add(1)
 		time.AfterFunc(260*time.Millisecond, func() {
@@ -286,8 +286,7 @@ func (a *Application) Ready() {
 				return
 			}
 			a.panelWin.Update(func() {
-				if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() &&
-					(a.settingsWin == nil || a.settingsWin.IsDestroyed() || !a.settingsWin.IsVisible()) {
+				if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
 					a.panelWin.Focus()
 					a.panelCtrl.FocusInput()
 				}
@@ -356,6 +355,7 @@ func (a *Application) Ready() {
 		Hidden:        true,
 		Frameless:     true,
 		Transparent:   true,
+		DisableShadow: true,
 		Vibrancy:      vibrancy,
 		CornerRadius:  0,
 		Width:         a.scaleDIP(launcherui.SuperPanelWidth),
@@ -398,16 +398,6 @@ func (a *Application) Ready() {
 	}
 }
 
-func vibrancyForStyle(enabled bool, style string) mygo.Vibrancy {
-	if !enabled {
-		return mygo.VibrancyNone
-	}
-	if style == store.BlurStyleLiquidGlass && runtime.GOOS == "darwin" {
-		return mygo.VibrancyGlassClear
-	}
-	return mygo.VibrancyAcrylic
-}
-
 func (a *Application) scaleDIP(logical int) int {
 	z := float64(uikit.ZoomCtrl.Percent.Peek()) / 100.0
 	if z <= 0 {
@@ -439,9 +429,7 @@ func (a *Application) scaledSuperPanelSize() (int, int) {
 	return a.clampToWorkArea(a.scaleDIP(launcherui.SuperPanelWidth), a.scaleDIP(launcherui.SuperPanelHeight))
 }
 
-// broadcastUIUpdate runs fn once on the main UI thread using a currently visible window context
-// (falling back to any open window if all are hidden). Signal writes inside fn automatically
-// wake every subscribed window in MyGo's shared reactive graph without redundant frame storms.
+// broadcastUIUpdate posts fn once to the main UI thread via an active window context.
 func (a *Application) broadcastUIUpdate(fn func()) {
 	var wins []*mygo.Window
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
@@ -480,8 +468,17 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 	zoomChanged := updated.UIZoomPct != prevZoom
 	osBlurChanged := updated.GaussianBlur != a.lastGaussianBlur ||
 		updated.BlurChildWindows != a.lastBlurChildren ||
-		(runtime.GOOS != "linux" && updated.BlurStyle != a.lastBlurStyle)
+		updated.BlurStyle != a.lastBlurStyle
 	langChanged := updated.Language != a.lastLang
+
+	signalsDiffer := i18n.LangSignal.Peek() != updated.Language ||
+		uikit.OpacitySignal.Peek() != updated.WindowOpacity ||
+		uikit.GaussianBlurSignal.Peek() != updated.GaussianBlur ||
+		uikit.BlurStyleSignal.Peek() != updated.BlurStyle ||
+		uikit.BlurChildWindowsSignal.Peek() != updated.BlurChildWindows ||
+		uikit.ThemeModeSignal.Peek() != updated.ThemeMode ||
+		uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme ||
+		uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct
 
 	a.lastZoomPct = updated.UIZoomPct
 	a.lastGaussianBlur = updated.GaussianBlur
@@ -489,6 +486,12 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 	a.lastBlurChildren = updated.BlurChildWindows
 	if langChanged {
 		a.lastLang = updated.Language
+	}
+
+	// Avoid redundant main-queue `target.Update` storms when SettingsController already mutated
+	// shared reactive signals synchronously on the main thread (such as during rapid slider drags).
+	if !signalsDiffer && !zoomChanged && !osBlurChanged && !langChanged {
+		return
 	}
 
 	a.broadcastUIUpdate(func() {
@@ -572,8 +575,6 @@ func (a *Application) ToggleMain() {
 		a.panelWin.Hide()
 		return
 	}
-	// Guard against window managers where pressing the global hotkey blurs the panel ~5ms before
-	// invoking the hotkey callback: treat it as already closed rather than immediately re-opening.
 	if !a.lastBlurHideAt.IsZero() && time.Since(a.lastBlurHideAt) < 220*time.Millisecond {
 		a.lastBlurHideAt = time.Time{}
 		return
@@ -593,6 +594,9 @@ func (a *Application) ShowMain() {
 	var recent core.Payload
 	autoSec := a.cfgStore.Get().AutoAttachClipboardSec
 	if autoSec > 0 {
+		if changedNS := a.clipChangedAtNS.Load(); changedNS > 0 && time.Since(time.Unix(0, changedNS)) <= time.Duration(autoSec)*time.Second {
+			a.syncPendingClipboard()
+		}
 		a.clipMu.RLock()
 		if !a.lastClipPayload.IsEmpty() && !a.lastClipAt.IsZero() && time.Since(a.lastClipAt) <= time.Duration(autoSec)*time.Second {
 			recent = a.lastClipPayload
@@ -614,6 +618,9 @@ func (a *Application) ShowMainWithFeature(featureCode string, payload core.Paylo
 	}
 	if a.superWin != nil && a.superWin.IsVisible() {
 		a.superWin.Hide()
+	}
+	if featureCode == "clipboard.history" {
+		a.syncPendingClipboard()
 	}
 	if a.panelCtrl.MountFeature(featureCode, payload) {
 		if featureCode != "settings.open" {
@@ -709,6 +716,9 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 		a.OpenSettings()
 		return
 	}
+	if featureCode == "clipboard.history" {
+		a.syncPendingClipboard()
+	}
 	feat, _, prov, ok := a.registry.LookupFeature(featureCode)
 	if !ok {
 		return
@@ -759,8 +769,11 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 	if sess == nil {
 		return nil
 	}
+	if a.panelWin != nil && a.panelWin.IsVisible() && !a.panelCtrl.Pinned.Peek() {
+		a.panelWin.Hide()
+	}
 	cfg := a.cfgStore.Get()
-	vibrancy := vibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
+	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
 
 	var win *mygo.Window
 	closeWin := func() {
@@ -809,8 +822,15 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 	return closeWin
 }
 
-// OpenSettings opens or focuses the visual Settings & Tool Management window.
+// OpenSettings opens or focuses the visual Settings & Tool Management window, always hiding
+// any active layer-shell Panel first so Wayland compositors never hold exclusive keyboard focus.
 func (a *Application) OpenSettings() {
+	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
+		a.panelWin.Hide()
+	}
+	if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
+		a.superWin.Hide()
+	}
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
 		a.settingsWin.Show()
 		a.settingsWin.Focus()
@@ -818,7 +838,7 @@ func (a *Application) OpenSettings() {
 	}
 
 	cfg := a.cfgStore.Get()
-	vibrancy := vibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
+	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
 
 	ctrl := launcherui.NewSettingsController(a.cfgStore, a.registry, launcherui.SettingsHooks{
 		ApplyTheme: applyThemeMode,
@@ -828,10 +848,7 @@ func (a *Application) OpenSettings() {
 			}
 		},
 		PreviewMainPanel: func() {
-			if a.panelWin != nil {
-				a.positionMainPanel()
-				a.panelWin.Show()
-			}
+			a.ShowMain()
 		},
 		RebindMainHotkey:  a.rebindMainHotkey,
 		RebindSuperHotkey: a.rebindSuperHotkey,
@@ -1137,7 +1154,7 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	return nil
 }
 
-// --- Clipboard Monitoring & Snapshot ---
+// --- Non-Blocking Official MyGo Clipboard Observation (`examples/clipboard/main.go`) ---
 
 func (a *Application) safeCopyText(text string) {
 	a.clipMu.Lock()
@@ -1147,8 +1164,12 @@ func (a *Application) safeCopyText(text string) {
 	a.clipStore.AddText(text)
 }
 
+// startClipboardDaemon follows MyGo's official `examples/clipboard/main.go` pattern:
+// `OnChanged` NEVER reads clipboard data synchronously (which on Linux/Wayland invokes nested
+// `await()` modal GLib iterations that hold all UI pointer/keyboard events during dropdown or focus changes).
+// Instead, it atomically marks `clipDirty` and defers format-checked reading until demanded.
 func (a *Application) startClipboardDaemon() {
-	_ = a.captureAndStoreClipboard()
+	a.clipDirty.Store(true)
 
 	off := mygo.Clipboard.OnChanged(func() {
 		a.clipMu.RLock()
@@ -1157,60 +1178,94 @@ func (a *Application) startClipboardDaemon() {
 		if ignore {
 			return
 		}
-
-		payload := a.captureAndStoreClipboard()
-		if !payload.IsEmpty() {
-			a.clipMu.Lock()
-			a.lastClipPayload = payload
-			a.lastClipAt = time.Now()
-			a.clipMu.Unlock()
-		}
+		a.clipChangedAtNS.Store(time.Now().UnixNano())
+		a.clipDirty.Store(true)
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { off() })
 }
 
-func (a *Application) captureAndStoreClipboard() core.Payload {
-	for _, rawFmt := range mygo.Clipboard.AvailableFormats() {
-		if containsConcealedMarker(rawFmt) {
-			return core.Payload{}
+func (a *Application) syncPendingClipboard() {
+	if !a.clipDirty.Swap(false) {
+		return
+	}
+	payload := a.readClipboardFormatChecked(true)
+	if !payload.IsEmpty() {
+		changedNS := a.clipChangedAtNS.Load()
+		at := time.Now()
+		if changedNS > 0 {
+			at = time.Unix(0, changedNS)
 		}
+		a.clipMu.Lock()
+		a.lastClipPayload = payload
+		a.lastClipAt = at
+		a.clipMu.Unlock()
 	}
-
-	formats := mygo.Clipboard.Formats()
-	if _, ok := transfer.PreferredFormat(formats, transfer.FileList, transfer.URIList); ok {
-		if files, err := mygo.Clipboard.ReadFiles(); err == nil && len(files) > 0 {
-			a.clipStore.AddFiles(files)
-			return core.InspectFiles(files)
-		}
-	}
-	if img := mygo.Clipboard.ReadImage(); len(img) > 0 {
-		a.clipStore.AddImage(img)
-		return core.InspectImage(img)
-	}
-	if txt := mygo.Clipboard.ReadText(); txt != "" {
-		a.clipStore.AddText(txt)
-		return core.InspectText(txt)
-	}
-	return core.Payload{}
 }
 
 func (a *Application) readLiveClipboardPayload() core.Payload {
+	wasDirty := a.clipDirty.Swap(false)
+	payload := a.readClipboardFormatChecked(wasDirty)
+	if wasDirty && !payload.IsEmpty() {
+		a.clipMu.Lock()
+		a.lastClipPayload = payload
+		a.lastClipAt = time.Now()
+		a.clipMu.Unlock()
+	}
+	return payload
+}
+
+// readClipboardFormatChecked checks advertised formats via `transfer.PreferredFormat(mygo.Clipboard.Formats(), ...)`
+// (which performs zero `await()` calls) before requesting the single preferred representation via `Clipboard.Read`.
+func (a *Application) readClipboardFormatChecked(recordToStore bool) core.Payload {
+	if !a.clipReading.CompareAndSwap(false, true) {
+		return core.Payload{}
+	}
+	defer a.clipReading.Store(false)
+
 	for _, rawFmt := range mygo.Clipboard.AvailableFormats() {
 		if containsConcealedMarker(rawFmt) {
 			return core.Payload{}
 		}
 	}
-	formats := mygo.Clipboard.Formats()
-	if _, ok := transfer.PreferredFormat(formats, transfer.FileList, transfer.URIList); ok {
+
+	preferred, ok := transfer.PreferredFormat(
+		mygo.Clipboard.Formats(),
+		transfer.FileList,
+		transfer.URIList,
+		transfer.PNG,
+		transfer.Text,
+	)
+	if !ok || preferred == "" {
+		return core.Payload{}
+	}
+
+	switch preferred {
+	case transfer.FileList, transfer.URIList:
 		if files, err := mygo.Clipboard.ReadFiles(); err == nil && len(files) > 0 {
+			if recordToStore {
+				a.clipStore.AddFiles(files)
+			}
 			return core.InspectFiles(files)
 		}
-	}
-	if img := mygo.Clipboard.ReadImage(); len(img) > 0 {
-		return core.InspectImage(img)
-	}
-	if txt := mygo.Clipboard.ReadText(); txt != "" {
-		return core.InspectText(txt)
+	case transfer.PNG:
+		if data, err := mygo.Clipboard.Read(transfer.PNG); err == nil {
+			if img, err := data.Read(transfer.PNG); err == nil && len(img) > 0 {
+				if recordToStore {
+					a.clipStore.AddImage(img)
+				}
+				return core.InspectImage(img)
+			}
+		}
+	case transfer.Text:
+		if data, err := mygo.Clipboard.Read(transfer.Text); err == nil {
+			if b, err := data.Read(transfer.Text); err == nil && len(b) > 0 {
+				txt := string(b)
+				if recordToStore {
+					a.clipStore.AddText(txt)
+				}
+				return core.InspectText(txt)
+			}
+		}
 	}
 	return core.Payload{}
 }
@@ -1316,40 +1371,6 @@ func (a *Application) setupTray() {
 	})
 }
 
-func buildTrayIconPNG() []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	bg := color.NRGBA{R: 79, G: 124, B: 255, A: 255}
-	fg := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	if runtime.GOOS == "darwin" {
-		bg = color.NRGBA{A: 0}
-		fg = color.NRGBA{A: 255}
-	}
-
-	if runtime.GOOS != "darwin" {
-		for y := 2; y < 30; y++ {
-			for x := 2; x < 30; x++ {
-				img.Set(x, y, bg)
-			}
-		}
-	}
-
-	for y := 6; y <= 26; y++ {
-		for x := 8; x <= 24; x++ {
-			fx, fy := float64(x), float64(y)
-			upper := fy <= 17 && fx >= 18.5-(fy-6)*0.75 && fx <= 19.5-(fy-6)*0.25
-			bar := fy >= 15 && fy <= 17 && fx >= 10 && fx <= 22
-			lower := fy >= 15 && fx >= 12.5+(17-fy)*0.25 && fx <= 22-(fy-15)*0.82
-			if upper || bar || lower {
-				img.Set(x, y, fg)
-			}
-		}
-	}
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
-}
-
 func applyThemeMode(mode string) {
 	switch mode {
 	case "light":
@@ -1362,6 +1383,9 @@ func applyThemeMode(mode string) {
 }
 
 func resolveDataDir() string {
+	if custom := strings.TrimSpace(os.Getenv("MYL4UNCHER_DATA_DIR")); custom != "" {
+		return custom
+	}
 	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil && dir != "" {
 		return dir
 	}
@@ -1369,4 +1393,48 @@ func resolveDataDir() string {
 		return filepath.Join(cfgDir, "myL4uncher")
 	}
 	return filepath.Join(os.TempDir(), "myL4uncher")
+}
+
+func buildTrayIconPNG() []byte {
+	const sz = 32
+	img := image.NewNRGBA(image.Rect(0, 0, sz, sz))
+
+	bg := color.NRGBA{R: 79, G: 124, B: 255, A: 255}
+	fg := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	if runtime.GOOS == "darwin" {
+		fg = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+	}
+
+	if runtime.GOOS != "darwin" {
+		for y := 2; y < sz-2; y++ {
+			for x := 2; x < sz-2; x++ {
+				img.SetNRGBA(x, y, bg)
+			}
+		}
+	}
+
+	// Sharp geometric lightning bolt glyph
+	pointInTri := func(px, py, ax, ay, bx, by, cx, cy float64) bool {
+		d1 := (px-bx)*(ay-by) - (ax-bx)*(py-by)
+		d2 := (px-cx)*(by-cy) - (bx-cx)*(py-cy)
+		d3 := (px-ax)*(cy-ay) - (cx-ax)*(py-ay)
+		hasNeg := (d1 < 0) || (d2 < 0) || (d3 < 0)
+		hasPos := (d1 > 0) || (d2 > 0) || (d3 > 0)
+		return !(hasNeg && hasPos)
+	}
+
+	for y := 0; y < sz; y++ {
+		for x := 0; x < sz; x++ {
+			fx, fy := float64(x)+0.5, float64(y)+0.5
+			upper := pointInTri(fx, fy, 18.5, 5.0, 9.0, 17.5, 16.8, 17.5)
+			lower := pointInTri(fx, fy, 13.5, 27.0, 23.0, 14.5, 15.2, 14.5)
+			if upper || lower {
+				img.SetNRGBA(x, y, fg)
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
 }

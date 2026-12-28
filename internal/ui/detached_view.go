@@ -95,9 +95,6 @@ func (d *DetachedHost) View() {
 
 	ui.Column().
 		Style(uikit.RootFrameStyle(false, true)).
-		Draw(func(painter *ui.Painter, box ui.Rect) {
-			uikit.DrawLiquidGlassBezel(painter, box, true)
-		}).
 		Children(func() {
 			ui.Row().Style(
 				s.Direction(s.Horizontal),
@@ -107,7 +104,7 @@ func (d *DetachedHost) View() {
 				s.Align(s.Center),
 				s.Width(s.Fill),
 				s.Radius(0),
-			).MaterialFunc(uikit.HeaderBlurMaterial).Children(func() {
+			).Children(func() {
 				ui.Row().Style(uikit.ChipAccent).Children(func() {
 					if ic := d.Session.Icon(); ic != nil {
 						ui.Icon(ic).Style(s.Width(13), s.Height(13))

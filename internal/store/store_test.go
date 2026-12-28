@@ -45,6 +45,7 @@ func TestConfigStoreCloneAndExcludedPatterns(t *testing.T) {
 func TestClipboardStoreOnChangeUnsubscribeAndTrim(t *testing.T) {
 	dir := t.TempDir()
 	cs := NewClipboardStore(dir, 3)
+	t.Cleanup(cs.Flush)
 
 	calls := 0
 	unsub := cs.OnChange(func() { calls++ })

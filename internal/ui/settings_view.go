@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
@@ -42,7 +43,7 @@ type SettingsHooks struct {
 }
 
 // SettingsController manages the visual Settings & Built-in Tool Management Center
-// built on upstream `github.com/scriptk1d/nothing` components and OKLab themes.
+// built on upstream `github.com/scriptk1d/nothing` components and official MyGo `plugins/glass`.
 type SettingsController struct {
 	cfgStore *store.ConfigStore
 	registry *core.Registry
@@ -211,7 +212,8 @@ func (sc *SettingsController) RefreshOpenAtLogin() {
 	sc.suppressLoginWatch = false
 }
 
-// View renders the sharp-cornered, reactive two-column Settings & Tool Management window.
+// View renders the sharp-cornered, reactive two-column Settings & Tool Management window
+// modeled on MyGo's official `examples/vibrancy` and `examples/gallery/glass.go`.
 func (sc *SettingsController) View() {
 	c := ui.Current()
 	uikit.ApplyRootSurface(c, false, true)
@@ -219,12 +221,9 @@ func (sc *SettingsController) View() {
 	sc.installWatchers(c)
 
 	ui.Row().Style(uikit.RootFrameStyle(false, true)).Children(func() {
-		// Left Navigation Rail built with `nothing/components` visual hierarchy
+		// Left Navigation Rail
 		ui.Column().
 			Style(uikit.SidebarRailStyle()).
-			Draw(func(p *ui.Painter, box ui.Rect) {
-				uikit.DrawLiquidGlassBezel(p, box, true)
-			}).
 			Children(func() {
 				ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
 					ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
@@ -239,23 +238,97 @@ func (sc *SettingsController) View() {
 				sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
 			})
 
-		ui.ScrollView().Style(s.Grow(1), s.Height(s.Fill), s.Padding(20, 24)).Children(func() {
-			ui.DynamicOn(sc.section.Get, func(sec string) {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-					switch sec {
-					case "shortcuts":
-						sc.renderShortcutsPage(c)
-					case "tools":
-						sc.renderToolsPage(c)
-					case "bangs":
-						sc.renderBangsPage(c)
-					case "data":
-						sc.renderDataAndAboutPage(c)
-					default:
-						sc.renderGeneralPage(c)
-					}
+		// Right Content Pane with official MyGo floating `glass.Glass` / `glass.ScrollEdge` header over `ScrollView`.
+		ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+			ui.ScrollView().
+				Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(68, 24, 20, 24)).
+				ScrollbarInsets(s.Pad(60, 0, 0, 0)).
+				Children(func() {
+					ui.DynamicOn(sc.section.Get, func(sec string) {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+							switch sec {
+							case "shortcuts":
+								sc.renderShortcutsPage(c)
+							case "tools":
+								sc.renderToolsPage(c)
+							case "bangs":
+								sc.renderBangsPage(c)
+							case "data":
+								sc.renderDataAndAboutPage(c)
+							default:
+								sc.renderGeneralPage(c)
+							}
+						})
+					})
 				})
-			})
+
+			// Official MyGo scroll-edge mask (`examples/gallery/glass.go:72-86`) so scrolled cards
+			// fade cleanly before reaching the top window edge above the floating glass bar.
+			ui.Box().
+				Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Height(62)).
+				IgnoreInput(true).
+				Material(glass.ScrollEdge{})
+
+			// Floating header bar over scrolling content (`examples/gallery/glass.go:14, 86`).
+			ui.Row().
+				Style(
+					s.Position(s.Absolute),
+					s.Top(12),
+					s.Left(24),
+					s.Right(24),
+					s.Height(42),
+					s.Padding(0, 14),
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Gap(10),
+					s.Radius(0),
+				).
+				MaterialFunc(func() ui.Material {
+					return uikit.FloatingBarMaterial(true)
+				}).
+				Children(func() {
+					ui.Text(func() string {
+						zh := i18n.IsZH()
+						switch sc.section.Get() {
+						case "shortcuts":
+							if zh {
+								return "全局快捷键"
+							}
+							return "Global Shortcuts"
+						case "tools":
+							if zh {
+								return "内建工具与自定义触发词"
+							}
+							return "Built-in Tools & Custom Keyword Aliases"
+						case "bangs":
+							if zh {
+								return "网页快搜 (Web Search Bangs)"
+							}
+							return "Web Search Bangs"
+						case "data":
+							if zh {
+								return "索引、存储管理与关于"
+							}
+							return "Application Index, Storage & About"
+						default:
+							if zh {
+								return "常规与外观"
+							}
+							return "General & Appearance"
+						}
+					}).Style(s.FontSize(16), s.FontWeight(s.Bold), s.Grow(1), s.SingleLine(true))
+
+					ui.Show(func() bool { return sc.section.Get() == "bangs" }, func() {
+						uikit.SecondaryButtonSM(i18n.TFunc("恢复默认规则", "Reset Defaults"), func() {
+							defaults := store.DefaultWebBangs()
+							_ = sc.cfgStore.Update(func(cfg *store.Config) {
+								cfg.WebBangs = slices.Clone(defaults)
+							})
+							sc.bangsList.Set(defaults)
+							c.Toast(i18n.T("已恢复默认网页快搜", "Restored default web bangs"))
+						})
+					})
+				})
 		})
 	})
 }
@@ -266,17 +339,21 @@ func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en s
 		OnClick(func() { sc.section.Set(key) }).
 		Style(s.Dynamic(func() s.Attr {
 			active := sc.section.Get() == key
+			liquid := active && uikit.IsLiquidGlassActive(true)
 			bg := s.Transparent
 			fg := s.Palette.TextMuted
 			border := s.Transparent
 			weight := s.Regular
-			if active {
+			if liquid {
+				fg = s.Palette.AccentText
+				weight = s.Semibold
+			} else if active {
 				bg = s.Palette.SurfaceHover
 				fg = s.Palette.Accent
 				border = s.Palette.Accent
 				weight = s.Semibold
 			}
-			return s.Of(
+			attrs := []s.Attr{
 				s.Direction(s.Horizontal),
 				s.Width(s.Fill),
 				s.Height(34),
@@ -289,10 +366,19 @@ func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en s
 				s.BorderColor(border),
 				s.TextColor(fg),
 				s.FontWeight(weight),
-				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 				s.Cursor(s.CursorPointer),
-			)
+			}
+			if !liquid {
+				attrs = append(attrs, s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)))
+			}
+			return s.Of(attrs...)
 		})).
+		MaterialFunc(func() ui.Material {
+			if sc.section.Get() == key {
+				return uikit.SelectedRowMaterial(true)
+			}
+			return nil
+		}).
 		Children(func() {
 			if icon != nil {
 				ui.Icon(icon).Style(s.Width(14), s.Height(14), s.Shrink(0))
@@ -370,8 +456,8 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 				uikit.GaussianBlurSignal.Set(true)
 			}
 			if sc.opacityPct.Peek() >= 99 {
-				sc.opacityPct.Set(62)
-				uikit.OpacitySignal.Set(0.62)
+				sc.opacityPct.Set(72)
+				uikit.OpacitySignal.Set(0.72)
 			}
 		}
 		sc.suppressBlurWatch = false
@@ -380,7 +466,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 			if style == store.BlurStyleLiquidGlass {
 				cfg.GaussianBlur = true
 				if cfg.WindowOpacity >= 0.99 {
-					cfg.WindowOpacity = 0.62
+					cfg.WindowOpacity = 0.72
 				}
 			}
 		})
@@ -478,15 +564,13 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 }
 
 func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
-	ui.Text(i18n.TFunc("常规与外观", "General & Appearance")).Style(s.FontSize(18), s.FontWeight(s.Bold))
-
-	// 1. Language, `nothing` OKLab Theme, Opacity & Optical Liquid Glass Card
+	// 1. Language, `nothing` OKLab Theme, Opacity & Official MyGo `plugins/glass` Card
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
-			title, sub := "Language, nothing OKLab Theme & Optical Glass", "Powered by github.com/scriptk1d/nothing & MyGo Shaders"
+			title, sub := "Language, nothing OKLab Theme & Official MyGo Glass", "Powered by github.com/scriptk1d/nothing & github.com/egoist/mygo/plugins/glass"
 			if zh {
-				title, sub = "语言、nothing OKLab 主题与光学玻璃", "基于 github.com/scriptk1d/nothing 配色引擎与 MyGo 光学玻璃着色器"
+				title, sub = "语言、nothing OKLab 主题与 MyGo 官方液态玻璃", "基于 github.com/scriptk1d/nothing 配色引擎与 MyGo 官方 plugins/glass"
 			}
 			uikit.SectionHeader(uikit.IconPalette, title, sub, nil)
 		})
@@ -554,7 +638,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 				ui.Text(i18n.TFunc("窗口背景不透明度（透明效果）", "Window Background Opacity")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Opacity", i18n.TFunc(
 					"拖动滑块实时调节窗口背景透光度 (10% - 100%)，弹出下拉菜单始终保持高对比不透明以确保清晰可读。",
-					"Adjust window backdrop translucency (10% - 100%) over desktop blur while dropdown menus remain crisp and opaque.",
+					"Adjust window backdrop translucency (10% - 100%) while dropdown menus remain crisp and opaque.",
 				))
 			})
 			ui.Slider(sc.opacityPct, 10, 100).Label("Window Opacity").Style(s.Width(180))
@@ -563,45 +647,45 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
 		})
 
-		// Gaussian Blur Switch
+		// Gaussian Blur / Vibrancy Switch
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text(i18n.TFunc("启用背景高斯模糊 (Gaussian Blur)", "Enable Background Gaussian Blur")).Style(s.FontSize(12.5))
+				ui.Text(i18n.TFunc("启用背景毛玻璃与材质 (Vibrancy & Blur)", "Enable Vibrancy & Glass Blur")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Gaussian Blur", i18n.TFunc(
-					"通过桌面合成器（KDE KWin / Wayland / X11 / Windows Acrylic / macOS HUD）与 GPU 着色器呈现无灰雾纯净背景模糊。",
-					"Apply clean OS compositor Gaussian blur behind translucent launcher surfaces.",
+					"直接使用 MyGo 官方窗口 Vibrancy (VibrancyGlass / VibrancyHUD) 与 plugins/glass 原生着色器渲染。",
+					"Uses MyGo's official window Vibrancy (VibrancyGlass / VibrancyHUD) and plugins/glass native shaders.",
 				))
 			})
 			uikit.ToggleSwitch(sc.gaussianBlur, "Gaussian Blur", "", nil)
 		})
 
-		// Glass Blur Style Selector (Frosted Glass vs Apple Liquid Glass)
+		// Glass Material Selector (Frosted Blur vs Official MyGo Liquid Glass)
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text(i18n.TFunc("玻璃质感风格", "Glass Material Style")).Style(s.FontSize(12.5))
+				ui.Text(i18n.TFunc("玻璃材质风格 (MyGo plugins/glass)", "Glass Material Style (MyGo plugins/glass)")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Glass Style", i18n.TFunc(
-					"「标准毛玻璃」均匀柔和；「苹果液态玻璃」采用斯涅尔定律 (n=1.5) 曲面边缘透镜折射、菲涅尔斜向高光边框、微色散与 WCAG 自适应高对比度字体。",
-					"Frosted Glass diffuses uniformly; Apple Liquid Glass combines Snell's-law curved-bezel lens refraction, directional Fresnel specular rims, subtle dispersion, and adaptive high-contrast text.",
+					"直接使用 MyGo 官方 plugins/glass.Glass (macOS 26/27 NSGlassEffectView 同款着色器) 或 plugins/glass.ScrollEdge / Blur。",
+					"Directly uses MyGo's official plugins/glass.Glass shader or plugins/glass.ScrollEdge / Blur.",
 				))
 			})
 			ui.Dynamic(func() {
 				zh := i18n.IsZH()
 				cur := sc.blurStyle.Get()
-				lblFrosted, lblLiquid := "Frosted Glass", "Apple Liquid Glass"
+				lblFrosted, lblLiquid := "Frosted Blur", "Liquid Glass"
 				if zh {
-					lblFrosted, lblLiquid = "标准毛玻璃", "苹果液态玻璃"
+					lblFrosted, lblLiquid = "标准毛玻璃", "官方液态玻璃"
 				}
 				uikit.ChipButton(lblFrosted, lblFrosted, cur != store.BlurStyleLiquidGlass, func() { sc.blurStyle.Set(store.BlurStyleFrosted) })
 				uikit.ChipButton(lblLiquid, lblLiquid, cur == store.BlurStyleLiquidGlass, func() { sc.blurStyle.Set(store.BlurStyleLiquidGlass) })
 			})
 		})
 
-		// Interactive Live Optical Glass Refraction Preview Stage (`plugins/glass.Glass` vs `glass.Blur`)
+		// Official MyGo `plugins/glass` Interactive Preview Stage
 		uikit.RenderLiquidGlassPreview(i18n.IsZH)
 
 		// Sync Child Windows Switch
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Text(i18n.TFunc("对设置中心与独立分离窗口同步启用透明模糊", "Apply Transparency & Blur to Settings / Detached Windows")).
+			ui.Text(i18n.TFunc("对设置中心与独立分离窗口同步启用透明模糊", "Apply Transparency & Glass to Settings / Detached Windows")).
 				Style(s.Grow(1), s.FontSize(12.5))
 			uikit.ToggleSwitch(sc.blurChildren, "Blur Child Windows", "", nil)
 		})
@@ -726,7 +810,6 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 }
 
 func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
-	ui.Text(i18n.TFunc("全局快捷键", "Global Shortcuts")).Style(s.FontSize(18), s.FontWeight(s.Bold))
 	ui.Text(i18n.TFunc(
 		"按下呼出快捷键可唤起主搜索框，已唤起状态下再次按下同一组合键即可立即关闭。点击右侧录制框可直接录制新热键（Backspace 清除）。",
 		"Press the summon shortcut once to open the search bar, and press it again to close. Click any recorder box to bind.",
@@ -851,8 +934,6 @@ func (sc *SettingsController) renderRecorderRow(labelZH, labelEN string, sig *ui
 }
 
 func (sc *SettingsController) renderToolsPage(c *ui.Context) {
-	ui.Text(i18n.TFunc("内建工具与自定义触发词", "Built-in Tools & Custom Keyword Aliases")).Style(s.FontSize(18), s.FontWeight(s.Bold))
-
 	uikit.SearchInput(sc.toolFilter, i18n.TFunc(
 		"搜索筛选内建功能名称或关键字…",
 		"Filter built-in features or keywords…",
@@ -971,18 +1052,6 @@ func saveAliases(cs *store.ConfigStore, code, raw string) {
 }
 
 func (sc *SettingsController) renderBangsPage(c *ui.Context) {
-	ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-		ui.Text(i18n.TFunc("网页快搜 (Web Search Bangs)", "Web Search Bangs")).Style(s.FontSize(18), s.FontWeight(s.Bold), s.Grow(1))
-		uikit.SecondaryButtonSM(i18n.TFunc("恢复默认规则", "Reset Defaults"), func() {
-			defaults := store.DefaultWebBangs()
-			_ = sc.cfgStore.Update(func(cfg *store.Config) {
-				cfg.WebBangs = slices.Clone(defaults)
-			})
-			sc.bangsList.Set(defaults)
-			c.Toast(i18n.T("已恢复默认网页快搜", "Restored default web bangs"))
-		})
-	})
-
 	ui.Text(i18n.TFunc(
 		"在主搜索栏输入 `<前缀> <关键词>`（例如 `gh mygo` 或 `bd 天气`）即可直接调用默认浏览器检索。",
 		"Type `<prefix> <query>` in the Main Search Bar (e.g. `gh mygo` or `g golang`) to search immediately.",
@@ -1041,8 +1110,6 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 }
 
 func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
-	ui.Text(i18n.TFunc("索引、存储管理与关于", "Application Index, Storage & About")).Style(s.FontSize(18), s.FontWeight(s.Bold))
-
 	uikit.Card(func() {
 		ui.Text(func() string {
 			count := 0

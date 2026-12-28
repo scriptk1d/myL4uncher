@@ -507,7 +507,7 @@ func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
 	if popupPix.A < 245 {
 		t.Fatalf("expected open Select dropdown popup to be opaque (alpha >= 245) at 10%% window opacity, got RGBA=%+v", popupPix)
 	}
-	backdropPix := rawOpenImg.RGBAAt(rawOpenImg.Bounds().Dx()-16, 16)
+	backdropPix := rawOpenImg.RGBAAt(rawOpenImg.Bounds().Dx()-16, rawOpenImg.Bounds().Dy()-16)
 	if backdropPix.A > 140 {
 		t.Fatalf("expected Settings root window backdrop at 10%% opacity to remain translucent (alpha <= 140), got RGBA=%+v", backdropPix)
 	}
@@ -692,4 +692,48 @@ func TestLiveGUIFindings_QueryResetAutoFocusAndScratchpadEscape(t *testing.T) {
 	if panel.ActiveSession.Peek() != nil {
 		t.Fatalf("expected single Escape to exit notes.scratchpad without clearing tab title")
 	}
+}
+
+func TestSummonedPanelZeroTextZeroRightIconsAndOfficialGlass(t *testing.T) {
+	_, _, reg := buildTestRegistry(t)
+	panel := NewPanelController(reg, PanelCallbacks{
+		OnOpenSettings: func() {},
+		OnReadClip: func() core.Payload {
+			return core.InspectText("clipboard data")
+		},
+	})
+	tt := ui.NewTester(panel.View, PanelWidth, PanelCompactHeight)
+	defer tt.Close()
+
+	panel.PrepareSummon(core.Payload{})
+	tt.Advance(0)
+
+	// 1. Summoned panel must have zero visible text (only the TextInput's ARIA label, zero placeholder/chip/button text).
+	if texts := tt.Texts(); len(texts) != 1 || texts[0] != "Search apps and tools" {
+		t.Fatalf("expected summoned panel to have no visible text (only TextInput ARIA label), got: %v", texts)
+	}
+
+	// 2. All three right-side icons (Attach Clipboard, Pin Panel, Settings) must be completely absent.
+	for _, removedLabel := range []string{
+		"Attach Clipboard",
+		"附加当前剪贴板 (Ctrl+Shift+V)",
+		"Pin Panel (Keep Open on Blur)",
+		"固定面板（失焦不隐藏）",
+		"Settings (Cmd/Ctrl+,)",
+		"打开设置 (Ctrl+,)",
+	} {
+		if _, found := tt.Find(removedLabel); found {
+			t.Fatalf("expected right-side icon %q to be removed from summoned panel", removedLabel)
+		}
+	}
+
+	// 3. Typing a query in Liquid Glass mode renders official plugins/glass SelectedRowMaterial with zero untracked reads.
+	uikit.GaussianBlurSignal.Set(true)
+	uikit.BlurStyleSignal.Set(store.BlurStyleLiquidGlass)
+	panel.Query.Set("json")
+	tt.Advance(0)
+	if !tt.HasText("JSON Formatter & Inspector") {
+		t.Fatalf("expected JSON candidate when typing 'json', got %v", tt.Texts())
+	}
+	assertZeroUntracked(t, "SummonedPanelOfficialGlass", tt)
 }

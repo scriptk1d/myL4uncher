@@ -2,33 +2,33 @@
 
 package platformfx
 
-import (
-	"runtime"
-
-	"github.com/egoist/mygo"
-)
+import "github.com/egoist/mygo"
 
 // PrepareLinuxRuntime is a no-op on macOS and Windows.
 func PrepareLinuxRuntime() {}
 
-// ApplyWindowBlur enables or disables native OS Gaussian blur / Acrylic / Apple Liquid Glass on macOS and Windows.
+// VibrancyForStyle maps the user's blur toggle and material choice to MyGo's official Vibrancy enum.
+// VibrancyGlass maps to macOS 26 NSGlassEffectView (Popover on older macOS, Acrylic on Windows 11 22H2+);
+// VibrancyHUD maps to macOS HUD blur and Windows 11 Acrylic.
+func VibrancyForStyle(enabled bool, style string) mygo.Vibrancy {
+	if !enabled {
+		return mygo.VibrancyNone
+	}
+	if style == "liquid-glass" {
+		return mygo.VibrancyGlass
+	}
+	return mygo.VibrancyHUD
+}
+
+// ApplyWindowBlur applies MyGo's official OS window Vibrancy on macOS and Windows.
 func ApplyWindowBlur(win *mygo.Window, enabled bool, style string) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
-	if !enabled {
-		win.SetVibrancy(mygo.VibrancyNone)
-		return
-	}
-	if style == "liquid-glass" && runtime.GOOS == "darwin" {
-		win.SetVibrancy(mygo.VibrancyGlassClear)
-		return
-	}
-	// VibrancyAcrylic blurs what is behind the window on Windows 11 22H2+ and maps to HUD blur on macOS.
-	win.SetVibrancy(mygo.VibrancyAcrylic)
+	win.SetVibrancy(VibrancyForStyle(enabled, style))
 }
 
-// AttachBlurLifecycle binds show lifecycle hooks so window blur stays synchronized.
+// AttachBlurLifecycle synchronizes MyGo's official window Vibrancy when the window is shown.
 func AttachBlurLifecycle(win *mygo.Window, getState func() (bool, string)) {
 	if win == nil {
 		return

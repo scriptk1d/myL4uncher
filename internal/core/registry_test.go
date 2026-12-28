@@ -47,9 +47,15 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 	frec := search.NewFrecencyTracker(filepath.Join(dir, "frecency.json"))
 	reg := core.NewRegistry(cfgStore, frec)
 
+	noteStore := store.NewNotesStore(filepath.Join(dir, "notes.json"))
+	t.Cleanup(func() {
+		_ = cfgStore.Flush()
+		frec.Flush()
+		noteStore.Flush()
+	})
 	reg.Register(&dirOnlyProvider{dirFlag: true})
 	reg.Register(codec.NewProvider())
-	reg.Register(colornotes.NewProvider(store.NewNotesStore(filepath.Join(dir, "notes.json"))))
+	reg.Register(colornotes.NewProvider(noteStore))
 
 	// 1. Directory trigger matches a directory, not a regular file.
 	subDir := filepath.Join(dir, "folder")

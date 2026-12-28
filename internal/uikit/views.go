@@ -14,11 +14,11 @@ import (
 	"github.com/scriptk1d/nothing/theme"
 )
 
-// Global reactive appearance & upstream `nothing` theme/zoom controllers shared across all windows.
+// Global reactive appearance and upstream `nothing` theme/zoom controllers shared across all windows.
 var (
-	OpacitySignal          = ui.NewSignal(0.82)
+	OpacitySignal          = ui.NewSignal(0.78)
 	GaussianBlurSignal     = ui.NewSignal(true)
-	BlurStyleSignal        = ui.NewSignal("frosted") // "frosted" | "liquid-glass"
+	BlurStyleSignal        = ui.NewSignal("liquid-glass") // "frosted" | "liquid-glass"
 	BlurChildWindowsSignal = ui.NewSignal(true)
 	ThemeModeSignal        = ui.NewSignal("system")           // "system", "light", "dark", "scheme"
 	ThemeSchemeSignal      = ui.NewSignal("Catppuccin Mocha") // nothing/theme scheme name
@@ -132,12 +132,8 @@ func RelativeLuminance(c s.Color) float64 {
 }
 
 // ContrastTextFor selects a crisp dark-ink or pure-white foreground color maximizing WCAG contrast against bg.
-// Fixes low-contrast white-on-pastel highlights on schemes like Dracula (#BD93F9) and Catppuccin Mocha (#CBA6F7).
 func ContrastTextFor(bg s.Color) s.Color {
-	lum := RelativeLuminance(bg)
-	// Contrast against white (L=1.0) is 1.05/(lum+0.05); against deep ink #0C1018 (L≈0.0056) is (lum+0.05)/0.0556.
-	// Crossing threshold is lum ≈ 0.19.
-	if lum > 0.20 {
+	if RelativeLuminance(bg) > 0.20 {
 		return s.RGB(12, 16, 24)
 	}
 	return s.RGB(255, 255, 255)
@@ -179,7 +175,7 @@ func ResolveEffectiveScheme(mode, preferredScheme string, sysDark bool) string {
 }
 
 // SyncThemeManager updates the shared `nothing.ThemeManager` outside any reactive `ui.Effect`
-// so MyGo's owned-scope signal invariant (`WriteInOwnedScope`) is always respected across multi-window updates.
+// so MyGo's owned-scope signal invariant (`WriteInOwnedScope`) is respected across multi-window updates.
 func SyncThemeManager() {
 	effScheme := ResolveEffectiveScheme(ThemeModeSignal.Peek(), ThemeSchemeSignal.Peek(), SystemDarkSignal.Peek())
 	_, pal := theme.DeriveUIThemeByName(effScheme)
@@ -189,15 +185,17 @@ func SyncThemeManager() {
 	}
 }
 
-// IsLiquidGlassActive reports whether the window currently renders in Apple Liquid Glass mode.
+// IsLiquidGlassActive reactively reports whether MyGo's official Liquid Glass material mode is enabled.
 func IsLiquidGlassActive(isChildWindow bool) bool {
-	if isChildWindow && !BlurChildWindowsSignal.Get() {
+	useChild := BlurChildWindowsSignal.Get()
+	opacity := float32(OpacitySignal.Get())
+	blurOn := GaussianBlurSignal.Get()
+	blurStyle := BlurStyleSignal.Get()
+	if isChildWindow && !useChild {
 		return false
 	}
-	if float32(OpacitySignal.Get()) >= 0.999 {
-		return false
-	}
-	return GaussianBlurSignal.Get() && BlurStyleSignal.Get() == "liquid-glass"
+	_ = opacity
+	return blurOn && blurStyle == "liquid-glass"
 }
 
 // IsThemeDark reactively reports whether the effective palette is dark.
@@ -207,20 +205,23 @@ func IsThemeDark() bool {
 	return err != nil || pal == nil || pal.IsDark()
 }
 
-// ApplyRootSurface binds the upstream `nothing` OKLab theme engine and UI zoom controller to c,
-// forces 0px sharp square corners everywhere, clears the GPU root framebuffer to s.Transparent,
-// and keeps `th.Background` opaque (>= 0.97) so all floating dropdowns, selects, menus, and popovers
-// render 100% crisp with zero background bleed-through. Window translucency is painted separately
-// by RootFrameStyle.
+// EffectiveAccentColor reactively resolves the active theme's sRGB accent color for `glass.Glass.Tint`.
+func EffectiveAccentColor() s.Color {
+	effScheme := ResolveEffectiveScheme(ThemeModeSignal.Get(), ThemeSchemeSignal.Get(), SystemDarkSignal.Get())
+	th, _ := theme.DeriveUIThemeByName(effScheme)
+	return th.Accent.SRGB()
+}
+
+// ApplyRootSurface configures MyGo's root context following `examples/launcher` and `examples/vibrancy`:
+// clears the swapchain root to transparent, enforces 0px square corners, preserves the genuine `nothing`
+// OKLab palette, and keeps `th.Background` 100% opaque so `ui.Select`, `ui.Menu`, `ui.Popover`, and
+// `CommandPalette` popups always render crisp and solid.
 func ApplyRootSurface(c *ui.Context, isFramelessPanel bool, isChildWindow bool) {
 	_ = isFramelessPanel
 	vibrant := c.Vibrancy()
 
-	// Clear the underlying GPU swapchain target to 0-alpha transparent so RootFrameStyle's
-	// translucent backdrop composites cleanly over the OS desktop Gaussian blur.
 	c.Root().Style(s.Of(s.Radius(0), s.Background(s.Transparent)))
 
-	// Apply zoom strictly via each window's own reactive Effect.
 	c.SetZoom(float32(ZoomCtrl.Percent.Peek()) / 100.0)
 	ui.Effect(func() {
 		c.SetZoom(ZoomCtrl.Factor())
@@ -232,91 +233,40 @@ func ApplyRootSurface(c *ui.Context, isFramelessPanel bool, isChildWindow bool) 
 		sysDark := SystemDarkSignal.Get()
 		opacity := float32(OpacitySignal.Get())
 		useChild := BlurChildWindowsSignal.Get()
-		hasNativeMat := vibrant.Get()
-		blurOn := GaussianBlurSignal.Get()
-		blurStyle := BlurStyleSignal.Get()
+		_ = vibrant.Get()
+		_ = GaussianBlurSignal.Get()
+		_ = BlurStyleSignal.Get()
 
 		effScheme := ResolveEffectiveScheme(mode, scheme, sysDark)
 		th, pal := theme.DeriveUIThemeByName(effScheme)
 
-		// Enforce strict 0px sharp corners across every built-in widget, popup, dropdown, and input.
 		th.Radius = 0
-
 		isDark := pal == nil || pal.IsDark()
 		th.Dark = isDark
 
-		// Match AccentText & MenuHighlightText by WCAG relative luminance so pastel accents
-		// (like Dracula #BD93F9 or Catppuccin #CBA6F7) render crisp dark-ink text instead of washed-out white.
 		hiText := ContrastTextFor(th.Accent)
 		th.AccentText = hiText
 		th.MenuHighlight = th.Accent
 		th.MenuHighlightText = hiText
 
-		glassActive := (blurOn || hasNativeMat) && (!isChildWindow || useChild)
 		effAlpha := opacity
 		if isChildWindow && !useChild {
 			effAlpha = 1.0
 		}
 
-		// CRITICAL: MyGo's ui.Select, ui.SelectNamed, ui.MultiSelect, ui.Combobox, ui.Menu, and
-		// CommandPalette all paint their floating popup panel with `s.Palette.Background` (`th.Background`).
-		// Therefore `th.Background` MUST remain solid/near-opaque (alpha >= 0.97) at all times!
+		// Keep `th.Background` 100% opaque at all times because MyGo's built-in Select, Combobox,
+		// Menu, and Popover overlays fill their floating popup panels with `s.Palette.Background`.
 		baseBg := th.Background.SRGB()
 		baseSurf := th.Surface.SRGB()
 		baseHover := th.SurfaceHover.SRGB()
 		basePress := th.SurfacePressed.SRGB()
 
+		th.Background = baseBg.Alpha(1.0)
 		if effAlpha < 0.999 {
-			if glassActive && blurStyle == "liquid-glass" {
-				if isDark {
-					// Solid deep-crystal popup background for Select/Menu overlays; luminous translucent glass controls.
-					th.Background = baseBg.Mix(s.RGB(14, 18, 30), 0.55).Alpha(0.98)
-					th.Surface = s.RGBA(255, 255, 255, 0.11)
-					th.SurfaceHover = s.RGBA(255, 255, 255, 0.19)
-					th.SurfacePressed = s.RGBA(255, 255, 255, 0.27)
-					th.Border = s.RGBA(255, 255, 255, 0.22)
-					th.BorderStrong = s.RGBA(255, 255, 255, 0.40)
-					th.Text = s.RGB(248, 250, 252)
-					th.TextMuted = s.RGBA(214, 226, 242, 0.86)
-					th.Inverse = s.RGB(248, 250, 252)
-					th.InverseText = s.RGB(12, 16, 26)
-					th.Scrollbar = s.RGBA(255, 255, 255, 0.36)
-				} else {
-					th.Background = s.RGBA(248, 250, 254, 0.98)
-					th.Surface = s.RGBA(255, 255, 255, 0.62)
-					th.SurfaceHover = s.RGBA(255, 255, 255, 0.80)
-					th.SurfacePressed = s.RGBA(255, 255, 255, 0.90)
-					th.Border = s.RGBA(15, 23, 42, 0.16)
-					th.BorderStrong = s.RGBA(15, 23, 42, 0.28)
-					th.Text = s.RGB(15, 23, 42)
-					th.TextMuted = s.RGBA(51, 65, 85, 0.88)
-					th.Inverse = s.RGB(15, 23, 42)
-					th.InverseText = s.RGB(248, 250, 252)
-					th.Scrollbar = s.RGBA(15, 23, 42, 0.32)
-				}
-			} else if glassActive {
-				// Standard Frosted Glass: opaque popup menus, clean translucent cards & controls.
-				th.Background = baseBg.Alpha(0.98)
-				surfAlpha := min(0.82, max(0.38, effAlpha*0.74))
-				th.Surface = baseSurf.Alpha(surfAlpha)
-				th.SurfaceHover = baseHover.Alpha(min(0.90, surfAlpha+0.14))
-				th.SurfacePressed = basePress.Alpha(min(0.94, surfAlpha+0.22))
-				if isDark {
-					th.Border = s.RGBA(255, 255, 255, 0.15)
-					th.BorderStrong = s.RGBA(255, 255, 255, 0.26)
-				} else {
-					th.Border = s.RGBA(15, 23, 42, 0.15)
-					th.BorderStrong = s.RGBA(15, 23, 42, 0.26)
-				}
-			} else {
-				th.Background = baseBg.Alpha(0.98)
-				surfAlpha := min(0.92, max(0.45, effAlpha*0.84))
-				th.Surface = baseSurf.Alpha(surfAlpha)
-				th.SurfaceHover = baseHover.Alpha(min(0.96, surfAlpha+0.10))
-				th.SurfacePressed = basePress.Alpha(min(0.98, surfAlpha+0.14))
-			}
-		} else {
-			th.Background = baseBg.Alpha(1.0)
+			surfAlpha := min(0.88, max(0.42, effAlpha*0.80))
+			th.Surface = baseSurf.Alpha(surfAlpha)
+			th.SurfaceHover = baseHover.Alpha(min(0.94, surfAlpha+0.12))
+			th.SurfacePressed = basePress.Alpha(min(0.97, surfAlpha+0.18))
 		}
 
 		c.SetTheme(th)
@@ -324,10 +274,10 @@ func ApplyRootSurface(c *ui.Context, isFramelessPanel bool, isChildWindow bool) 
 }
 
 // RootFrameStyle returns the reactive outer container style for a window's root layout box,
-// painting the per-window translucent backdrop (10%-100%) independently of `s.Palette.Background`
-// so dropdown popups stay 100% opaque while the window background lets OS blur shine through.
+// following MyGo's official `c.Vibrancy()` pattern (`examples/launcher` & `examples/vibrancy`).
 func RootFrameStyle(isFramelessPanel bool, isChildWindow ...bool) s.Attr {
 	child := len(isChildWindow) > 0 && isChildWindow[0]
+	vibrant := ui.Current().Vibrancy()
 	return s.Dynamic(func() s.Attr {
 		mode := ThemeModeSignal.Get()
 		scheme := ThemeSchemeSignal.Get()
@@ -335,11 +285,11 @@ func RootFrameStyle(isFramelessPanel bool, isChildWindow ...bool) s.Attr {
 		opacity := float32(OpacitySignal.Get())
 		useChild := BlurChildWindowsSignal.Get()
 		blurOn := GaussianBlurSignal.Get()
-		blurStyle := BlurStyleSignal.Get()
+		_ = BlurStyleSignal.Get()
+		hasOSVibrancy := vibrant.Get()
 
 		effScheme := ResolveEffectiveScheme(mode, scheme, sysDark)
-		th, pal := theme.DeriveUIThemeByName(effScheme)
-		isDark := pal == nil || pal.IsDark()
+		th, _ := theme.DeriveUIThemeByName(effScheme)
 		baseBg := th.Background.SRGB()
 
 		effAlpha := opacity
@@ -361,75 +311,22 @@ func RootFrameStyle(isFramelessPanel bool, isChildWindow ...bool) s.Attr {
 			return s.Of(attrs...)
 		}
 
-		if blurOn && blurStyle == "liquid-glass" && (!child || useChild) {
-			// Optical Liquid Glass root backdrop: crystal-clear multi-stop diagonal glass sheen
-			// paired with a directional 135-degree Fresnel specular border on frameless panels.
-			if isDark {
-				aMid := max(0.12, min(0.76, effAlpha*0.64))
-				aTop := min(0.84, aMid+0.10)
-				aBot := min(0.80, aMid+0.05)
-				tintTop := baseBg.Mix(s.RGB(38, 56, 92), 0.36).Alpha(aTop)
-				tintMid := baseBg.Mix(s.RGB(12, 16, 28), 0.55).Alpha(aMid)
-				tintBot := baseBg.Mix(s.RGB(28, 36, 64), 0.40).Alpha(aBot)
-				attrs = append(attrs, ui.GradientFill(ui.LinearGradient{
-					Angle: 135,
-					Oklab: true,
-					Stops: []ui.GradientStop{
-						{Color: tintTop, At: 0},
-						{Color: tintMid, At: 0.52},
-						{Color: tintBot, At: 1},
-					},
-				}))
-				if isFramelessPanel {
-					attrs = append(attrs,
-						s.BorderWidth(1),
-						ui.BorderGradient(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.72), At: 0},
-								{Color: s.RGBA(186, 230, 253, 0.28), At: 0.35},
-								{Color: s.RGBA(255, 255, 255, 0.14), At: 0.62},
-								{Color: s.RGBA(216, 180, 254, 0.50), At: 1},
-							},
-						}),
-					)
-				}
+		bgAlpha := effAlpha
+		if hasOSVibrancy && blurOn && (!child || useChild) {
+			// When native OS Vibrancy (`VibrancyGlass` / `VibrancyHUD`) is active underneath,
+			// let the OS material show through cleanly as in `examples/launcher` & `examples/vibrancy`.
+			if effAlpha <= 0.20 {
+				bgAlpha = 0
 			} else {
-				aMid := max(0.18, min(0.82, effAlpha*0.72))
-				aTop := min(0.90, aMid+0.12)
-				aBot := min(0.86, aMid+0.06)
-				attrs = append(attrs, ui.GradientFill(ui.LinearGradient{
-					Angle: 135,
-					Oklab: true,
-					Stops: []ui.GradientStop{
-						{Color: s.RGBA(255, 255, 255, aTop), At: 0},
-						{Color: s.RGBA(236, 243, 252, aMid), At: 0.54},
-						{Color: s.RGBA(246, 250, 255, aBot), At: 1},
-					},
-				}))
-				if isFramelessPanel {
-					attrs = append(attrs,
-						s.BorderWidth(1),
-						ui.BorderGradient(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.96), At: 0},
-								{Color: s.RGBA(15, 23, 42, 0.16), At: 0.50},
-								{Color: s.RGBA(56, 189, 248, 0.42), At: 1},
-							},
-						}),
-					)
-				}
+				bgAlpha = effAlpha * 0.45
 			}
-			return s.Of(attrs...)
 		}
 
-		// Standard Frosted Glass or plain translucent window backdrop.
-		bgAlpha := effAlpha
-		if blurOn && (!child || useChild) {
-			bgAlpha = max(0.14, min(0.96, effAlpha*0.85))
+		if bgAlpha <= 0.001 {
+			attrs = append(attrs, s.Background(s.Transparent))
+		} else {
+			attrs = append(attrs, s.Background(baseBg.Alpha(bgAlpha)))
 		}
-		attrs = append(attrs, s.Background(baseBg.Alpha(bgAlpha)))
 		if isFramelessPanel {
 			attrs = append(attrs, s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
 		}
@@ -437,34 +334,13 @@ func RootFrameStyle(isFramelessPanel bool, isChildWindow ...bool) s.Attr {
 	})
 }
 
-// DrawLiquidGlassBezel paints a curved-bezel inner lens cushion and subtle prismatic dispersion
-// hairlines on Liquid Glass surfaces while keeping the central content region razor-sharp.
-func DrawLiquidGlassBezel(p *ui.Painter, box ui.Rect, isChildWindow bool) {
-	if box.W <= 4 || box.H <= 4 || !IsLiquidGlassActive(isChildWindow) {
-		return
-	}
-	if p.Theme().Dark {
-		// Top-left curved lens inner specular cushion + bottom-right internal reflection glow.
-		p.InsetShadow(box, 0, 0, 1.5, 16, 0, s.RGBA(255, 255, 255, 0.20))
-		p.InsetShadow(box, 0, 0, -1.0, 12, 0, s.RGBA(125, 211, 252, 0.11))
-		// Delicate 1px chromatic dispersion inner rim (cyan-ice top, rose-violet bottom).
-		p.Line(box.X+1, box.Y+1.5, box.X+box.W-1, box.Y+1.5, 1, s.RGBA(186, 230, 253, 0.26))
-		p.Line(box.X+1.5, box.Y+1, box.X+1.5, box.Y+box.H-1, 1, s.RGBA(255, 255, 255, 0.16))
-		p.Line(box.X+1, box.Y+box.H-1.5, box.X+box.W-1, box.Y+box.H-1.5, 1, s.RGBA(216, 180, 254, 0.16))
-	} else {
-		p.InsetShadow(box, 0, 0, 1.5, 18, 0, s.RGBA(255, 255, 255, 0.85))
-		p.InsetShadow(box, 0, 0, -1.0, 12, 0, s.RGBA(56, 189, 248, 0.14))
-		p.Line(box.X+1, box.Y+1.5, box.X+box.W-1, box.Y+1.5, 1, s.RGBA(255, 255, 255, 0.92))
-		p.Line(box.X+1, box.Y+box.H-1.5, box.X+box.W-1, box.Y+box.H-1.5, 1, s.RGBA(244, 114, 182, 0.16))
-	}
-}
-
-// SidebarRailStyle returns the reactive navigation sidebar style for Settings, adding
-// curved-bezel specular separation in Apple Liquid Glass mode.
+// SidebarRailStyle returns the reactive navigation sidebar style for Settings,
+// following `examples/vibrancy/main.go` (transparent over native vibrancy, `s.Palette.Surface` otherwise).
 func SidebarRailStyle() s.Attr {
+	vibrant := ui.Current().Vibrancy()
 	return s.Dynamic(func() s.Attr {
-		liquid := IsLiquidGlassActive(true)
-		dark := IsThemeDark()
+		hasOSVibrancy := vibrant.Get()
+		useChild := BlurChildWindowsSignal.Get()
 		base := []s.Attr{
 			s.Width(218),
 			s.Height(s.Fill),
@@ -472,381 +348,224 @@ func SidebarRailStyle() s.Attr {
 			s.Gap(4),
 			s.Radius(0),
 			s.BorderWidth(0, 1, 0, 0),
+			s.BorderColor(s.Palette.Border),
 			s.NoShrink(true),
 		}
-		if !liquid {
-			return s.Of(append(base,
-				s.Background(s.Palette.Surface),
-				s.BorderColor(s.Palette.Border),
-			)...)
+		if hasOSVibrancy && useChild {
+			return s.Of(append(base, s.Background(s.Transparent))...)
 		}
-		if dark {
-			return s.Of(append(base,
-				ui.GradientFill(ui.LinearGradient{
-					Angle: 165,
-					Stops: []ui.GradientStop{
-						{Color: s.RGBA(255, 255, 255, 0.11), At: 0},
-						{Color: s.RGBA(255, 255, 255, 0.04), At: 0.6},
-						{Color: s.RGBA(125, 211, 252, 0.07), At: 1},
-					},
-				}),
-				s.BorderColor(s.RGBA(255, 255, 255, 0.24)),
-			)...)
-		}
-		return s.Of(append(base,
-			ui.GradientFill(ui.LinearGradient{
-				Angle: 165,
-				Stops: []ui.GradientStop{
-					{Color: s.RGBA(255, 255, 255, 0.66), At: 0},
-					{Color: s.RGBA(255, 255, 255, 0.36), At: 1},
-				},
-			}),
-			s.BorderColor(s.RGBA(15, 23, 42, 0.14)),
-		)...)
+		return s.Of(append(base, s.Background(s.Palette.Surface))...)
 	})
 }
 
-// SelectedRowStyle returns an adaptive selected-row style for the Main Floating Panel and Super Panel:
-// in Liquid Glass mode, renders a luminous refractive accent-tinted glass capsule with a bright
-// Fresnel rim and high-contrast typography; in Frosted/Opaque modes, renders a crisp high-contrast accent bar.
-func SelectedRowStyle(base s.Attr) s.Attr {
-	effScheme := ResolveEffectiveScheme(ThemeModeSignal.Get(), ThemeSchemeSignal.Get(), SystemDarkSignal.Get())
-	th, pal := theme.DeriveUIThemeByName(effScheme)
-	isDark := pal == nil || pal.IsDark()
-	acc := th.Accent.SRGB()
+// FloatingBarMaterial returns MyGo's official `plugins/glass` material for an `Absolute`-positioned
+// header bar floating over scrolling content (`examples/gallery/glass.go` & `examples/liquid-glass/main.go`).
+func FloatingBarMaterial(isChildWindow bool) ui.Material {
+	useChild := BlurChildWindowsSignal.Get()
+	blurOn := GaussianBlurSignal.Get()
+	blurStyle := BlurStyleSignal.Get()
+	_ = OpacitySignal.Get()
+	if !blurOn || (isChildWindow && !useChild) {
+		return nil
+	}
+	if blurStyle == "liquid-glass" {
+		return glass.Glass{
+			Style:   glass.Regular,
+			Clarity: 0.30,
+		}
+	}
+	return glass.ScrollEdge{Hard: true}
+}
 
-	if !IsLiquidGlassActive(false) {
-		fg := ContrastTextFor(acc)
+// SelectedRowMaterial returns MyGo's official `glass.Glass` interactive tinted material when Liquid Glass
+// mode is active (`examples/gallery/glass.go:100-102`), or nil in Frosted/Opaque modes.
+func SelectedRowMaterial(isChildWindow bool) ui.Material {
+	acc := EffectiveAccentColor()
+	if !IsLiquidGlassActive(isChildWindow) {
+		return nil
+	}
+	return glass.Glass{
+		Style:       glass.Regular,
+		Tint:        acc,
+		Interactive: true,
+	}
+}
+
+// SelectedRowStyle returns the selected-row style for the Main Floating Panel and Super Panel:
+// when Liquid Glass is active, `SelectedRowMaterial` paints the background with `glass.Glass` and
+// foreground text uses high-contrast `s.Palette.AccentText`; otherwise uses `examples/launcher` accent fill.
+func SelectedRowStyle(base s.Attr, isChildWindow ...bool) s.Attr {
+	child := len(isChildWindow) > 0 && isChildWindow[0]
+	if IsLiquidGlassActive(child) {
 		return s.Of(
 			base,
-			s.Background(acc.Alpha(0.94)),
-			s.TextColor(fg),
+			s.TextColor(s.Palette.AccentText),
 		)
 	}
-
-	if isDark {
-		return s.Of(
-			base,
-			s.BorderWidth(1),
-			ui.GradientFill(ui.LinearGradient{
-				Angle: 135,
-				Oklab: true,
-				Stops: []ui.GradientStop{
-					{Color: acc.Mix(s.RGB(255, 255, 255), 0.22).Alpha(0.46), At: 0},
-					{Color: acc.Mix(s.RGB(15, 23, 42), 0.28).Alpha(0.36), At: 0.55},
-					{Color: acc.Alpha(0.44), At: 1},
-				},
-			}),
-			ui.BorderGradient(ui.LinearGradient{
-				Angle: 135,
-				Stops: []ui.GradientStop{
-					{Color: s.RGBA(255, 255, 255, 0.80), At: 0},
-					{Color: acc.Mix(s.RGB(255, 255, 255), 0.35).Alpha(0.38), At: 0.5},
-					{Color: s.RGBA(186, 230, 253, 0.62), At: 1},
-				},
-			}),
-			s.Shadow(s.BoxShadow{Inset: true, Y: 1, Blur: 10, Color: s.RGBA(255, 255, 255, 0.22)}),
-			s.TextColor(s.RGB(255, 255, 255)),
-		)
-	}
-
 	return s.Of(
 		base,
-		s.BorderWidth(1),
-		ui.GradientFill(ui.LinearGradient{
-			Angle: 135,
-			Oklab: true,
-			Stops: []ui.GradientStop{
-				{Color: s.RGBA(255, 255, 255, 0.82).Mix(acc, 0.22), At: 0},
-				{Color: s.RGBA(255, 255, 255, 0.64).Mix(acc, 0.16), At: 0.55},
-				{Color: s.RGBA(255, 255, 255, 0.76).Mix(acc, 0.24), At: 1},
-			},
-		}),
-		ui.BorderGradient(ui.LinearGradient{
-			Angle: 135,
-			Stops: []ui.GradientStop{
-				{Color: s.RGBA(255, 255, 255, 0.98), At: 0},
-				{Color: acc.Alpha(0.45), At: 0.55},
-				{Color: acc.Alpha(0.65), At: 1},
-			},
-		}),
-		s.Shadow(
-			s.BoxShadow{Y: 3, Blur: 10, Color: s.RGBA(15, 23, 42, 0.08)},
-			s.BoxShadow{Inset: true, Y: 1, Blur: 10, Color: s.RGBA(255, 255, 255, 0.85)},
-		),
-		s.TextColor(s.RGB(15, 23, 42)),
+		s.Background(s.Palette.Accent.Alpha(0.88)),
+		s.TextColor(s.Palette.AccentText),
 	)
 }
 
-// HeaderBlurMaterial returns an in-app GPU backdrop blur material when GaussianBlurSignal is enabled.
-func HeaderBlurMaterial() ui.Material {
-	if !GaussianBlurSignal.Get() {
-		return nil
-	}
-	if BlurStyleSignal.Get() == "liquid-glass" {
-		return glass.Blur{Radius: 14}
-	}
-	return glass.Blur{Radius: 10}
+var previewTiles = [][2]s.Color{
+	{s.Hex("#0ea5e9"), s.Hex("#6366f1")},
+	{s.Hex("#a855f7"), s.Hex("#ec4899")},
+	{s.Hex("#10b981"), s.Hex("#14b8a6")},
+	{s.Hex("#ef4444"), s.Hex("#f59e0b")},
 }
 
-// RenderLiquidGlassPreview renders an interactive optical refraction showcase inside Settings -> Appearance
-// using MyGo's native `plugins/glass.Glass` Snell's-law curved-bezel lens shader (`n = 1.5`) when
-// Apple Liquid Glass is selected, versus uniform `glass.Blur` in Frosted Glass mode.
+// RenderLiquidGlassPreview renders an official `plugins/glass` showcase inside Settings -> Appearance
+// modeled directly on MyGo's `examples/gallery/glass.go` and `examples/liquid-glass/main.go`.
 func RenderLiquidGlassPreview(isZH func() bool) {
 	ui.Box().Style(
 		s.Width(s.Fill),
-		s.Height(94),
+		s.Height(104),
 		s.Radius(0),
+		s.Background(s.Palette.Surface),
 		s.Overflow(s.Clip),
 		s.BorderWidth(1),
 		s.BorderColor(s.Palette.Border),
-	).Draw(func(p *ui.Painter, box ui.Rect) {
-		p.Clip(box, 0, func() {
-			dark := p.Theme().Dark
-			stageBg := s.RGB(234, 239, 247)
-			gridCol := s.RGBA(15, 23, 42, 0.06)
-			if dark {
-				stageBg = s.RGB(15, 20, 34)
-				gridCol = s.RGBA(255, 255, 255, 0.06)
-			}
-			p.Fill(box, stageBg, 0)
-			// Subtle optical grid lines so curved-bezel lens bending is clearly visible.
-			for x := box.X + 24; x < box.X+box.W; x += 24 {
-				p.Line(x, box.Y, x, box.Y+box.H, 1, gridCol)
-			}
-			for y := box.Y + 24; y < box.Y+box.H; y += 24 {
-				p.Line(box.X, y, box.X+box.W, y, 1, gridCol)
-			}
-			// Slanted diagonal prism color ribbons rising from bottom-left to top-right (matching image_26b99e.jpg)
-			// so Snell's-law curved-bezel lens refraction bends the diagonal bands visibly across all four edges!
-			var rib1 ui.Path
-			rib1.MoveTo(box.X-12, box.Y+box.H*0.70)
-			rib1.LineTo(box.X+box.W+12, box.Y+box.H*0.06)
-			rib1.LineTo(box.X+box.W+12, box.Y+box.H*0.23)
-			rib1.LineTo(box.X-12, box.Y+box.H*0.87)
-			rib1.Close()
-			p.FillPathGradient(&rib1, ui.LinearGradient{
-				Angle: 78,
-				Oklab: true,
-				Stops: []ui.GradientStop{
-					{Color: s.Hex("#0284C7"), At: 0},
-					{Color: s.Hex("#6366F1"), At: 0.34},
-					{Color: s.Hex("#EC4899"), At: 0.68},
-					{Color: s.Hex("#F59E0B"), At: 1},
-				},
-			})
-
-			var rib2 ui.Path
-			rib2.MoveTo(box.X-12, box.Y+box.H*0.98)
-			rib2.LineTo(box.X+box.W+12, box.Y+box.H*0.34)
-			rib2.LineTo(box.X+box.W+12, box.Y+box.H*0.62)
-			rib2.LineTo(box.X-12, box.Y+box.H*1.26)
-			rib2.Close()
-			p.FillPathGradient(&rib2, ui.LinearGradient{
-				Angle: 78,
-				Oklab: true,
-				Stops: []ui.GradientStop{
-					{Color: s.Hex("#0EA5E9"), At: 0},
-					{Color: s.Hex("#7C3AED"), At: 0.36},
-					{Color: s.Hex("#F43F5E"), At: 0.70},
-					{Color: s.Hex("#FBBF24"), At: 1},
-				},
-			})
-		})
-	}).Children(func() {
-		// Background watermark text refracted by the glass bezel on the left edge.
-		ui.Box().Style(
+	).Children(func() {
+		// Colorful gradient tiles underneath so `glass.Glass` refracts and frosts real scene elements.
+		ui.Row().Style(
 			s.Position(s.Absolute),
-			s.Left(14),
-			s.Top(8),
+			s.Top(0),
+			s.Left(0),
+			s.Right(0),
+			s.Bottom(0),
+			s.Padding(10),
+			s.Gap(10),
+			s.Align(s.Stretch),
 		).Children(func() {
-			ui.Text("Clarity").Style(
-				s.FontSize(30),
-				s.FontWeight(s.Bold),
-				s.Opacity(0.24),
-				s.SingleLine(true),
-			)
+			for i, pair := range previewTiles {
+				a, b := pair[0], pair[1]
+				idx := i + 1
+				ui.Column().Style(
+					s.Grow(1),
+					s.Radius(0),
+					s.Padding(8, 10),
+					s.Justify(s.SpaceBetween),
+					ui.GradientFill(ui.LinearGradient{From: a, To: b, Angle: 135}),
+				).Children(func() {
+					ui.Text("MyGo").Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.RGB(255, 255, 255)), s.SingleLine(true))
+					ui.Text(strings.Repeat("◆ ", idx)).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.80)), s.SingleLine(true))
+				})
+			}
 		})
 
-		// Floating optical glass lens slab positioned over the diagonal ribbons & watermark.
-		ui.Column().
+		// Official MyGo `glass.Glass` / `glass.Blur` floating pane over the backdrop tiles.
+		ui.Row().
 			Role(ui.RoleButton).
 			Focusable().
 			OnClick(func() {}).
-			Style(s.Dynamic(func() s.Attr {
-				liquid := BlurStyleSignal.Get() == "liquid-glass"
-				dark := IsThemeDark()
-				base := []s.Attr{
-					s.Position(s.Absolute),
-					s.Left(88),
-					s.Right(88),
-					s.Top(12),
-					s.Bottom(12),
-					s.Padding(10, 16),
-					s.Justify(s.SpaceBetween),
-					s.Radius(0),
-					s.BorderWidth(1),
-					s.Cursor(s.CursorPointer),
-				}
-				if liquid {
-					if dark {
-						base = append(base, ui.BorderGradient(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.86), At: 0},
-								{Color: s.RGBA(255, 255, 255, 0.22), At: 0.5},
-								{Color: s.RGBA(186, 230, 253, 0.70), At: 1},
-							},
-						}))
-					} else {
-						base = append(base, ui.BorderGradient(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.98), At: 0},
-								{Color: s.RGBA(15, 23, 42, 0.16), At: 0.52},
-								{Color: s.RGBA(255, 255, 255, 0.92), At: 1},
-							},
-						}))
-					}
-				} else {
-					base = append(base, s.BorderColor(s.Palette.BorderStrong))
-				}
-				return s.Of(base...)
-			})).
+			Style(
+				s.Position(s.Absolute),
+				s.Left(36),
+				s.Right(36),
+				s.Top(16),
+				s.Bottom(16),
+				s.Padding(10, 16),
+				s.Gap(12),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Radius(0),
+				s.Cursor(s.CursorPointer),
+			).
 			MaterialFunc(func() ui.Material {
 				if BlurStyleSignal.Get() == "liquid-glass" {
-					// Real GPU/CPU Snell's-law (n = 1.5) 36px curved-bezel optical refraction + interactive hover rim!
 					return glass.Glass{
 						Style:       glass.Regular,
-						Clarity:     0.45,
+						Clarity:     0.25,
 						Interactive: true,
 					}
 				}
-				// Standard Frosted Glass: uniform Gaussian diffusion without edge lens bending.
-				if dark := IsThemeDark(); dark {
-					return glass.Blur{Radius: 12}
-				}
-				return glass.Blur{Radius: 12}
-			}).
-			Draw(func(p *ui.Painter, box ui.Rect) {
-				if BlurStyleSignal.Get() != "liquid-glass" {
-					// Subtle frosted tint overlay in standard frosted mode so foreground text reads cleanly.
-					if p.Theme().Dark {
-						p.Fill(box, s.RGBA(18, 22, 34, 0.52), 0)
-					} else {
-						p.Fill(box, s.RGBA(255, 255, 255, 0.62), 0)
-					}
-				}
+				return glass.Blur{Radius: 10}
 			}).
 			Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 					ui.Text(func() string {
 						liquid := BlurStyleSignal.Get() == "liquid-glass"
 						if isZH != nil && isZH() {
 							if liquid {
-								return "LIQUID / 01 · 光学折射玻璃 (n = 1.5 曲面透镜)"
+								return "MyGo 官方 plugins/glass · Liquid Glass (Interactive)"
 							}
-							return "FROSTED / 01 · 标准高斯毛玻璃 (无边缘折射)"
+							return "MyGo 官方 plugins/glass · Backdrop Blur"
 						}
 						if liquid {
-							return "LIQUID / 01 · Optical Refractive Glass (n = 1.5 Bezel)"
+							return "Official MyGo plugins/glass · Liquid Glass (Interactive)"
 						}
-						return "FROSTED / 01 · Uniform Frosted Blur (No Refraction)"
-					}).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
-				})
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Text(func() string {
-						liquid := BlurStyleSignal.Get() == "liquid-glass"
-						if isZH != nil && isZH() {
-							if liquid {
-								return "背景色带经斯涅尔曲面边缘折射，前景文字自适应高对比清晰"
-							}
-							return "均匀高斯柔化背景色带，前景文字保持高对比清晰"
-						}
-						if liquid {
-							return "Snell curved-bezel edge refraction with adaptive high-contrast text"
-						}
-						return "Uniform Gaussian diffusion with crisp high-contrast foreground text"
+						return "Official MyGo plugins/glass · Backdrop Blur"
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+
+					ui.Text(func() string {
+						liquid := BlurStyleSignal.Get() == "liquid-glass"
+						if isZH != nil && isZH() {
+							if liquid {
+								return "悬停点亮边缘高光，按压微缩形变，边缘折射底层内容"
+							}
+							return "均匀背景高斯柔化，无液态透镜边缘折射"
+						}
+						if liquid {
+							return "Hover lights the rim, press grows the glass, bezel bends what is underneath"
+						}
+						return "Even backdrop Gaussian blur without glass bezel refraction"
+					}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 				})
+
+				// Tinted interactive Liquid Glass pill modeled on `examples/gallery/glass.go:99-105`.
+				ui.Row().
+					Style(
+						s.Padding(6, 12),
+						s.Radius(0),
+						s.Align(s.Center),
+						s.NoShrink(true),
+						s.Dynamic(func() s.Attr {
+							if BlurStyleSignal.Get() == "liquid-glass" {
+								return s.TextColor(s.Palette.AccentText)
+							}
+							return s.Of(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))
+						}),
+					).
+					MaterialFunc(func() ui.Material {
+						acc := EffectiveAccentColor()
+						if BlurStyleSignal.Get() == "liquid-glass" {
+							return glass.Glass{
+								Style:       glass.Regular,
+								Tint:        acc,
+								Interactive: true,
+							}
+						}
+						return nil
+					}).
+					Children(func() {
+						ui.Text(func() string {
+							if isZH != nil && isZH() {
+								return "实时预览"
+							}
+							return "Live Glass"
+						}).Style(s.FontSize(11), s.FontWeight(s.Bold), s.SingleLine(true))
+					})
 			})
 	})
 }
 
-// --- Zero-Radius Glass-Aware Wrappers over Upstream `github.com/scriptk1d/nothing/components` ---
+// --- Zero-Radius Wrappers over Upstream `github.com/scriptk1d/nothing/components` ---
 
-// Card renders a zero-radius surface container that transforms into an optical 3D curved-bezel
-// Liquid Glass plate (directional Fresnel specular rim + inner lens cushion + chromatic dispersion)
-// when Apple Liquid Glass mode is active.
+// Card renders a clean zero-radius surface container preserving the active `nothing` OKLab palette.
 func Card(children func(), extraStyle ...s.Attr) ui.Element {
 	return ui.Column().
 		Style(
-			s.Dynamic(func() s.Attr {
-				liquid := IsLiquidGlassActive(true)
-				dark := IsThemeDark()
-				base := []s.Attr{
-					s.Width(s.Fill),
-					s.Padding(12, 14),
-					s.Gap(8),
-					s.Radius(0),
-					s.BorderWidth(1),
-					s.Overflow(s.Clip),
-				}
-				if !liquid {
-					base = append(base,
-						s.Background(s.Palette.Surface),
-						s.BorderColor(s.Palette.Border),
-					)
-					return s.Of(base...)
-				}
-				if dark {
-					base = append(base,
-						ui.GradientFill(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.12), At: 0},
-								{Color: s.RGBA(255, 255, 255, 0.05), At: 0.50},
-								{Color: s.RGBA(186, 230, 253, 0.08), At: 1},
-							},
-						}),
-						ui.BorderGradient(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.64), At: 0},
-								{Color: s.RGBA(255, 255, 255, 0.14), At: 0.48},
-								{Color: s.RGBA(186, 230, 253, 0.44), At: 1},
-							},
-						}),
-						s.Shadow(s.BoxShadow{Y: 6, Blur: 20, Color: s.RGBA(0, 0, 0, 0.24)}),
-					)
-				} else {
-					base = append(base,
-						ui.GradientFill(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.72), At: 0},
-								{Color: s.RGBA(255, 255, 255, 0.42), At: 0.52},
-								{Color: s.RGBA(255, 255, 255, 0.60), At: 1},
-							},
-						}),
-						ui.BorderGradient(ui.LinearGradient{
-							Angle: 135,
-							Stops: []ui.GradientStop{
-								{Color: s.RGBA(255, 255, 255, 0.96), At: 0},
-								{Color: s.RGBA(15, 23, 42, 0.15), At: 0.50},
-								{Color: s.RGBA(56, 189, 248, 0.44), At: 1},
-							},
-						}),
-						s.Shadow(s.BoxShadow{Y: 6, Blur: 18, Color: s.RGBA(15, 23, 42, 0.08)}),
-					)
-				}
-				return s.Of(base...)
-			}),
+			s.Width(s.Fill),
+			s.Padding(12, 14),
+			s.Gap(8),
+			s.Radius(0),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.Background(s.Palette.Surface),
 			s.Of(extraStyle...),
 		).
-		Draw(func(p *ui.Painter, box ui.Rect) {
-			DrawLiquidGlassBezel(p, box, true)
-		}).
 		Children(children)
 }
 
@@ -880,43 +599,66 @@ func DangerButtonSM[T ui.StringValue](label T, onClick func()) ui.Element {
 	return components.DangerButtonSM(label, onClick).Style(s.Radius(0))
 }
 
-// ChipButton renders a sharp 0px-radius selectable chip using translucent `s.Palette.Surface`
-// (instead of opaque `s.Palette.Background`) so chips blend naturally onto frosted & Liquid Glass cards.
+// ChipButton renders a sharp 0px-radius selectable chip; when active in Liquid Glass mode, it uses
+// MyGo's official interactive tinted `glass.Glass` material with high-contrast `AccentText`.
 func ChipButton(text, tip string, active bool, onClick func()) ui.Element {
-	fg := s.Palette.Text
-	bg := s.Palette.Surface
-	border := s.Palette.Border
-	weight := s.Regular
-	if active {
-		fg = s.Palette.Accent
-		bg = s.Palette.SurfaceHover
-		border = s.Palette.Accent
-		weight = s.Semibold
-	}
 	btn := ui.ButtonBase().
 		Label(text).
 		Tooltip(tip).
-		Style(
-			s.Height(24),
-			s.Padding(0, 9),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Radius(0),
-			s.Background(bg),
-			s.BorderWidth(1),
-			s.BorderColor(border),
-			s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
-			s.Cursor(s.CursorPointer),
-			s.Shrink(0),
-		)
+		Style(s.Dynamic(func() s.Attr {
+			liquid := active && IsLiquidGlassActive(true)
+			fg := s.Palette.Text
+			bg := s.Palette.Surface
+			border := s.Palette.Border
+			if liquid {
+				fg = s.Palette.AccentText
+				bg = s.Transparent
+				border = s.Transparent
+			} else if active {
+				fg = s.Palette.Accent
+				bg = s.Palette.SurfaceHover
+				border = s.Palette.Accent
+			}
+			attrs := []s.Attr{
+				s.Height(24),
+				s.Padding(0, 9),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Radius(0),
+				s.Background(bg),
+				s.BorderWidth(1),
+				s.BorderColor(border),
+				s.TextColor(fg),
+				s.Cursor(s.CursorPointer),
+				s.Shrink(0),
+			}
+			if !liquid {
+				attrs = append(attrs, s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)))
+			}
+			return s.Of(attrs...)
+		})).
+		MaterialFunc(func() ui.Material {
+			acc := EffectiveAccentColor()
+			if active && IsLiquidGlassActive(true) {
+				return glass.Glass{
+					Style:       glass.Regular,
+					Tint:        acc,
+					Interactive: true,
+				}
+			}
+			return nil
+		})
 	if onClick != nil {
 		btn = btn.OnClick(onClick)
+	}
+	weight := s.Regular
+	if active {
+		weight = s.Semibold
 	}
 	return btn.Children(func() {
 		ui.Text(text).Style(
 			s.FontSize(11),
 			s.FontWeight(weight),
-			s.TextColor(fg),
 			s.SingleLine(true),
 		)
 	})

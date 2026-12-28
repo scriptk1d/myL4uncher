@@ -3,62 +3,235 @@
 package platformfx
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
-	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/egoist/mygo"
+	"golang.org/x/sys/unix"
 )
 
-// Pure-Go (CGO_ENABLED=0) Linux desktop transparency, GPU sync safety & Gaussian blur bridge.
-//
-// Key GTK4 + Vulkan + Wayland + X11 mechanisms handled here:
-//  1. Prevents two MyGo v1.0.0-beta.17 + GTK 4.14-4.20 Linux UI freeze deadlocks:
-//     - Sets `MYGO_VULKAN_SYNC_FILE=0` (when unset) so MyGo's Vulkan renderer never blocks
-//       the GTK main thread indefinitely in `vkWaitForFences(..., UINT64_MAX)` waiting on an
-//       unflushed GSK/XWayland DMA-BUF sync_file semaphore.
-//     - Sets `GSK_RENDERER=cairo` (when unset) for GTK's outer window surface wrapper while
-//       keeping MyGo's own `ui` engine on the hardware Vulkan GPU (`MYGO_GPU` untouched).
-//       Without this, GTK's `GskVulkanRenderer` swapchain ring retains `GdkDmabufTexture`
-//       `update_texture` chains across all 4 `dmabufOutput` slots (`maxSlots = 4`) during
-//       rapid slider drags or dropdown popups, leaving `dmabufOutput` permanently stuck in
-//       `o.waiting = true` without queueing a 5th GTK draw to retire the held textures.
-//  2. Clears GTK 4.14+'s `GtkGraphicsOffload:black-background` once per window and overrides
-//     opaque desktop GTK4 CSS themes (e.g. KDE Breeze-GTK) so per-pixel alpha composites cleanly.
-//  3. Drives pure KWin / Wayland / X11 compositor dual-Kawase Gaussian blur (`_KDE_NET_WM_BLUR_BEHIND_REGION`
-//     with `nelements = 0`, `org_kde_kwin_blur_manager`, and `ext_background_effect_manager_v1`)
-//     and actively purges `_KDE_NET_WM_BACKGROUND_CONTRAST_REGION` so background colors are never
-//     washed out into muddy gray.
+var linuxRuntimeOnce sync.Once
 
-// PrepareLinuxRuntime runs once at process startup (before mygo.App.Run / gtk_init_check).
+// virtualOrDisplayOnlyDRMDrivers lists virtualized or display-only Linux DRM drivers
+// that expose /sys/class/drm/renderD* without a hardware Vulkan physical device.
+var virtualOrDisplayOnlyDRMDrivers = map[string]bool{
+	"simpledrm":          true,
+	"simple-framebuffer": true,
+	"bochs":              true,
+	"bochs-drm":          true,
+	"cirrus":             true,
+	"cirrus-qemu":        true,
+	"vboxvideo":          true,
+	"vmwgfx":             true,
+	"virtio_gpu":         true,
+	"virtio-pci":         true,
+	"qxl":                true,
+	"hyperv_drm":         true,
+	"xen_drm_front":      true,
+	"ast":                true,
+	"mgag200":            true,
+	"udl":                true,
+	"vkms":               true,
+	"evdi":               true,
+}
+
+// PrepareLinuxRuntime runs before mygo.App.Run. On real hardware Vulkan GPUs it leaves
+// GSK_RENDERER, GDK_DISABLE, and GDK_BACKEND untouched so MyGo's official Linux backend
+// (chooseRenderer + preloadLayerShell + Vulkan DMA-BUF zero-copy compositor) runs unmodified.
+// Only on virtualized VMs without a hardware Vulkan ICD does it select Cairo + disable GL/Vulkan.
 func PrepareLinuxRuntime() {
-	ensureUserDesktopEntry()
+	linuxRuntimeOnce.Do(func() {
+		ensureUserDesktopEntry()
+		if os.Getenv("GSK_RENDERER") == "" && os.Getenv("GDK_DISABLE") == "" && os.Getenv("GDK_DEBUG") == "" {
+			if !hasHardwareVulkanCapableGPU() {
+				_ = os.Setenv("GSK_RENDERER", "cairo")
+				_ = os.Setenv("GDK_DISABLE", "gl,vulkan")
+			}
+		}
+		installLinuxGTKStderrWarningFilter()
+	})
+}
 
-	// Eliminate cross-queue DMA-BUF sync_file infinite fence waits on the GTK main thread.
-	if os.Getenv("MYGO_VULKAN_SYNC_FILE") == "" {
-		_ = os.Setenv("MYGO_VULKAN_SYNC_FILE", "0")
+// VibrancyForStyle maps the user's blur toggle and material choice to MyGo's official Vibrancy enum.
+func VibrancyForStyle(enabled bool, style string) mygo.Vibrancy {
+	if !enabled {
+		return mygo.VibrancyNone
 	}
-
-	// Keep MyGo's internal scene & SPIR-V shaders on the hardware Vulkan GPU while preventing
-	// GTK4's outer GskVulkanRenderer 4-slot GdkDmabufTexture retention deadlock and opaque subsurfaces.
-	if os.Getenv("GSK_RENDERER") == "" && os.Getenv("GDK_DISABLE") == "" && os.Getenv("GDK_DEBUG") == "" {
-		_ = os.Setenv("GSK_RENDERER", "cairo")
+	if style == "liquid-glass" {
+		return mygo.VibrancyGlass
 	}
+	return mygo.VibrancyHUD
+}
 
-	// On Wayland sessions without libgtk4-layer-shell.so.0 where XWayland (DISPLAY) is present,
-	// prefer X11 backend so arbitrary (X, Y) summon positioning, drag memory, AlwaysOnTop, and
-	// KWin _KDE_NET_WM_BLUR_BEHIND_REGION work deterministically.
-	if os.Getenv("WAYLAND_DISPLAY") != "" && os.Getenv("GDK_BACKEND") == "" && os.Getenv("DISPLAY") != "" {
-		h, err := purego.Dlopen("libgtk4-layer-shell.so.0", purego.RTLD_LAZY|purego.RTLD_LOCAL)
-		if err != nil || h == 0 {
-			_ = os.Setenv("GDK_BACKEND", "x11")
+// ApplyWindowBlur applies MyGo's official window Vibrancy without custom X11/Wayland hacks.
+func ApplyWindowBlur(win *mygo.Window, enabled bool, style string) {
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	win.SetVibrancy(VibrancyForStyle(enabled, style))
+}
+
+// AttachBlurLifecycle synchronizes MyGo's official window Vibrancy when the window is shown.
+func AttachBlurLifecycle(win *mygo.Window, getState func() (bool, string)) {
+	if win == nil {
+		return
+	}
+	win.OnShow(func() {
+		enabled, style := getState()
+		ApplyWindowBlur(win, enabled, style)
+	})
+	if win.IsVisible() {
+		enabled, style := getState()
+		ApplyWindowBlur(win, enabled, style)
+	}
+}
+
+func hasHardwareVulkanCapableGPU() bool {
+	if os.Getenv("MYGO_GPU") == "0" {
+		return false
+	}
+	var hwDrivers []string
+	if m, _ := filepath.Glob("/dev/nvidia*"); len(m) > 0 {
+		hwDrivers = append(hwDrivers, "nvidia")
+	}
+	nodes, _ := filepath.Glob("/sys/class/drm/renderD*")
+	for _, node := range nodes {
+		target, err := os.Readlink(filepath.Join(node, "device", "driver"))
+		if err != nil {
+			continue
+		}
+		drv := strings.ToLower(filepath.Base(target))
+		if drv == "" || virtualOrDisplayOnlyDRMDrivers[drv] {
+			continue
+		}
+		hwDrivers = append(hwDrivers, drv)
+	}
+	if _, err := os.Stat("/dev/dxg"); err == nil && os.Getenv("GALLIUM_DRIVER") == "d3d12" {
+		hwDrivers = append(hwDrivers, "d3d12")
+	}
+	if len(hwDrivers) == 0 {
+		return false
+	}
+	return hasInstalledHardwareVulkanICD(hwDrivers)
+}
+
+func hasInstalledHardwareVulkanICD(hwDrivers []string) bool {
+	for _, envKey := range []string{"VK_DRIVER_FILES", "VK_ICD_FILENAMES"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			for _, p := range filepath.SplitList(v) {
+				if p != "" && !strings.Contains(strings.ToLower(filepath.Base(p)), "lvp") {
+					if _, err := os.Stat(p); err == nil {
+						return true
+					}
+				}
+			}
 		}
 	}
+	icdDirs := []string{
+		"/usr/share/vulkan/icd.d",
+		"/etc/vulkan/icd.d",
+		"/usr/local/share/vulkan/icd.d",
+	}
+	var icdNames []string
+	for _, dir := range icdDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				continue
+			}
+			lower := strings.ToLower(e.Name())
+			if strings.Contains(lower, "lvp") || strings.Contains(lower, "lavapipe") {
+				continue
+			}
+			icdNames = append(icdNames, lower)
+		}
+	}
+	if len(icdNames) == 0 {
+		return false
+	}
+	for _, drv := range hwDrivers {
+		for _, icd := range icdNames {
+			switch {
+			case drv == "nvidia" && strings.Contains(icd, "nvidia"):
+				return true
+			case (drv == "i915" || drv == "xe") && strings.Contains(icd, "intel"):
+				return true
+			case (drv == "amdgpu" || drv == "radeon") && (strings.Contains(icd, "radeon") || strings.Contains(icd, "amd")):
+				return true
+			case drv == "nouveau" && (strings.Contains(icd, "nouveau") || strings.Contains(icd, "nvk")):
+				return true
+			case drv == "d3d12" && strings.Contains(icd, "dzn"):
+				return true
+			case !strings.Contains(icd, "intel") && !strings.Contains(icd, "radeon") && !strings.Contains(icd, "nvidia"):
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBenignLinuxGTKStartupWarning(line string) bool {
+	if strings.Contains(line, `No property named "-gtk-icon-effect"`) ||
+		strings.Contains(line, `No property named "-gtk-icon-source"`) ||
+		strings.Contains(line, `No property named "-gtk-icon-shadow"`) ||
+		strings.Contains(line, `No property named "-gtk-outline-radius"`) {
+		return true
+	}
+	return false
+}
+
+func installLinuxGTKStderrWarningFilter() {
+	if os.Getenv("MYL4_RAW_GTK_STDERR") == "1" {
+		return
+	}
+	origFD, err := unix.Dup(2)
+	if err != nil || origFD < 0 {
+		return
+	}
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		_ = unix.Close(origFD)
+		return
+	}
+	if err := unix.Dup2(int(wPipe.Fd()), 2); err != nil {
+		_ = rPipe.Close()
+		_ = wPipe.Close()
+		_ = unix.Close(origFD)
+		return
+	}
+	_ = wPipe.Close()
+	origOut := os.NewFile(uintptr(origFD), "stderr-real")
+
+	go func() {
+		defer origOut.Close()
+		defer rPipe.Close()
+		br := bufio.NewReaderSize(rPipe, 16*1024)
+		skipBlank := false
+		for {
+			line, rErr := br.ReadString('\n')
+			if len(line) > 0 {
+				if isBenignLinuxGTKStartupWarning(line) {
+					skipBlank = true
+				} else if skipBlank && strings.TrimSpace(line) == "" {
+					skipBlank = false
+				} else {
+					skipBlank = false
+					_, _ = io.WriteString(origOut, line)
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
 }
 
 func ensureUserDesktopEntry() {
@@ -104,784 +277,4 @@ NoDisplay=true
 Categories=Utility;
 `, exe, base)
 	_ = os.WriteFile(desktopPath, []byte(content), 0o644)
-}
-
-type wlMessage struct {
-	name      *byte
-	signature *byte
-	types     *uintptr
-}
-
-type wlInterface struct {
-	name        *byte
-	version     int32
-	methodCount int32
-	methods     *wlMessage
-	eventCount  int32
-	events      *wlMessage
-}
-
-type wlArgument struct {
-	val uintptr
-}
-
-const (
-	wlMarshalFlagDestroy         = 1 << 0
-	gtkStyleProviderPriorityUser = 800
-	blurCSSClassName             = "myl4uncher-blur"
-	blurStylesheet               = "window.myl4uncher-blur { backdrop-filter: blur(24px); }"
-	transparentOverrideCSS       = "window.mygo-transparent, window.mygo-transparent.background, window.mygo-transparent.csd, window.mygo-transparent.ssd, window.mygo-transparent > contents, window.mygo-transparent > box { background: none; background-color: transparent; background-image: none; box-shadow: none; }"
-)
-
-var (
-	initOnce sync.Once
-	bridgeOK bool
-
-	// GTK4 / GDK4 / GObject symbols
-	gdkDisplayGetDefault                 func() uintptr
-	gtkWidgetGetNative                   func(widget uintptr) uintptr
-	gtkWidgetGetFirstChild               func(widget uintptr) uintptr
-	gtkWidgetGetNextSibling              func(widget uintptr) uintptr
-	gtkWidgetQueueDraw                   func(widget uintptr)
-	gtkWidgetAddCSSClass                 func(widget uintptr, name *byte)
-	gtkWidgetRemoveCSSClass              func(widget uintptr, name *byte)
-	gtkCSSProviderNew                    func() uintptr
-	gtkCSSProviderLoadFromString         func(provider uintptr, css *byte)
-	gtkStyleContextAddProviderForDisplay func(display, provider uintptr, priority uint32)
-	gtkGraphicsOffloadGetType            func() uintptr
-	gtkGraphicsOffloadSetBlackBg         func(offload uintptr, val bool)
-	gtkNativeGetSurface                  func(native uintptr) uintptr
-	gdkSurfaceGetDisplay                 func(surface uintptr) uintptr
-	gdkSurfaceGetMapped                  func(surface uintptr) bool
-	gTypeCheckInstanceIsA                func(inst, typ uintptr) bool
-	gSignalConnectData                   func(inst uintptr, sig *byte, cb, data, destroy uintptr, flags int32) uint64
-	gObjectUnref                         func(obj uintptr)
-
-	gtkTransparentOnce  sync.Once
-	gtkBackdropOnce     sync.Once
-	gtkNativeBackdropOK bool
-	cssParseErrCount    atomic.Int32
-	cssParseErrCB       uintptr
-
-	offloadCleanedMu   sync.Mutex
-	offloadCleanedWins = map[uintptr]bool{}
-
-	// GDK Wayland symbols
-	hasWayland               bool
-	gdkWaylandDisplayGetType func() uintptr
-	gdkWaylandGetWlDisplay   func(display uintptr) uintptr
-	gdkWaylandGetWlSurface   func(surface uintptr) uintptr
-	gdkWaylandQueryRegistry  func(display uintptr, global *byte) bool
-
-	// GDK X11 & libX11 symbols
-	hasX11               bool
-	gdkX11DisplayGetType func() uintptr
-	gdkX11GetXDisplay    func(display uintptr) uintptr
-	gdkX11GetSurfaceXID  func(surface uintptr) uintptr
-	xInternAtom          func(dpy uintptr, name *byte, onlyIfExists int32) uintptr
-	xChangeProperty      func(dpy, win, prop, typ uintptr, format, mode int32, data unsafe.Pointer, nelements int32) int32
-	xDeleteProperty      func(dpy, win, prop uintptr) int32
-	xFlush               func(dpy uintptr) int32
-
-	// libwayland-client symbols
-	wlDisplayCreateQueue     func(display uintptr) uintptr
-	wlDisplayRoundtripQueue  func(display, queue uintptr) int32
-	wlDisplayFlush           func(display uintptr) int32
-	wlEventQueueDestroy      func(queue uintptr)
-	wlProxyCreateWrapper     func(proxy uintptr) uintptr
-	wlProxyWrapperDestroy    func(wrapper uintptr)
-	wlProxySetQueue          func(proxy, queue uintptr)
-	wlProxyDestroy           func(proxy uintptr)
-	wlProxyGetVersion        func(proxy uintptr) uint32
-	wlProxyAddListener       func(proxy uintptr, impl unsafe.Pointer, data uintptr) int32
-	wlProxyMarshalArrayFlags func(proxy uintptr, opcode uint32, iface uintptr, version, flags uint32, args *wlArgument) uintptr
-
-	wlRegistryIface   uintptr
-	wlCompositorIface uintptr
-	wlSurfaceIface    uintptr
-	wlRegionIface     uintptr
-
-	kdeBlurMgrIface     wlInterface
-	kdeBlurIface        wlInterface
-	kdeContrastMgrIface wlInterface
-	extEffectMgrIface   wlInterface
-	extEffectSurfIface  wlInterface
-
-	registryListener [2]uintptr
-
-	wlStateMu         sync.Mutex
-	wlInitedDisplay   uintptr
-	wlCompositorObj   uintptr
-	kdeBlurMgrObj     uintptr
-	kdeContrastMgrObj uintptr
-	extEffectMgrObj   uintptr
-	surfaceEffects    = map[uintptr]surfaceBlurHandle{}
-)
-
-type surfaceBlurHandle struct {
-	wlSurface uintptr
-	kdeBlur   uintptr
-	extBlur   uintptr
-}
-
-type registryScanState struct {
-	compositorID  uint32
-	compositorVer uint32
-	kdeBlurID     uint32
-	kdeContrastID uint32
-	extEffectID   uint32
-}
-
-var (
-	activeScanMu sync.Mutex
-	activeScan   *registryScanState
-	cstrMu       sync.Mutex
-	cstrPool     = map[string][]byte{}
-	pinnedTypes  [][]uintptr
-	pinnedMsgs   [][]wlMessage
-)
-
-func cstr(s string) *byte {
-	cstrMu.Lock()
-	defer cstrMu.Unlock()
-	if b, ok := cstrPool[s]; ok {
-		return &b[0]
-	}
-	b := append([]byte(s), 0)
-	cstrPool[s] = b
-	return &b[0]
-}
-
-func goString(p *byte) string {
-	if p == nil {
-		return ""
-	}
-	var out []byte
-	for i := uintptr(0); i < 256; i++ {
-		ch := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(p)) + i))
-		if ch == 0 {
-			break
-		}
-		out = append(out, ch)
-	}
-	return string(out)
-}
-
-func ifacePtr(i *wlInterface) uintptr {
-	return uintptr(unsafe.Pointer(i))
-}
-
-func pinTypes(ts ...uintptr) *uintptr {
-	s := append([]uintptr(nil), ts...)
-	pinnedTypes = append(pinnedTypes, s)
-	return &s[0]
-}
-
-func pinMessages(ms ...wlMessage) (int32, *wlMessage) {
-	if len(ms) == 0 {
-		return 0, nil
-	}
-	s := append([]wlMessage(nil), ms...)
-	pinnedMsgs = append(pinnedMsgs, s)
-	return int32(len(s)), &s[0]
-}
-
-func tryBind(lib uintptr, fnPtr any, sym string) bool {
-	addr, err := purego.Dlsym(lib, sym)
-	if err != nil || addr == 0 {
-		return false
-	}
-	purego.RegisterFunc(fnPtr, addr)
-	return true
-}
-
-func loadBridge() {
-	initOnce.Do(func() {
-		libGTK, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		if err != nil || libGTK == 0 {
-			return
-		}
-		libGObj, err := purego.Dlopen("libgobject-2.0.so.0", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		if err != nil || libGObj == 0 {
-			libGObj = libGTK
-		}
-		if !tryBind(libGTK, &gdkDisplayGetDefault, "gdk_display_get_default") ||
-			!tryBind(libGTK, &gtkWidgetGetNative, "gtk_widget_get_native") ||
-			!tryBind(libGTK, &gtkWidgetGetFirstChild, "gtk_widget_get_first_child") ||
-			!tryBind(libGTK, &gtkWidgetGetNextSibling, "gtk_widget_get_next_sibling") ||
-			!tryBind(libGTK, &gtkWidgetQueueDraw, "gtk_widget_queue_draw") ||
-			!tryBind(libGTK, &gtkWidgetAddCSSClass, "gtk_widget_add_css_class") ||
-			!tryBind(libGTK, &gtkWidgetRemoveCSSClass, "gtk_widget_remove_css_class") ||
-			!tryBind(libGTK, &gtkNativeGetSurface, "gtk_native_get_surface") ||
-			!tryBind(libGTK, &gdkSurfaceGetDisplay, "gdk_surface_get_display") ||
-			!tryBind(libGTK, &gdkSurfaceGetMapped, "gdk_surface_get_mapped") ||
-			!tryBind(libGObj, &gTypeCheckInstanceIsA, "g_type_check_instance_is_a") ||
-			!tryBind(libGObj, &gSignalConnectData, "g_signal_connect_data") ||
-			!tryBind(libGObj, &gObjectUnref, "g_object_unref") {
-			return
-		}
-		_ = tryBind(libGTK, &gtkCSSProviderNew, "gtk_css_provider_new")
-		_ = tryBind(libGTK, &gtkCSSProviderLoadFromString, "gtk_css_provider_load_from_string")
-		_ = tryBind(libGTK, &gtkStyleContextAddProviderForDisplay, "gtk_style_context_add_provider_for_display")
-		_ = tryBind(libGTK, &gtkGraphicsOffloadGetType, "gtk_graphics_offload_get_type")
-		_ = tryBind(libGTK, &gtkGraphicsOffloadSetBlackBg, "gtk_graphics_offload_set_black_background")
-
-		if libX11, err := purego.Dlopen("libX11.so.6", purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil && libX11 != 0 {
-			hasX11 = tryBind(libGTK, &gdkX11DisplayGetType, "gdk_x11_display_get_type") &&
-				tryBind(libGTK, &gdkX11GetXDisplay, "gdk_x11_display_get_xdisplay") &&
-				tryBind(libGTK, &gdkX11GetSurfaceXID, "gdk_x11_surface_get_xid") &&
-				tryBind(libX11, &xInternAtom, "XInternAtom") &&
-				tryBind(libX11, &xChangeProperty, "XChangeProperty") &&
-				tryBind(libX11, &xDeleteProperty, "XDeleteProperty") &&
-				tryBind(libX11, &xFlush, "XFlush")
-		}
-
-		if libWL, err := purego.Dlopen("libwayland-client.so.0", purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil && libWL != 0 {
-			regSym, e1 := purego.Dlsym(libWL, "wl_registry_interface")
-			compSym, e2 := purego.Dlsym(libWL, "wl_compositor_interface")
-			surfSym, e3 := purego.Dlsym(libWL, "wl_surface_interface")
-			regnSym, e4 := purego.Dlsym(libWL, "wl_region_interface")
-			if e1 == nil && e2 == nil && e3 == nil && e4 == nil && regSym != 0 && compSym != 0 && surfSym != 0 && regnSym != 0 {
-				wlRegistryIface = regSym
-				wlCompositorIface = compSym
-				wlSurfaceIface = surfSym
-				wlRegionIface = regnSym
-
-				bindWL := func(fnPtr any, sym string) bool {
-					return tryBind(purego.RTLD_DEFAULT, fnPtr, sym) || tryBind(libWL, fnPtr, sym)
-				}
-
-				_ = tryBind(libGTK, &gdkWaylandQueryRegistry, "gdk_wayland_display_query_registry")
-				hasWayland = tryBind(libGTK, &gdkWaylandDisplayGetType, "gdk_wayland_display_get_type") &&
-					tryBind(libGTK, &gdkWaylandGetWlDisplay, "gdk_wayland_display_get_wl_display") &&
-					tryBind(libGTK, &gdkWaylandGetWlSurface, "gdk_wayland_surface_get_wl_surface") &&
-					bindWL(&wlDisplayCreateQueue, "wl_display_create_queue") &&
-					bindWL(&wlDisplayRoundtripQueue, "wl_display_roundtrip_queue") &&
-					bindWL(&wlDisplayFlush, "wl_display_flush") &&
-					bindWL(&wlEventQueueDestroy, "wl_event_queue_destroy") &&
-					bindWL(&wlProxyCreateWrapper, "wl_proxy_create_wrapper") &&
-					bindWL(&wlProxyWrapperDestroy, "wl_proxy_wrapper_destroy") &&
-					bindWL(&wlProxySetQueue, "wl_proxy_set_queue") &&
-					bindWL(&wlProxyDestroy, "wl_proxy_destroy") &&
-					bindWL(&wlProxyGetVersion, "wl_proxy_get_version") &&
-					bindWL(&wlProxyAddListener, "wl_proxy_add_listener") &&
-					bindWL(&wlProxyMarshalArrayFlags, "wl_proxy_marshal_array_flags")
-				if hasWayland {
-					initWaylandInterfaces()
-				}
-			}
-		}
-
-		bridgeOK = hasWayland || hasX11 || gtkGraphicsOffloadGetType != nil
-	})
-}
-
-// ensureOffloadBlackBgClearedOnce clears `GtkGraphicsOffload:black-background` once per GtkWindow
-// without disabling offload or perturbing GSK's frame pipeline during runtime settings updates.
-func ensureOffloadBlackBgClearedOnce(gtkWin uintptr) {
-	if gtkWin == 0 || gtkGraphicsOffloadGetType == nil || gtkGraphicsOffloadSetBlackBg == nil {
-		return
-	}
-	offloadCleanedMu.Lock()
-	already := offloadCleanedWins[gtkWin]
-	if !already {
-		offloadCleanedWins[gtkWin] = true
-	}
-	offloadCleanedMu.Unlock()
-	if already {
-		return
-	}
-	clearGTKGraphicsOffloadBlackBg(gtkWin, 0)
-}
-
-func clearGTKGraphicsOffloadBlackBg(widget uintptr, depth int) {
-	if widget == 0 || depth > 8 {
-		return
-	}
-	offloadType := gtkGraphicsOffloadGetType()
-	if offloadType != 0 && gTypeCheckInstanceIsA(widget, offloadType) {
-		gtkGraphicsOffloadSetBlackBg(widget, false)
-	}
-	for child := gtkWidgetGetFirstChild(widget); child != 0; child = gtkWidgetGetNextSibling(child) {
-		clearGTKGraphicsOffloadBlackBg(child, depth+1)
-	}
-}
-
-// ensureGTKTransparentCSS installs a USER-priority (801) transparent background rule so desktop
-// GTK4 themes like KDE Breeze-GTK cannot paint an opaque window backdrop behind MyGo's alpha surface.
-func ensureGTKTransparentCSS(gdkDisplay uintptr) {
-	gtkTransparentOnce.Do(func() {
-		if gdkDisplay == 0 || gtkCSSProviderNew == nil || gtkCSSProviderLoadFromString == nil || gtkStyleContextAddProviderForDisplay == nil {
-			return
-		}
-		provider := gtkCSSProviderNew()
-		if provider == 0 {
-			return
-		}
-		defer gObjectUnref(provider)
-		gtkCSSProviderLoadFromString(provider, cstr(transparentOverrideCSS))
-		gtkStyleContextAddProviderForDisplay(gdkDisplay, provider, gtkStyleProviderPriorityUser+1)
-	})
-}
-
-func ensureGTKBackdropCSS(gdkDisplay uintptr) bool {
-	gtkBackdropOnce.Do(func() {
-		if gdkDisplay == 0 || gtkCSSProviderNew == nil || gtkCSSProviderLoadFromString == nil || gtkStyleContextAddProviderForDisplay == nil {
-			return
-		}
-		provider := gtkCSSProviderNew()
-		if provider == 0 {
-			return
-		}
-		defer gObjectUnref(provider)
-
-		cssParseErrCB = purego.NewCallback(func(_, _, _, _ uintptr) uintptr {
-			cssParseErrCount.Add(1)
-			return 0
-		})
-		cssParseErrCount.Store(0)
-		gSignalConnectData(provider, cstr("parsing-error"), cssParseErrCB, 0, 0, 0)
-		gtkCSSProviderLoadFromString(provider, cstr(blurStylesheet))
-		if cssParseErrCount.Load() == 0 {
-			gtkStyleContextAddProviderForDisplay(gdkDisplay, provider, gtkStyleProviderPriorityUser)
-			gtkNativeBackdropOK = true
-		}
-	})
-	return gtkNativeBackdropOK
-}
-
-func initWaylandInterfaces() {
-	kbCount, kbMethods := pinMessages(
-		wlMessage{name: cstr("commit"), signature: cstr(""), types: pinTypes(0)},
-		wlMessage{name: cstr("set_region"), signature: cstr("?o"), types: pinTypes(wlRegionIface)},
-		wlMessage{name: cstr("release"), signature: cstr(""), types: pinTypes(0)},
-	)
-	kdeBlurIface = wlInterface{
-		name:        cstr("org_kde_kwin_blur"),
-		version:     1,
-		methodCount: kbCount,
-		methods:     kbMethods,
-	}
-
-	kbmCount, kbmMethods := pinMessages(
-		wlMessage{name: cstr("create"), signature: cstr("no"), types: pinTypes(ifacePtr(&kdeBlurIface), wlSurfaceIface)},
-		wlMessage{name: cstr("unset"), signature: cstr("o"), types: pinTypes(wlSurfaceIface)},
-	)
-	kdeBlurMgrIface = wlInterface{
-		name:        cstr("org_kde_kwin_blur_manager"),
-		version:     1,
-		methodCount: kbmCount,
-		methods:     kbmMethods,
-	}
-
-	kcmCount, kcmMethods := pinMessages(
-		wlMessage{name: cstr("create"), signature: cstr("no"), types: pinTypes(0, wlSurfaceIface)},
-		wlMessage{name: cstr("unset"), signature: cstr("o"), types: pinTypes(wlSurfaceIface)},
-	)
-	kdeContrastMgrIface = wlInterface{
-		name:        cstr("org_kde_kwin_contrast_manager"),
-		version:     1,
-		methodCount: kcmCount,
-		methods:     kcmMethods,
-	}
-
-	ebsCount, ebsMethods := pinMessages(
-		wlMessage{name: cstr("destroy"), signature: cstr(""), types: pinTypes(0)},
-		wlMessage{name: cstr("set_blur_region"), signature: cstr("?o"), types: pinTypes(wlRegionIface)},
-	)
-	extEffectSurfIface = wlInterface{
-		name:        cstr("ext_background_effect_surface_v1"),
-		version:     1,
-		methodCount: ebsCount,
-		methods:     ebsMethods,
-	}
-
-	ebmCount, ebmMethods := pinMessages(
-		wlMessage{name: cstr("destroy"), signature: cstr(""), types: pinTypes(0)},
-		wlMessage{name: cstr("get_background_effect"), signature: cstr("no"), types: pinTypes(ifacePtr(&extEffectSurfIface), wlSurfaceIface)},
-	)
-	ebmEvCount, ebmEvents := pinMessages(
-		wlMessage{name: cstr("capabilities"), signature: cstr("u"), types: pinTypes(0)},
-	)
-	extEffectMgrIface = wlInterface{
-		name:        cstr("ext_background_effect_manager_v1"),
-		version:     1,
-		methodCount: ebmCount,
-		methods:     ebmMethods,
-		eventCount:  ebmEvCount,
-		events:      ebmEvents,
-	}
-
-	registryListener[0] = purego.NewCallback(func(_ uintptr, _ uintptr, name uint32, ifacePtr *byte, version uint32) uintptr {
-		activeScanMu.Lock()
-		st := activeScan
-		activeScanMu.Unlock()
-		if st == nil {
-			return 0
-		}
-		switch goString(ifacePtr) {
-		case "wl_compositor":
-			st.compositorID = name
-			st.compositorVer = min(version, 4)
-		case "org_kde_kwin_blur_manager":
-			st.kdeBlurID = name
-		case "org_kde_kwin_contrast_manager":
-			st.kdeContrastID = name
-		case "ext_background_effect_manager_v1":
-			st.extEffectID = name
-		}
-		return 0
-	})
-	registryListener[1] = purego.NewCallback(func(_ uintptr, _ uintptr, _ uint32) uintptr {
-		return 0
-	})
-}
-
-func ensureWaylandGlobalsLocked(gdkDisplay, wlDisplay uintptr, allowRawExtEffect bool) {
-	if wlInitedDisplay == wlDisplay {
-		return
-	}
-	wlInitedDisplay = wlDisplay
-	wlCompositorObj, kdeBlurMgrObj, kdeContrastMgrObj, extEffectMgrObj = 0, 0, 0, 0
-
-	if gdkWaylandQueryRegistry != nil {
-		hasKDE := gdkWaylandQueryRegistry(gdkDisplay, cstr("org_kde_kwin_blur_manager"))
-		hasExt := allowRawExtEffect && gdkWaylandQueryRegistry(gdkDisplay, cstr("ext_background_effect_manager_v1"))
-		if !hasKDE && !hasExt {
-			return
-		}
-	}
-
-	queue := wlDisplayCreateQueue(wlDisplay)
-	if queue == 0 {
-		return
-	}
-	defer wlEventQueueDestroy(queue)
-
-	wrapper := wlProxyCreateWrapper(wlDisplay)
-	if wrapper == 0 {
-		return
-	}
-	defer wlProxyWrapperDestroy(wrapper)
-	wlProxySetQueue(wrapper, queue)
-
-	var regArgs [1]wlArgument
-	registry := wlProxyMarshalArrayFlags(wrapper, 1, wlRegistryIface, wlProxyGetVersion(wlDisplay), 0, &regArgs[0])
-	if registry == 0 {
-		return
-	}
-	defer wlProxyDestroy(registry)
-
-	scan := &registryScanState{}
-	activeScanMu.Lock()
-	activeScan = scan
-	activeScanMu.Unlock()
-
-	wlProxyAddListener(registry, unsafe.Pointer(&registryListener[0]), 0)
-	wlDisplayRoundtripQueue(wlDisplay, queue)
-
-	activeScanMu.Lock()
-	activeScan = nil
-	activeScanMu.Unlock()
-
-	wlProxySetQueue(registry, 0)
-
-	bindGlobal := func(name uint32, ifaceName *byte, ifaceAddr uintptr, ver uint32) uintptr {
-		if name == 0 {
-			return 0
-		}
-		var args [4]wlArgument
-		args[0].val = uintptr(name)
-		args[1].val = uintptr(unsafe.Pointer(ifaceName))
-		args[2].val = uintptr(ver)
-		args[3].val = 0
-		return wlProxyMarshalArrayFlags(registry, 0, ifaceAddr, ver, 0, &args[0])
-	}
-
-	if scan.kdeBlurID != 0 {
-		kdeBlurMgrObj = bindGlobal(scan.kdeBlurID, kdeBlurMgrIface.name, ifacePtr(&kdeBlurMgrIface), 1)
-	} else if allowRawExtEffect && scan.extEffectID != 0 {
-		if scan.compositorID != 0 {
-			wlCompositorObj = bindGlobal(scan.compositorID, cstr("wl_compositor"), wlCompositorIface, max(1, scan.compositorVer))
-		}
-		extEffectMgrObj = bindGlobal(scan.extEffectID, extEffectMgrIface.name, ifacePtr(&extEffectMgrIface), 1)
-		if extEffectMgrObj != 0 {
-			wlProxyAddListener(extEffectMgrObj, unsafe.Pointer(&registryListener[1]), 0)
-		}
-	}
-	if scan.kdeContrastID != 0 {
-		kdeContrastMgrObj = bindGlobal(scan.kdeContrastID, kdeContrastMgrIface.name, ifacePtr(&kdeContrastMgrIface), 1)
-	}
-}
-
-func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurface uintptr, enabled bool) {
-	nativeBackdrop := ensureGTKBackdropCSS(gdkDisplay)
-	if nativeBackdrop {
-		cls := cstr(blurCSSClassName)
-		if enabled {
-			gtkWidgetAddCSSClass(gtkWin, cls)
-		} else {
-			gtkWidgetRemoveCSSClass(gtkWin, cls)
-		}
-		gtkWidgetQueueDraw(gtkWin)
-	}
-
-	wlStateMu.Lock()
-	defer wlStateMu.Unlock()
-
-	ensureWaylandGlobalsLocked(gdkDisplay, wlDisplay, !nativeBackdrop)
-	if kdeBlurMgrObj == 0 && extEffectMgrObj == 0 {
-		return
-	}
-
-	// Ensure any legacy contrast override on this surface is unset so KWin renders pure natural blur.
-	if kdeContrastMgrObj != 0 {
-		var unsetArgs [1]wlArgument
-		unsetArgs[0].val = wlSurface
-		wlProxyMarshalArrayFlags(kdeContrastMgrObj, 1, 0, 1, 0, &unsetArgs[0])
-	}
-
-	prev, hadPrev := surfaceEffects[gdkSurface]
-	if enabled && hadPrev && prev.wlSurface == wlSurface && (prev.kdeBlur != 0 || prev.extBlur != 0) {
-		return
-	}
-
-	if hadPrev {
-		if prev.kdeBlur != 0 {
-			if kdeBlurMgrObj != 0 && prev.wlSurface == wlSurface {
-				var unsetArgs [1]wlArgument
-				unsetArgs[0].val = wlSurface
-				wlProxyMarshalArrayFlags(kdeBlurMgrObj, 1, 0, 1, 0, &unsetArgs[0])
-			}
-			wlProxyMarshalArrayFlags(prev.kdeBlur, 2, 0, 1, wlMarshalFlagDestroy, nil)
-		}
-		if prev.extBlur != 0 {
-			wlProxyMarshalArrayFlags(prev.extBlur, 0, 0, 1, wlMarshalFlagDestroy, nil)
-		}
-		delete(surfaceEffects, gdkSurface)
-	}
-
-	if !enabled {
-		gtkWidgetQueueDraw(gtkWin)
-		wlDisplayFlush(wlDisplay)
-		return
-	}
-
-	var handle surfaceBlurHandle
-	handle.wlSurface = wlSurface
-
-	if kdeBlurMgrObj != 0 {
-		var createArgs [2]wlArgument
-		createArgs[0].val = 0
-		createArgs[1].val = wlSurface
-		blurObj := wlProxyMarshalArrayFlags(kdeBlurMgrObj, 0, ifacePtr(&kdeBlurIface), 1, 0, &createArgs[0])
-		if blurObj != 0 {
-			var setArgs [1]wlArgument
-			setArgs[0].val = 0
-			wlProxyMarshalArrayFlags(blurObj, 1, 0, 1, 0, &setArgs[0])
-			wlProxyMarshalArrayFlags(blurObj, 0, 0, 1, 0, nil)
-			handle.kdeBlur = blurObj
-		}
-	} else if extEffectMgrObj != 0 && wlCompositorObj != 0 {
-		var regArgs [1]wlArgument
-		region := wlProxyMarshalArrayFlags(wlCompositorObj, 1, wlRegionIface, wlProxyGetVersion(wlCompositorObj), 0, &regArgs[0])
-		if region != 0 {
-			var addArgs [4]wlArgument
-			addArgs[0].val = 0
-			addArgs[1].val = 0
-			addArgs[2].val = 32767
-			addArgs[3].val = 32767
-			wlProxyMarshalArrayFlags(region, 1, 0, wlProxyGetVersion(region), 0, &addArgs[0])
-
-			var createArgs [2]wlArgument
-			createArgs[0].val = 0
-			createArgs[1].val = wlSurface
-			effectObj := wlProxyMarshalArrayFlags(extEffectMgrObj, 1, ifacePtr(&extEffectSurfIface), 1, 0, &createArgs[0])
-			if effectObj != 0 {
-				var setArgs [1]wlArgument
-				setArgs[0].val = region
-				wlProxyMarshalArrayFlags(effectObj, 1, 0, 1, 0, &setArgs[0])
-				handle.extBlur = effectObj
-			}
-			wlProxyMarshalArrayFlags(region, 0, 0, wlProxyGetVersion(region), wlMarshalFlagDestroy, nil)
-		}
-	}
-
-	if handle.kdeBlur != 0 || handle.extBlur != 0 {
-		surfaceEffects[gdkSurface] = handle
-	}
-	gtkWidgetQueueDraw(gtkWin)
-	wlDisplayFlush(wlDisplay)
-}
-
-var (
-	x11AtomMu       sync.Mutex
-	x11CachedDpy    uintptr
-	x11AtomBlur     uintptr
-	x11AtomContrast uintptr
-	x11AtomCardinal uintptr
-
-	blurGenMu sync.Mutex
-	blurGen   = map[*mygo.Window]uint64{}
-)
-
-func applyX11Blur(gdkDisplay, gdkSurface uintptr, enabled bool) {
-	xDpy := gdkX11GetXDisplay(gdkDisplay)
-	xid := gdkX11GetSurfaceXID(gdkSurface)
-	if xDpy == 0 || xid == 0 {
-		return
-	}
-	x11AtomMu.Lock()
-	if x11CachedDpy != xDpy || x11AtomBlur == 0 || x11AtomContrast == 0 || x11AtomCardinal == 0 {
-		x11AtomBlur = xInternAtom(xDpy, cstr("_KDE_NET_WM_BLUR_BEHIND_REGION"), 0)
-		x11AtomContrast = xInternAtom(xDpy, cstr("_KDE_NET_WM_BACKGROUND_CONTRAST_REGION"), 0)
-		x11AtomCardinal = xInternAtom(xDpy, cstr("CARDINAL"), 0)
-		x11CachedDpy = xDpy
-	}
-	atomBlur, atomContrast, atomCardinal := x11AtomBlur, x11AtomContrast, x11AtomCardinal
-	x11AtomMu.Unlock()
-	if atomBlur == 0 || atomCardinal == 0 {
-		return
-	}
-	// Always delete _KDE_NET_WM_BACKGROUND_CONTRAST_REGION so KWin renders pure natural dual-Kawase
-	// Gaussian blur without distorting or washing out dark desktop colors into muddy gray.
-	if atomContrast != 0 {
-		xDeleteProperty(xDpy, xid, atomContrast)
-	}
-	if enabled {
-		// Setting _KDE_NET_WM_BLUR_BEHIND_REGION with nelements = 0 blurs the full window dynamically across resizes.
-		var dummy uintptr
-		xChangeProperty(xDpy, xid, atomBlur, atomCardinal, 32, 0, unsafe.Pointer(&dummy), 0)
-	} else {
-		xDeleteProperty(xDpy, xid, atomBlur)
-	}
-	xFlush(xDpy)
-}
-
-func tryApplyNow(win *mygo.Window, enabled bool) bool {
-	if win == nil || win.IsDestroyed() {
-		return true
-	}
-	gtkWin := win.NativeHandle()
-	if gtkWin == 0 {
-		return false
-	}
-
-	ensureOffloadBlackBgClearedOnce(gtkWin)
-	if gdkDefault := gdkDisplayGetDefault(); gdkDefault != 0 {
-		ensureGTKTransparentCSS(gdkDefault)
-	}
-
-	if gdkDefault := gdkDisplayGetDefault(); gdkDefault != 0 && hasWayland && gTypeCheckInstanceIsA(gdkDefault, gdkWaylandDisplayGetType()) {
-		if ensureGTKBackdropCSS(gdkDefault) {
-			cls := cstr(blurCSSClassName)
-			if enabled {
-				gtkWidgetAddCSSClass(gtkWin, cls)
-			} else {
-				gtkWidgetRemoveCSSClass(gtkWin, cls)
-			}
-			gtkWidgetQueueDraw(gtkWin)
-		}
-	}
-
-	native := gtkWidgetGetNative(gtkWin)
-	if native == 0 {
-		return false
-	}
-	gdkSurface := gtkNativeGetSurface(native)
-	if gdkSurface == 0 || !gdkSurfaceGetMapped(gdkSurface) {
-		return false
-	}
-	gdkDisplay := gdkSurfaceGetDisplay(gdkSurface)
-	if gdkDisplay == 0 {
-		return false
-	}
-	if hasWayland && gTypeCheckInstanceIsA(gdkDisplay, gdkWaylandDisplayGetType()) {
-		wlDisplay := gdkWaylandGetWlDisplay(gdkDisplay)
-		wlSurface := gdkWaylandGetWlSurface(gdkSurface)
-		if wlDisplay != 0 && wlSurface != 0 {
-			applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurface, enabled)
-			return true
-		}
-		return false
-	}
-	if hasX11 && gTypeCheckInstanceIsA(gdkDisplay, gdkX11DisplayGetType()) {
-		applyX11Blur(gdkDisplay, gdkSurface, enabled)
-		gtkWidgetQueueDraw(gtkWin)
-		return true
-	}
-	return true
-}
-
-// ApplyWindowBlur enables or disables OS compositor Gaussian background blur on win.
-// Hidden windows are skipped when called from settings toggles because AttachBlurLifecycle
-// applies blur automatically on OnShow.
-func ApplyWindowBlur(win *mygo.Window, enabled bool, _ string) {
-	applyWindowBlur(win, enabled, false)
-}
-
-func applyWindowBlur(win *mygo.Window, enabled bool, fromShow bool) {
-	if win == nil || win.IsDestroyed() {
-		return
-	}
-	if !fromShow && !win.IsVisible() {
-		return
-	}
-	loadBridge()
-	if !bridgeOK {
-		return
-	}
-	blurGenMu.Lock()
-	blurGen[win]++
-	gen := blurGen[win]
-	blurGenMu.Unlock()
-
-	maxTries := 8
-	if fromShow {
-		maxTries = 15
-	}
-	var attempt func(tries int)
-	attempt = func(tries int) {
-		blurGenMu.Lock()
-		cur := blurGen[win]
-		blurGenMu.Unlock()
-		if cur != gen || win.IsDestroyed() {
-			return
-		}
-		if !fromShow && !win.IsVisible() {
-			return
-		}
-		win.Update(func() {
-			blurGenMu.Lock()
-			stillCurrent := blurGen[win] == gen
-			blurGenMu.Unlock()
-			if !stillCurrent || win.IsDestroyed() {
-				return
-			}
-			if !fromShow && !win.IsVisible() {
-				return
-			}
-			if tryApplyNow(win, enabled) || tries <= 0 {
-				return
-			}
-			time.AfterFunc(40*time.Millisecond, func() { attempt(tries - 1) })
-		})
-	}
-	attempt(maxTries)
-}
-
-// AttachBlurLifecycle automatically applies compositor Gaussian blur and transparent
-// GtkGraphicsOffload configuration whenever win is shown.
-func AttachBlurLifecycle(win *mygo.Window, getState func() (bool, string)) {
-	if win == nil {
-		return
-	}
-	win.OnShow(func() {
-		enabled, _ := getState()
-		applyWindowBlur(win, enabled, true)
-	})
-	if win.IsVisible() {
-		enabled, _ := getState()
-		applyWindowBlur(win, enabled, true)
-	}
 }
