@@ -262,7 +262,7 @@ func TestWaylandCompositorBlurWireProtocol(t *testing.T) {
 			defer func() {
 				wlStateMu.Lock()
 				for k := range surfaceEffects {
-					releaseSurfaceHandleLocked(k)
+					releaseSurfaceHandleLocked(k, false)
 				}
 				resetWaylandGlobalsLocked()
 				wlStateMu.Unlock()
@@ -383,4 +383,53 @@ func TestWaylandCompositorBlurWireProtocol(t *testing.T) {
 			"surface.commit",
 		},
 	)
+}
+
+func TestGDKWaylandDisableExtBgEffectGuard(t *testing.T) {
+	t.Run("sets_when_empty", func(t *testing.T) {
+		t.Setenv("GDK_WAYLAND_DISABLE", "")
+		ensureGDKWaylandDisableExtBgEffect()
+		if got := os.Getenv("GDK_WAYLAND_DISABLE"); got != "ext_background_effect_manager_v1" {
+			t.Fatalf("got %q, want ext_background_effect_manager_v1", got)
+		}
+	})
+
+	t.Run("appends_when_other_tokens_present", func(t *testing.T) {
+		t.Setenv("GDK_WAYLAND_DISABLE", "wp_color_manager_v1")
+		ensureGDKWaylandDisableExtBgEffect()
+		if got := os.Getenv("GDK_WAYLAND_DISABLE"); got != "wp_color_manager_v1,ext_background_effect_manager_v1" {
+			t.Fatalf("got %q, want wp_color_manager_v1,ext_background_effect_manager_v1", got)
+		}
+	})
+
+	t.Run("idempotent_when_present_or_all", func(t *testing.T) {
+		t.Setenv("GDK_WAYLAND_DISABLE", "ext_background_effect_manager_v1")
+		ensureGDKWaylandDisableExtBgEffect()
+		if got := os.Getenv("GDK_WAYLAND_DISABLE"); got != "ext_background_effect_manager_v1" {
+			t.Fatalf("got %q", got)
+		}
+		t.Setenv("GDK_WAYLAND_DISABLE", "all")
+		ensureGDKWaylandDisableExtBgEffect()
+		if got := os.Getenv("GDK_WAYLAND_DISABLE"); got != "all" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("gtk_version_gate", func(t *testing.T) {
+		if !canBindExtBackgroundEffectForVersion(4, 18, "") {
+			t.Fatal("GTK 4.18 should allow binding ext_background_effect_manager_v1")
+		}
+		if !canBindExtBackgroundEffectForVersion(4, 22, "") {
+			t.Fatal("GTK 4.22 should allow binding ext_background_effect_manager_v1")
+		}
+		if canBindExtBackgroundEffectForVersion(4, 23, "") {
+			t.Fatal("GTK 4.23 without GDK_WAYLAND_DISABLE must not double-bind ext_background_effect_manager_v1")
+		}
+		if canBindExtBackgroundEffectForVersion(4, 24, "wp_color_manager_v1") {
+			t.Fatal("GTK 4.24 without ext_background_effect_manager_v1 disabled must not double-bind")
+		}
+		if !canBindExtBackgroundEffectForVersion(4, 24, "ext_background_effect_manager_v1") {
+			t.Fatal("GTK 4.24 with GDK_WAYLAND_DISABLE=ext_background_effect_manager_v1 should allow binding")
+		}
+	})
 }

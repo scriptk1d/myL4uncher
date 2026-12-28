@@ -47,9 +47,38 @@ var virtualOrDisplayOnlyDRMDrivers = map[string]bool{
 // GSK_RENDERER, GDK_DISABLE, and GDK_BACKEND untouched so MyGo's official Linux backend
 // (chooseRenderer + preloadLayerShell + Vulkan DMA-BUF zero-copy compositor) runs unmodified.
 // Only on virtualized VMs without a hardware Vulkan ICD does it select Cairo + disable GL/Vulkan.
+func gdkWaylandDisablesExtBgEffect(envVal string) bool {
+	for _, part := range strings.Split(envVal, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "ext_background_effect_manager_v1" || tok == "all" {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureGDKWaylandDisableExtBgEffect prevents GTK 4.23+ (GNOME/gtk!10145) from
+// binding ext_background_effect_manager_v1 and creating its own empty per-surface
+// ext_background_effect_surface_v1 object before our bridge binds it. Per the
+// ext-background-effect-v1 spec, creating two effect objects for the same wl_surface
+// triggers a fatal background_effect_exists protocol error ("Lost connection to
+// Wayland compositor") on KWin 6.7+ and other compliant compositors.
+func ensureGDKWaylandDisableExtBgEffect() {
+	cur := strings.TrimSpace(os.Getenv("GDK_WAYLAND_DISABLE"))
+	if gdkWaylandDisablesExtBgEffect(cur) {
+		return
+	}
+	if cur == "" {
+		_ = os.Setenv("GDK_WAYLAND_DISABLE", "ext_background_effect_manager_v1")
+		return
+	}
+	_ = os.Setenv("GDK_WAYLAND_DISABLE", cur+",ext_background_effect_manager_v1")
+}
+
 func PrepareLinuxRuntime() {
 	linuxRuntimeOnce.Do(func() {
 		ensureUserDesktopEntry()
+		ensureGDKWaylandDisableExtBgEffect()
 		if os.Getenv("GSK_RENDERER") == "" && os.Getenv("GDK_DISABLE") == "" && os.Getenv("GDK_DEBUG") == "" {
 			if !hasHardwareVulkanCapableGPU() {
 				_ = os.Setenv("GSK_RENDERER", "cairo")
@@ -128,6 +157,8 @@ var (
 	wlClientOnce sync.Once
 	wlClientOK   bool
 
+	gtkGetMajorVersion           func() uint32
+	gtkGetMinorVersion           func() uint32
 	gtkWidgetGetNative           func(widget uintptr) uintptr
 	gtkWidgetGetFirstChild       func(widget uintptr) uintptr
 	gtkWidgetGetNextSibling      func(widget uintptr) uintptr
@@ -348,6 +379,8 @@ func loadBlurBridge() {
 			!tryBind(libGObj, &gSignalConnectData, "g_signal_connect_data") {
 			return
 		}
+		_ = tryBind(libGTK, &gtkGetMajorVersion, "gtk_get_major_version")
+		_ = tryBind(libGTK, &gtkGetMinorVersion, "gtk_get_minor_version")
 		_ = tryBind(libGTK, &gdkSurfaceGetScaleFactor, "gdk_surface_get_scale_factor")
 		_ = tryBind(libGTK, &gtkGraphicsOffloadGetType, "gtk_graphics_offload_get_type")
 		_ = tryBind(libGTK, &gtkGraphicsOffloadSetBlackBg, "gtk_graphics_offload_set_black_background")
@@ -510,20 +543,26 @@ func resetWaylandGlobalsLocked() {
 	wlInitedDisplay = 0
 }
 
+func canBindExtBackgroundEffectForVersion(major, minor uint32, disableEnv string) bool {
+	if major > 4 || (major == 4 && minor >= 23) {
+		return gdkWaylandDisablesExtBgEffect(disableEnv)
+	}
+	return true
+}
+
+func canBindExtBackgroundEffect(gdkDisplay uintptr) bool {
+	if gdkDisplay == 0 || gtkGetMajorVersion == nil || gtkGetMinorVersion == nil {
+		return true
+	}
+	return canBindExtBackgroundEffectForVersion(gtkGetMajorVersion(), gtkGetMinorVersion(), os.Getenv("GDK_WAYLAND_DISABLE"))
+}
+
 func ensureWaylandGlobalsLocked(gdkDisplay, wlDisplay uintptr) {
 	if wlInitedDisplay == wlDisplay {
 		return
 	}
 	resetWaylandGlobalsLocked()
 	wlInitedDisplay = wlDisplay
-
-	if gdkDisplay != 0 && gdkWaylandQueryRegistry != nil {
-		hasKDE := gdkWaylandQueryRegistry(gdkDisplay, cstr("org_kde_kwin_blur_manager"))
-		hasExt := gdkWaylandQueryRegistry(gdkDisplay, cstr("ext_background_effect_manager_v1"))
-		if !hasKDE && !hasExt {
-			return
-		}
-	}
 
 	queue := wlDisplayCreateQueue(wlDisplay)
 	if queue == 0 {
@@ -576,7 +615,7 @@ func ensureWaylandGlobalsLocked(gdkDisplay, wlDisplay uintptr) {
 	}
 	if scan.kdeBlurID != 0 {
 		kdeBlurMgrObj = bindGlobal(scan.kdeBlurID, kdeBlurMgrIface.name, ifacePtr(&kdeBlurMgrIface), 1)
-	} else if scan.extEffectID != 0 {
+	} else if scan.extEffectID != 0 && canBindExtBackgroundEffect(gdkDisplay) {
 		extEffectMgrObj = bindGlobal(scan.extEffectID, extEffectMgrIface.name, ifacePtr(&extEffectMgrIface), 1)
 		if extEffectMgrObj != 0 {
 			wlProxyAddListener(extEffectMgrObj, unsafe.Pointer(&registryListener[1]), 0)
@@ -599,13 +638,13 @@ func clearOffloadBlackBackground(widget uintptr, depth int) {
 	}
 }
 
-func releaseSurfaceHandleLocked(surfaceKey uintptr) {
+func releaseSurfaceHandleLocked(surfaceKey uintptr, surfaceAlive bool) {
 	prev, ok := surfaceEffects[surfaceKey]
 	if !ok {
 		return
 	}
 	if prev.kdeBlur != 0 {
-		if kdeBlurMgrObj != 0 && prev.wlSurface != 0 {
+		if surfaceAlive && kdeBlurMgrObj != 0 && prev.wlSurface != 0 {
 			var unsetArgs [1]wlArgument
 			unsetArgs[0].val = prev.wlSurface
 			wlProxyMarshalArrayFlags(kdeBlurMgrObj, 1, 0, 1, 0, &unsetArgs[0])
@@ -632,7 +671,10 @@ func releaseGtkWindowBlurOnMain(gtkWin uintptr) {
 	}
 	wlStateMu.Lock()
 	prev, had := surfaceEffects[gdkSurface]
-	releaseSurfaceHandleLocked(gdkSurface)
+	// On unmap/destroy, GTK may already have destroyed the underlying wl_surface;
+	// pass surfaceAlive=false so we only invoke the blur object destructors and
+	// never pass a stale wl_surface ID to org_kde_kwin_blur_manager.unset.
+	releaseSurfaceHandleLocked(gdkSurface, false)
 	wlStateMu.Unlock()
 	if had && prev.wlDisplay != 0 {
 		wlDisplayFlush(prev.wlDisplay)
@@ -680,11 +722,11 @@ func applyWaylandBlurLocked(gdkDisplay, wlDisplay, gdkSurface, wlSurface uintptr
 			unsetArgs[0].val = wlSurface
 			wlProxyMarshalArrayFlags(kdeContrastMgrObj, 1, 0, 1, 0, &unsetArgs[0])
 		}
-		releaseSurfaceHandleLocked(surfaceKey)
+		releaseSurfaceHandleLocked(surfaceKey, true)
 	} else {
 		existing, hasExisting := surfaceEffects[surfaceKey]
 		if hasExisting && existing.wlSurface != wlSurface {
-			releaseSurfaceHandleLocked(surfaceKey)
+			releaseSurfaceHandleLocked(surfaceKey, false)
 			hasExisting = false
 		}
 		if !hasExisting && kdeContrastMgrObj != 0 {
@@ -743,9 +785,10 @@ func applyWaylandBlurLocked(gdkDisplay, wlDisplay, gdkSurface, wlSurface uintptr
 	}
 
 	if gdkSurface != 0 && gdkWaylandForceNextCommit != nil {
+		// Let GDK's synchronized frame clock emit wl_surface.commit so we never
+		// race xdg_surface or zwlr_layer_surface_v1 configure/ack_configure state.
 		gdkWaylandForceNextCommit(gdkSurface)
-	}
-	if commitNow {
+	} else if commitNow {
 		canCommit := gdkSurface == 0 ||
 			(gdkSurfaceGetMapped != nil && gdkSurfaceGetWidth != nil &&
 				gdkSurfaceGetMapped(gdkSurface) && gdkSurfaceGetWidth(gdkSurface) > 0)
