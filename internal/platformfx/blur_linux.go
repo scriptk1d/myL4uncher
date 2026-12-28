@@ -4,6 +4,7 @@ package platformfx
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -187,31 +188,37 @@ var (
 	wlSurfaceIface    uintptr
 	wlRegionIface     uintptr
 
-	kdeBlurMgrIface    wlInterface
-	kdeBlurIface       wlInterface
-	extEffectMgrIface  wlInterface
-	extEffectSurfIface wlInterface
+	kdeBlurMgrIface     wlInterface
+	kdeBlurIface        wlInterface
+	kdeContrastMgrIface wlInterface
+	kdeContrastIface    wlInterface
+	extEffectMgrIface   wlInterface
+	extEffectSurfIface  wlInterface
 
 	registryListener [2]uintptr
 
 	wlStateMu       sync.Mutex
 	wlInitedDisplay uintptr
-	wlCompositorObj uintptr
-	kdeBlurMgrObj   uintptr
-	extEffectMgrObj uintptr
-	surfaceEffects  = map[uintptr]surfaceBlurHandle{}
+	wlCompositorObj   uintptr
+	kdeBlurMgrObj     uintptr
+	kdeContrastMgrObj uintptr
+	extEffectMgrObj   uintptr
+	surfaceEffects    = map[uintptr]surfaceBlurHandle{}
 )
 
 type surfaceBlurHandle struct {
-	wlSurface uintptr
-	kdeBlur   uintptr
-	extBlur   uintptr
+	wlSurface   uintptr
+	style       string
+	kdeBlur     uintptr
+	kdeContrast uintptr
+	extBlur     uintptr
 }
 
 type registryScanState struct {
 	compositorID  uint32
 	compositorVer uint32
 	kdeBlurID     uint32
+	kdeContrastID uint32
 	extEffectID   uint32
 }
 
@@ -449,6 +456,32 @@ func initWaylandInterfaces() {
 		methods:     kbmMethods,
 	}
 
+	kcCount, kcMethods := pinMessages(
+		wlMessage{name: cstr("commit"), signature: cstr(""), types: pinTypes(0)},
+		wlMessage{name: cstr("set_region"), signature: cstr("?o"), types: pinTypes(wlRegionIface)},
+		wlMessage{name: cstr("set_contrast"), signature: cstr("f"), types: pinTypes(0)},
+		wlMessage{name: cstr("set_intensity"), signature: cstr("f"), types: pinTypes(0)},
+		wlMessage{name: cstr("set_saturation"), signature: cstr("f"), types: pinTypes(0)},
+		wlMessage{name: cstr("release"), signature: cstr(""), types: pinTypes(0)},
+	)
+	kdeContrastIface = wlInterface{
+		name:        cstr("org_kde_kwin_contrast"),
+		version:     1,
+		methodCount: kcCount,
+		methods:     kcMethods,
+	}
+
+	kcmCount, kcmMethods := pinMessages(
+		wlMessage{name: cstr("create"), signature: cstr("no"), types: pinTypes(ifacePtr(&kdeContrastIface), wlSurfaceIface)},
+		wlMessage{name: cstr("unset"), signature: cstr("o"), types: pinTypes(wlSurfaceIface)},
+	)
+	kdeContrastMgrIface = wlInterface{
+		name:        cstr("org_kde_kwin_contrast_manager"),
+		version:     1,
+		methodCount: kcmCount,
+		methods:     kcmMethods,
+	}
+
 	ebsCount, ebsMethods := pinMessages(
 		wlMessage{name: cstr("destroy"), signature: cstr(""), types: pinTypes(0)},
 		wlMessage{name: cstr("set_blur_region"), signature: cstr("?o"), types: pinTypes(wlRegionIface)},
@@ -489,6 +522,8 @@ func initWaylandInterfaces() {
 			st.compositorVer = min(version, 4)
 		case "org_kde_kwin_blur_manager":
 			st.kdeBlurID = name
+		case "org_kde_kwin_contrast_manager":
+			st.kdeContrastID = name
 		case "ext_background_effect_manager_v1":
 			st.extEffectID = name
 		}
@@ -504,7 +539,7 @@ func ensureWaylandGlobalsLocked(gdkDisplay, wlDisplay uintptr, allowRawExtEffect
 		return
 	}
 	wlInitedDisplay = wlDisplay
-	wlCompositorObj, kdeBlurMgrObj, extEffectMgrObj = 0, 0, 0
+	wlCompositorObj, kdeBlurMgrObj, kdeContrastMgrObj, extEffectMgrObj = 0, 0, 0, 0
 
 	if gdkWaylandQueryRegistry != nil {
 		hasKDE := gdkWaylandQueryRegistry(gdkDisplay, cstr("org_kde_kwin_blur_manager"))
@@ -571,9 +606,12 @@ func ensureWaylandGlobalsLocked(gdkDisplay, wlDisplay uintptr, allowRawExtEffect
 			wlProxyAddListener(extEffectMgrObj, unsafe.Pointer(&registryListener[1]), 0)
 		}
 	}
+	if scan.kdeContrastID != 0 {
+		kdeContrastMgrObj = bindGlobal(scan.kdeContrastID, kdeContrastMgrIface.name, ifacePtr(&kdeContrastMgrIface), 1)
+	}
 }
 
-func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurface uintptr, enabled bool) {
+func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurface uintptr, enabled bool, style string) {
 	nativeBackdrop := ensureGTKBackdropCSS(gdkDisplay)
 	if nativeBackdrop {
 		cls := cstr(blurCSSClassName)
@@ -594,7 +632,7 @@ func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurfac
 	}
 
 	prev, hadPrev := surfaceEffects[gdkSurface]
-	if enabled && hadPrev && prev.wlSurface == wlSurface && (prev.kdeBlur != 0 || prev.extBlur != 0) {
+	if enabled && hadPrev && prev.wlSurface == wlSurface && prev.style == style && (prev.kdeBlur != 0 || prev.extBlur != 0) {
 		return
 	}
 
@@ -606,6 +644,14 @@ func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurfac
 				wlProxyMarshalArrayFlags(kdeBlurMgrObj, 1, 0, 1, 0, &unsetArgs[0])
 			}
 			wlProxyMarshalArrayFlags(prev.kdeBlur, 2, 0, 1, wlMarshalFlagDestroy, nil)
+		}
+		if prev.kdeContrast != 0 {
+			if kdeContrastMgrObj != 0 && prev.wlSurface == wlSurface {
+				var unsetArgs [1]wlArgument
+				unsetArgs[0].val = wlSurface
+				wlProxyMarshalArrayFlags(kdeContrastMgrObj, 1, 0, 1, 0, &unsetArgs[0])
+			}
+			wlProxyMarshalArrayFlags(prev.kdeContrast, 5, 0, 1, wlMarshalFlagDestroy, nil)
 		}
 		if prev.extBlur != 0 {
 			wlProxyMarshalArrayFlags(prev.extBlur, 0, 0, 1, wlMarshalFlagDestroy, nil)
@@ -621,6 +667,7 @@ func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurfac
 
 	var handle surfaceBlurHandle
 	handle.wlSurface = wlSurface
+	handle.style = style
 
 	if kdeBlurMgrObj != 0 {
 		var createArgs [2]wlArgument
@@ -659,52 +706,141 @@ func applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurfac
 		}
 	}
 
-	if handle.kdeBlur != 0 || handle.extBlur != 0 {
+	if kdeContrastMgrObj != 0 {
+		var createArgs [2]wlArgument
+		createArgs[0].val = 0
+		createArgs[1].val = wlSurface
+		contrastObj := wlProxyMarshalArrayFlags(kdeContrastMgrObj, 0, ifacePtr(&kdeContrastIface), 1, 0, &createArgs[0])
+		if contrastObj != 0 {
+			var setReg [1]wlArgument
+			setReg[0].val = 0
+			wlProxyMarshalArrayFlags(contrastObj, 1, 0, 1, 0, &setReg[0])
+			contrast, intensity, saturation := kwinContrastParams(style)
+			var cArg, iArg, sArg [1]wlArgument
+			cArg[0].val = uintptr(int32(math.Round(contrast * 256.0)))
+			iArg[0].val = uintptr(int32(math.Round(intensity * 256.0)))
+			sArg[0].val = uintptr(int32(math.Round(saturation * 256.0)))
+			wlProxyMarshalArrayFlags(contrastObj, 2, 0, 1, 0, &cArg[0])
+			wlProxyMarshalArrayFlags(contrastObj, 3, 0, 1, 0, &iArg[0])
+			wlProxyMarshalArrayFlags(contrastObj, 4, 0, 1, 0, &sArg[0])
+			wlProxyMarshalArrayFlags(contrastObj, 0, 0, 1, 0, nil)
+			handle.kdeContrast = contrastObj
+		}
+	}
+
+	if handle.kdeBlur != 0 || handle.kdeContrast != 0 || handle.extBlur != 0 {
 		surfaceEffects[gdkSurface] = handle
 	}
 	gtkWidgetQueueDraw(gtkWin)
 	wlDisplayFlush(wlDisplay)
 }
 
+func kwinContrastParams(style string) (contrast, intensity, saturation float64) {
+	if style == "liquid-glass" {
+		// Apple Liquid Glass: higher optical clarity, specular brightness, and chroma vibrancy.
+		return 1.28, 1.24, 1.88
+	}
+	// Standard KDE Plasma Breeze frosted glass.
+	return 1.18, 1.15, 1.55
+}
+
 var (
 	x11AtomMu       sync.Mutex
 	x11CachedDpy    uintptr
 	x11AtomBlur     uintptr
+	x11AtomContrast uintptr
 	x11AtomCardinal uintptr
 
 	blurGenMu sync.Mutex
 	blurGen   = map[*mygo.Window]uint64{}
 )
 
-func applyX11Blur(gdkDisplay, gdkSurface uintptr, enabled bool) {
+// kwinContrastMatrixWords computes KWin's ContrastEffect 4x4 colorMatrix (cont * sat * int)
+// packed as 16 Xlib 32-bit property elements (uintptr per element on 64-bit Linux).
+func kwinContrastMatrixWords(contrast, intensity, saturation float64) [16]uintptr {
+	rval := (1.0 - saturation) * 0.2126
+	gval := (1.0 - saturation) * 0.7152
+	bval := (1.0 - saturation) * 0.0722
+	sat := [4][4]float64{
+		{rval + saturation, rval, rval, 0},
+		{gval, gval + saturation, gval, 0},
+		{bval, bval, bval + saturation, 0},
+		{0, 0, 0, 1},
+	}
+	intM := [4][4]float64{
+		{intensity, 0, 0, 0},
+		{0, intensity, 0, 0},
+		{0, 0, intensity, 0},
+		{0, 0, 0, 1},
+	}
+	transl := (1.0 - contrast) / 2.0
+	cont := [4][4]float64{
+		{contrast, 0, 0, 0},
+		{0, contrast, 0, 0},
+		{0, 0, contrast, 0},
+		{transl, transl, transl, 1},
+	}
+	mul := func(a, b [4][4]float64) [4][4]float64 {
+		var out [4][4]float64
+		for r := 0; r < 4; r++ {
+			for c := 0; c < 4; c++ {
+				for k := 0; k < 4; k++ {
+					out[r][c] += a[r][k] * b[k][c]
+				}
+			}
+		}
+		return out
+	}
+	m := mul(mul(cont, sat), intM)
+	var words [16]uintptr
+	for r := 0; r < 4; r++ {
+		for c := 0; c < 4; c++ {
+			words[r*4+c] = uintptr(math.Float32bits(float32(m[r][c])))
+		}
+	}
+	return words
+}
+
+func applyX11Blur(gdkDisplay, gdkSurface uintptr, enabled bool, style string) {
 	xDpy := gdkX11GetXDisplay(gdkDisplay)
 	xid := gdkX11GetSurfaceXID(gdkSurface)
 	if xDpy == 0 || xid == 0 {
 		return
 	}
 	x11AtomMu.Lock()
-	if x11CachedDpy != xDpy || x11AtomBlur == 0 || x11AtomCardinal == 0 {
+	if x11CachedDpy != xDpy || x11AtomBlur == 0 || x11AtomContrast == 0 || x11AtomCardinal == 0 {
 		x11AtomBlur = xInternAtom(xDpy, cstr("_KDE_NET_WM_BLUR_BEHIND_REGION"), 0)
+		x11AtomContrast = xInternAtom(xDpy, cstr("_KDE_NET_WM_BACKGROUND_CONTRAST_REGION"), 0)
 		x11AtomCardinal = xInternAtom(xDpy, cstr("CARDINAL"), 0)
 		x11CachedDpy = xDpy
 	}
-	atomBlur, atomCardinal := x11AtomBlur, x11AtomCardinal
+	atomBlur, atomContrast, atomCardinal := x11AtomBlur, x11AtomContrast, x11AtomCardinal
 	x11AtomMu.Unlock()
 	if atomBlur == 0 || atomCardinal == 0 {
 		return
 	}
 	if enabled {
 		// In KWin's BlurEffect & KF6WindowSystemX11Plugin, setting _KDE_NET_WM_BLUR_BEHIND_REGION
-		// with 0 cardinals (nelements = 0) blurs the ENTIRE window dynamically across resizes!
-		var dummy uint32
+		// with 0 cardinals (nelements = 0) blurs the ENTIRE window dynamically across resizes.
+		var dummy uintptr
 		xChangeProperty(xDpy, xid, atomBlur, atomCardinal, 32, 0, unsafe.Pointer(&dummy), 0)
+		// Pair with KWin's BackgroundContrastEffect (empty region + 16-float colorMatrix)
+		// for crisp, vibrant Plasma-grade frosted glass rather than a flat muddy blur.
+		if atomContrast != 0 {
+			cVal, iVal, sVal := kwinContrastParams(style)
+			words := kwinContrastMatrixWords(cVal, iVal, sVal)
+			xChangeProperty(xDpy, xid, atomContrast, atomContrast, 32, 0, unsafe.Pointer(&words[0]), 16)
+		}
 	} else {
 		xDeleteProperty(xDpy, xid, atomBlur)
+		if atomContrast != 0 {
+			xDeleteProperty(xDpy, xid, atomContrast)
+		}
 	}
 	xFlush(xDpy)
 }
 
-func tryApplyNow(win *mygo.Window, enabled bool) bool {
+func tryApplyNow(win *mygo.Window, enabled bool, style string) bool {
 	if win == nil || win.IsDestroyed() {
 		return true
 	}
@@ -748,13 +884,13 @@ func tryApplyNow(win *mygo.Window, enabled bool) bool {
 		wlDisplay := gdkWaylandGetWlDisplay(gdkDisplay)
 		wlSurface := gdkWaylandGetWlSurface(gdkSurface)
 		if wlDisplay != 0 && wlSurface != 0 {
-			applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurface, enabled)
+			applyWaylandSurfaceBlur(gtkWin, gdkDisplay, wlDisplay, gdkSurface, wlSurface, enabled, style)
 			return true
 		}
 		return false
 	}
 	if hasX11 && gTypeCheckInstanceIsA(gdkDisplay, gdkX11DisplayGetType()) {
-		applyX11Blur(gdkDisplay, gdkSurface, enabled)
+		applyX11Blur(gdkDisplay, gdkSurface, enabled, style)
 		gtkWidgetQueueDraw(gtkWin)
 		return true
 	}
@@ -764,11 +900,11 @@ func tryApplyNow(win *mygo.Window, enabled bool) bool {
 // ApplyWindowBlur enables or disables OS compositor Gaussian background blur on win
 // and clears any opaque toolkit subsurface backdrop. Hidden windows are skipped when called
 // from settings toggles because AttachBlurLifecycle applies blur automatically on OnShow.
-func ApplyWindowBlur(win *mygo.Window, enabled bool) {
-	applyWindowBlur(win, enabled, false)
+func ApplyWindowBlur(win *mygo.Window, enabled bool, style string) {
+	applyWindowBlur(win, enabled, style, false)
 }
 
-func applyWindowBlur(win *mygo.Window, enabled bool, fromShow bool) {
+func applyWindowBlur(win *mygo.Window, enabled bool, style string, fromShow bool) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
@@ -809,7 +945,7 @@ func applyWindowBlur(win *mygo.Window, enabled bool, fromShow bool) {
 			if !fromShow && !win.IsVisible() {
 				return
 			}
-			if tryApplyNow(win, enabled) || tries <= 0 {
+			if tryApplyNow(win, enabled, style) || tries <= 0 {
 				return
 			}
 			time.AfterFunc(40*time.Millisecond, func() { attempt(tries - 1) })
@@ -820,14 +956,16 @@ func applyWindowBlur(win *mygo.Window, enabled bool, fromShow bool) {
 
 // AttachBlurLifecycle automatically applies compositor Gaussian blur and transparent
 // GtkGraphicsOffload configuration whenever win is shown.
-func AttachBlurLifecycle(win *mygo.Window, isEnabled func() bool) {
+func AttachBlurLifecycle(win *mygo.Window, getState func() (bool, string)) {
 	if win == nil {
 		return
 	}
 	win.OnShow(func() {
-		applyWindowBlur(win, isEnabled(), true)
+		enabled, style := getState()
+		applyWindowBlur(win, enabled, style, true)
 	})
 	if win.IsVisible() {
-		applyWindowBlur(win, isEnabled(), true)
+		enabled, style := getState()
+		applyWindowBlur(win, enabled, style, true)
 	}
 }

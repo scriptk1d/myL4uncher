@@ -55,8 +55,9 @@ type SettingsController struct {
 	themeMode     *ui.Signal[string]  // "system" | "light" | "dark" | "scheme"
 	themeScheme   *ui.Signal[string]  // nothing/theme built-in scheme name
 	zoomPct       *ui.Signal[string]  // "80" .. "150"
-	opacityPct    *ui.Signal[float64] // 20 .. 100
+	opacityPct    *ui.Signal[float64] // 10 .. 100
 	gaussianBlur  *ui.Signal[bool]
+	blurStyle     *ui.Signal[string] // "frosted" | "liquid-glass"
 	blurChildren  *ui.Signal[bool]
 	posMode       *ui.Signal[string]  // "top-center" | "center" | "cursor" | "custom"
 	posOffsetYPct *ui.Signal[float64] // 5 .. 75
@@ -156,6 +157,7 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		zoomPct:        ui.NewSignal(strconv.Itoa(cfg.UIZoomPct)),
 		opacityPct:     ui.NewSignal(math.Round(cfg.WindowOpacity * 100)),
 		gaussianBlur:   ui.NewSignal(cfg.GaussianBlur),
+		blurStyle:      ui.NewSignal(cfg.BlurStyle),
 		blurChildren:   ui.NewSignal(cfg.BlurChildWindows),
 		posMode:        ui.NewSignal(cfg.PanelPositionMode),
 		posOffsetYPct:  ui.NewSignal(float64(cfg.PanelOffsetYPct)),
@@ -334,7 +336,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 	})
 
 	watchChange(sc.opacityPct.Get, func(pct, _ float64) {
-		op := max(0.20, min(1.0, pct/100.0))
+		op := max(0.10, min(1.0, pct/100.0))
 		uikit.OpacitySignal.Set(op)
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.WindowOpacity = op })
 	})
@@ -342,6 +344,30 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 	watchChange(sc.gaussianBlur.Get, func(val, _ bool) {
 		uikit.GaussianBlurSignal.Set(val)
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.GaussianBlur = val })
+	})
+
+	watchChange(sc.blurStyle.Get, func(style, _ string) {
+		if style == "" {
+			return
+		}
+		uikit.BlurStyleSignal.Set(style)
+		if style == store.BlurStyleLiquidGlass {
+			if !sc.gaussianBlur.Peek() {
+				sc.gaussianBlur.Set(true)
+			}
+			if sc.opacityPct.Peek() >= 99 {
+				sc.opacityPct.Set(62)
+			}
+		}
+		_ = sc.cfgStore.Update(func(cfg *store.Config) {
+			cfg.BlurStyle = style
+			if style == store.BlurStyleLiquidGlass {
+				cfg.GaussianBlur = true
+				if cfg.WindowOpacity >= 0.99 {
+					cfg.WindowOpacity = 0.62
+				}
+			}
+		})
 	})
 
 	watchChange(sc.blurChildren.Get, func(val, _ bool) {
@@ -506,11 +532,11 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(i18n.TFunc("窗口背景不透明度（透明效果）", "Window Background Opacity")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Opacity", i18n.TFunc(
-					"拖动滑块实时调节主搜索框与悬浮面板的透光度 (20% - 100%)，配合桌面合成器高斯模糊呈现毛玻璃。",
-					"Drag slider to adjust background translucency (20% - 100%) in real time over desktop Gaussian blur.",
+					"拖动滑块实时调节主搜索框与悬浮面板的透光度 (10% - 100%)，配合桌面合成器高斯模糊呈现毛玻璃。",
+					"Drag slider to adjust background translucency (10% - 100%) in real time over desktop Gaussian blur.",
 				))
 			})
-			ui.Slider(sc.opacityPct, 20, 100).Label("Window Opacity").Style(s.Width(180))
+			ui.Slider(sc.opacityPct, 10, 100).Label("Window Opacity").Style(s.Width(180))
 			ui.Text(func() string {
 				return fmt.Sprintf("%.0f%%", sc.opacityPct.Get())
 			}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
@@ -526,6 +552,27 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 				))
 			})
 			uikit.ToggleSwitch(sc.gaussianBlur, "Gaussian Blur", "", nil)
+		})
+
+		// Glass Blur Style Selector (Frosted Glass vs Apple Liquid Glass)
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(i18n.TFunc("玻璃质感风格", "Glass Material Style")).Style(s.FontSize(12.5))
+				uikit.InfoHelpPopover("Glass Style", i18n.TFunc(
+					"「标准毛玻璃」柔和均衡；「苹果液态玻璃」模拟 Apple Liquid Glass，采用高透亮折射、高光玻璃边框与自适应高对比度字体配色。",
+					"Frosted Glass offers balanced translucency; Apple Liquid Glass simulates crystal-clear refraction with specular glass rims and adaptive high-contrast text.",
+				))
+			})
+			ui.Dynamic(func() {
+				zh := i18n.IsZH()
+				cur := sc.blurStyle.Get()
+				lblFrosted, lblLiquid := "Frosted Glass", "Apple Liquid Glass"
+				if zh {
+					lblFrosted, lblLiquid = "标准毛玻璃", "苹果液态玻璃"
+				}
+				uikit.ChipButton(lblFrosted, lblFrosted, cur != store.BlurStyleLiquidGlass, func() { sc.blurStyle.Set(store.BlurStyleFrosted) })
+				uikit.ChipButton(lblLiquid, lblLiquid, cur == store.BlurStyleLiquidGlass, func() { sc.blurStyle.Set(store.BlurStyleLiquidGlass) })
+			})
 		})
 
 		// Sync Child Windows Switch

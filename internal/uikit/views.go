@@ -17,6 +17,7 @@ import (
 var (
 	OpacitySignal          = ui.NewSignal(0.82)
 	GaussianBlurSignal     = ui.NewSignal(true)
+	BlurStyleSignal        = ui.NewSignal("frosted") // "frosted" | "liquid-glass"
 	BlurChildWindowsSignal = ui.NewSignal(true)
 	ThemeModeSignal        = ui.NewSignal("system")           // "system", "light", "dark", "scheme"
 	ThemeSchemeSignal      = ui.NewSignal("Catppuccin Mocha") // nothing/theme scheme name
@@ -173,7 +174,8 @@ func ApplyRootSurface(c *ui.Context, isFramelessPanel bool, isChildWindow bool) 
 		opacity := float32(OpacitySignal.Get())
 		useChild := BlurChildWindowsSignal.Get()
 		hasNativeMat := vibrant.Get()
-		_ = GaussianBlurSignal.Get()
+		blurOn := GaussianBlurSignal.Get()
+		blurStyle := BlurStyleSignal.Get()
 
 		effScheme := ResolveEffectiveScheme(mode, scheme, sysDark)
 		th, pal := theme.DeriveUIThemeByName(effScheme)
@@ -185,16 +187,65 @@ func ApplyRootSurface(c *ui.Context, isFramelessPanel bool, isChildWindow bool) 
 		// Enforce strict 0px sharp corners across every widget, popup, dropdown, and input.
 		th.Radius = 0
 
+		glassActive := (blurOn || hasNativeMat) && (!isChildWindow || useChild)
 		effAlpha := opacity
 		if isChildWindow && !useChild {
 			effAlpha = 1.0
-		} else if hasNativeMat && effAlpha < 0.99 {
-			effAlpha = max(0.10, effAlpha*0.72)
 		}
 
 		if effAlpha < 0.999 {
-			th.Background = th.Background.SRGB().Alpha(effAlpha)
-			th.Surface = th.Surface.SRGB().Alpha(min(1.0, max(0.14, effAlpha*0.92)))
+			isDark := pal == nil || pal.IsDark()
+			if glassActive && blurStyle == "liquid-glass" {
+				// Simulated Apple Liquid Glass: ultra-clear crystal backdrop, luminous glass
+				// capsules, bright specular edge rims, and high-contrast adaptive typography.
+				if isDark {
+					bgAlpha := max(0.06, min(0.56, effAlpha*0.44))
+					th.Background = s.RGBA(18, 22, 34, bgAlpha)
+					th.Surface = s.RGBA(255, 255, 255, min(0.22, max(0.07, bgAlpha*0.46)))
+					th.SurfaceHover = s.RGBA(255, 255, 255, min(0.32, max(0.14, bgAlpha*0.72)))
+					th.SurfacePressed = s.RGBA(255, 255, 255, min(0.40, max(0.20, bgAlpha*0.88)))
+					th.Border = s.RGBA(255, 255, 255, 0.24)
+					th.BorderStrong = s.RGBA(255, 255, 255, 0.44)
+					th.Text = s.RGBA(250, 252, 255, 0.98)
+					th.TextMuted = s.RGBA(224, 234, 248, 0.80)
+					th.Inverse = s.RGBA(246, 250, 255, 0.94)
+					th.InverseText = s.RGBA(12, 16, 26, 0.98)
+					th.Scrollbar = s.RGBA(255, 255, 255, 0.36)
+				} else {
+					bgAlpha := max(0.10, min(0.66, effAlpha*0.50))
+					th.Background = s.RGBA(246, 250, 255, bgAlpha)
+					th.Surface = s.RGBA(255, 255, 255, min(0.56, max(0.26, bgAlpha*0.85)))
+					th.SurfaceHover = s.RGBA(255, 255, 255, min(0.74, max(0.38, bgAlpha*1.08)))
+					th.SurfacePressed = s.RGBA(255, 255, 255, min(0.84, max(0.48, bgAlpha*1.20)))
+					th.Border = s.RGBA(15, 23, 42, 0.16)
+					th.BorderStrong = s.RGBA(15, 23, 42, 0.28)
+					th.Text = s.RGBA(11, 15, 26, 0.96)
+					th.TextMuted = s.RGBA(36, 46, 66, 0.82)
+					th.Inverse = s.RGBA(16, 22, 34, 0.92)
+					th.InverseText = s.RGBA(248, 250, 255, 0.98)
+					th.Scrollbar = s.RGBA(15, 23, 42, 0.30)
+				}
+			} else if glassActive {
+				// Standard frosted-glass layering: keep the root backdrop luminous and make stacked
+				// surfaces (cards, sidebar, chips) delicate translucent overlays so OS
+				// Gaussian blur + KWin BackgroundContrast shine through cleanly.
+				bgAlpha := max(0.08, effAlpha*0.72)
+				th.Background = th.Background.SRGB().Alpha(bgAlpha)
+				th.Surface = th.Surface.SRGB().Alpha(min(0.60, max(0.06, bgAlpha*0.42)))
+				th.SurfaceHover = th.SurfaceHover.SRGB().Alpha(min(0.74, max(0.12, bgAlpha*0.65)))
+				th.SurfacePressed = th.SurfacePressed.SRGB().Alpha(min(0.82, max(0.18, bgAlpha*0.78)))
+				if isDark {
+					th.Border = s.RGBA(255, 255, 255, 0.14)
+					th.BorderStrong = s.RGBA(255, 255, 255, 0.24)
+				} else {
+					th.Border = s.RGBA(15, 23, 42, 0.14)
+					th.BorderStrong = s.RGBA(15, 23, 42, 0.24)
+				}
+			} else {
+				th.Background = th.Background.SRGB().Alpha(effAlpha)
+				th.Surface = th.Surface.SRGB().Alpha(min(0.88, max(0.10, effAlpha*0.65)))
+				th.SurfaceHover = th.SurfaceHover.SRGB().Alpha(min(0.92, max(0.16, effAlpha*0.80)))
+			}
 		}
 		c.SetTheme(th)
 	})

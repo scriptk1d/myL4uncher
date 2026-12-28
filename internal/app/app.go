@@ -63,6 +63,7 @@ type Application struct {
 	lastLang          string
 	lastZoomPct       int
 	lastGaussianBlur  bool
+	lastBlurStyle     string
 	lastBlurChildren  bool
 	lastOpacity       float64
 	lastPanelLogicalH int
@@ -96,6 +97,7 @@ func New() *Application {
 	i18n.Set(cfg.Language)
 	uikit.OpacitySignal.Set(cfg.WindowOpacity)
 	uikit.GaussianBlurSignal.Set(cfg.GaussianBlur)
+	uikit.BlurStyleSignal.Set(cfg.BlurStyle)
 	uikit.BlurChildWindowsSignal.Set(cfg.BlurChildWindows)
 	uikit.ThemeModeSignal.Set(cfg.ThemeMode)
 	uikit.ThemeSchemeSignal.Set(cfg.ThemeScheme)
@@ -117,6 +119,7 @@ func New() *Application {
 		lastLang:          cfg.Language,
 		lastZoomPct:       cfg.UIZoomPct,
 		lastGaussianBlur:  cfg.GaussianBlur,
+		lastBlurStyle:     cfg.BlurStyle,
 		lastBlurChildren:  cfg.BlurChildWindows,
 		lastOpacity:       cfg.WindowOpacity,
 		lastPanelLogicalH: launcherui.PanelCompactHeight,
@@ -200,10 +203,7 @@ func (a *Application) Ready() {
 		},
 	})
 
-	vibrancy := mygo.VibrancyNone
-	if cfg.GaussianBlur {
-		vibrancy = mygo.VibrancyAcrylic
-	}
+	vibrancy := vibrancyForStyle(cfg.GaussianBlur, cfg.BlurStyle)
 
 	// Zero CornerRadius (100% sharp square corners) + Transparent alpha surface
 	a.panelWin = mygo.NewWindow(mygo.WindowOptions{
@@ -220,8 +220,9 @@ func (a *Application) Ready() {
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.panelCtrl.View),
 	})
-	platformfx.AttachBlurLifecycle(a.panelWin, func() bool {
-		return a.cfgStore.Get().GaussianBlur
+	platformfx.AttachBlurLifecycle(a.panelWin, func() (bool, string) {
+		c := a.cfgStore.Get()
+		return c.GaussianBlur, c.BlurStyle
 	})
 	a.panelWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
@@ -314,8 +315,9 @@ func (a *Application) Ready() {
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.superCtrl.View),
 	})
-	platformfx.AttachBlurLifecycle(a.superWin, func() bool {
-		return a.cfgStore.Get().GaussianBlur
+	platformfx.AttachBlurLifecycle(a.superWin, func() (bool, string) {
+		c := a.cfgStore.Get()
+		return c.GaussianBlur, c.BlurStyle
 	})
 	a.superWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
@@ -342,6 +344,16 @@ func (a *Application) Ready() {
 	if !cfg.SilentStartup && !mygo.App.WasOpenedAtLogin() {
 		a.ShowMain()
 	}
+}
+
+func vibrancyForStyle(enabled bool, style string) mygo.Vibrancy {
+	if !enabled {
+		return mygo.VibrancyNone
+	}
+	if style == store.BlurStyleLiquidGlass && runtime.GOOS == "darwin" {
+		return mygo.VibrancyGlassClear
+	}
+	return mygo.VibrancyAcrylic
 }
 
 func (a *Application) scaleDIP(logical int) int {
@@ -411,11 +423,12 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 	}
 	zoomChanged := updated.UIZoomPct != prevZoom
 	opacityCrossed := (a.lastOpacity >= 0.999) != (updated.WindowOpacity >= 0.999)
-	blurChanged := updated.GaussianBlur != a.lastGaussianBlur || updated.BlurChildWindows != a.lastBlurChildren || opacityCrossed
+	blurChanged := updated.GaussianBlur != a.lastGaussianBlur || updated.BlurStyle != a.lastBlurStyle || updated.BlurChildWindows != a.lastBlurChildren || opacityCrossed
 	langChanged := updated.Language != a.lastLang
 
 	a.lastZoomPct = updated.UIZoomPct
 	a.lastGaussianBlur = updated.GaussianBlur
+	a.lastBlurStyle = updated.BlurStyle
 	a.lastBlurChildren = updated.BlurChildWindows
 	a.lastOpacity = updated.WindowOpacity
 	if langChanged {
@@ -431,6 +444,9 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		}
 		if uikit.GaussianBlurSignal.Peek() != updated.GaussianBlur {
 			uikit.GaussianBlurSignal.Set(updated.GaussianBlur)
+		}
+		if uikit.BlurStyleSignal.Peek() != updated.BlurStyle {
+			uikit.BlurStyleSignal.Set(updated.BlurStyle)
 		}
 		if uikit.BlurChildWindowsSignal.Peek() != updated.BlurChildWindows {
 			uikit.BlurChildWindowsSignal.Set(updated.BlurChildWindows)
@@ -470,15 +486,15 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		}
 
 		if blurChanged {
-			platformfx.ApplyWindowBlur(a.panelWin, updated.GaussianBlur)
-			platformfx.ApplyWindowBlur(a.superWin, updated.GaussianBlur)
+			platformfx.ApplyWindowBlur(a.panelWin, updated.GaussianBlur, updated.BlurStyle)
+			platformfx.ApplyWindowBlur(a.superWin, updated.GaussianBlur, updated.BlurStyle)
 			childBlur := updated.GaussianBlur && updated.BlurChildWindows
 			if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
-				platformfx.ApplyWindowBlur(a.settingsWin, childBlur)
+				platformfx.ApplyWindowBlur(a.settingsWin, childBlur, updated.BlurStyle)
 			}
 			for _, dw := range a.detachedWins {
 				if dw != nil && !dw.IsDestroyed() {
-					platformfx.ApplyWindowBlur(dw, childBlur)
+					platformfx.ApplyWindowBlur(dw, childBlur, updated.BlurStyle)
 				}
 			}
 		}
@@ -687,10 +703,7 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		return nil
 	}
 	cfg := a.cfgStore.Get()
-	vibrancy := mygo.VibrancyNone
-	if cfg.GaussianBlur && cfg.BlurChildWindows {
-		vibrancy = mygo.VibrancyAcrylic
-	}
+	vibrancy := vibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
 
 	var win *mygo.Window
 	closeWin := func() {
@@ -726,9 +739,9 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		Content:      ui.View(host.View),
 	})
 	a.detachedWins = append(a.detachedWins, win)
-	platformfx.AttachBlurLifecycle(win, func() bool {
+	platformfx.AttachBlurLifecycle(win, func() (bool, string) {
 		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.BlurChildWindows
+		return c.GaussianBlur && c.BlurChildWindows, c.BlurStyle
 	})
 	win.OnClosed(func() {
 		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *mygo.Window) bool { return w == win })
@@ -748,10 +761,7 @@ func (a *Application) OpenSettings() {
 	}
 
 	cfg := a.cfgStore.Get()
-	vibrancy := mygo.VibrancyNone
-	if cfg.GaussianBlur && cfg.BlurChildWindows {
-		vibrancy = mygo.VibrancyAcrylic
-	}
+	vibrancy := vibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows, cfg.BlurStyle)
 
 	ctrl := launcherui.NewSettingsController(a.cfgStore, a.registry, launcherui.SettingsHooks{
 		ApplyTheme: applyThemeMode,
@@ -807,9 +817,9 @@ func (a *Application) OpenSettings() {
 		Page:         components.BuildWindowPageOptions(false),
 		Content:      ui.View(ctrl.View),
 	})
-	platformfx.AttachBlurLifecycle(a.settingsWin, func() bool {
+	platformfx.AttachBlurLifecycle(a.settingsWin, func() (bool, string) {
 		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.BlurChildWindows
+		return c.GaussianBlur && c.BlurChildWindows, c.BlurStyle
 	})
 	a.settingsWin.OnClosed(func() {
 		a.settingsWin = nil

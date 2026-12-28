@@ -22,6 +22,9 @@ const (
 	PositionCenter    = "center"
 	PositionCursor    = "cursor"
 	PositionCustom    = "custom"
+
+	BlurStyleFrosted     = "frosted"
+	BlurStyleLiquidGlass = "liquid-glass"
 )
 
 // Config holds all user-customizable launcher settings.
@@ -32,7 +35,8 @@ type Config struct {
 	ThemeScheme            string              `json:"theme_scheme"` // nothing/theme built-in scheme name (e.g. "Catppuccin Mocha")
 	UIZoomPct              int                 `json:"ui_zoom_pct"`  // 50 .. 250
 	GaussianBlur           bool                `json:"gaussian_blur"`
-	WindowOpacity          float64             `json:"window_opacity"` // 0.20 .. 1.00
+	BlurStyle              string              `json:"blur_style"` // "frosted" | "liquid-glass"
+	WindowOpacity          float64             `json:"window_opacity"` // 0.10 .. 1.00
 	BlurChildWindows       bool                `json:"blur_child_windows"`
 	SilentStartup          bool                `json:"silent_startup"`
 	HideOnBlur             bool                `json:"hide_on_blur"`
@@ -77,6 +81,7 @@ func DefaultConfig() Config {
 		ThemeScheme:            "Catppuccin Mocha",
 		UIZoomPct:              100,
 		GaussianBlur:           true,
+		BlurStyle:              BlurStyleFrosted,
 		WindowOpacity:          0.78,
 		BlurChildWindows:       true,
 		SilentStartup:          false, // Show collapsed 56px single-line search bar on startup by default
@@ -177,11 +182,14 @@ func normalizeConfig(c *Config) {
 			c.UIZoomPct = 250
 		}
 	}
-	if c.WindowOpacity < 0.20 || c.WindowOpacity > 1.0 {
+	if c.BlurStyle != BlurStyleFrosted && c.BlurStyle != BlurStyleLiquidGlass {
+		c.BlurStyle = BlurStyleFrosted
+	}
+	if c.WindowOpacity < 0.10 || c.WindowOpacity > 1.0 {
 		if c.WindowOpacity <= 0 {
 			c.WindowOpacity = 0.82
-		} else if c.WindowOpacity < 0.20 {
-			c.WindowOpacity = 0.20
+		} else if c.WindowOpacity < 0.10 {
+			c.WindowOpacity = 0.10
 		} else {
 			c.WindowOpacity = 1.0
 		}
