@@ -64,6 +64,7 @@ type Application struct {
 	lastZoomPct       int
 	lastGaussianBlur  bool
 	lastBlurChildren  bool
+	lastOpacity       float64
 	lastPanelLogicalH int
 
 	appCountSig   *ui.Signal[int]
@@ -117,6 +118,7 @@ func New() *Application {
 		lastZoomPct:       cfg.UIZoomPct,
 		lastGaussianBlur:  cfg.GaussianBlur,
 		lastBlurChildren:  cfg.BlurChildWindows,
+		lastOpacity:       cfg.WindowOpacity,
 		lastPanelLogicalH: launcherui.PanelCompactHeight,
 		appCountSig:       ui.NewSignal(0),
 		portalNoteSig:     ui.NewSignal(""),
@@ -408,12 +410,14 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		prevZoom = 100
 	}
 	zoomChanged := updated.UIZoomPct != prevZoom
-	blurChanged := updated.GaussianBlur != a.lastGaussianBlur || updated.BlurChildWindows != a.lastBlurChildren
+	opacityCrossed := (a.lastOpacity >= 0.999) != (updated.WindowOpacity >= 0.999)
+	blurChanged := updated.GaussianBlur != a.lastGaussianBlur || updated.BlurChildWindows != a.lastBlurChildren || opacityCrossed
 	langChanged := updated.Language != a.lastLang
 
 	a.lastZoomPct = updated.UIZoomPct
 	a.lastGaussianBlur = updated.GaussianBlur
 	a.lastBlurChildren = updated.BlurChildWindows
+	a.lastOpacity = updated.WindowOpacity
 	if langChanged {
 		a.lastLang = updated.Language
 	}
@@ -710,6 +714,7 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:        "myL4uncher — " + sess.Title(),
 		StateKey:     "detached:" + sess.FeatureCode(),
+		Hidden:       true,
 		Transparent:  true,
 		Vibrancy:     vibrancy,
 		CornerRadius: 0,
@@ -791,6 +796,7 @@ func (a *Application) OpenSettings() {
 	a.settingsWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:        "myL4uncher Settings",
 		StateKey:     "settings",
+		Hidden:       true,
 		Transparent:  true,
 		Vibrancy:     vibrancy,
 		CornerRadius: 0,

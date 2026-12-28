@@ -118,6 +118,7 @@ const (
 	gtkGraphicsOffloadDisabled   = 1
 	blurCSSClassName             = "myl4uncher-blur"
 	blurStylesheet               = "window.myl4uncher-blur { backdrop-filter: blur(24px); }"
+	transparentOverrideCSS       = "window.mygo-transparent, window.mygo-transparent.background, window.mygo-transparent.csd, window.mygo-transparent.ssd, window.mygo-transparent > contents, window.mygo-transparent > box { background: none; background-color: transparent; background-image: none; box-shadow: none; }"
 )
 
 var (
@@ -145,6 +146,7 @@ var (
 	gSignalConnectData                   func(inst uintptr, sig *byte, cb, data, destroy uintptr, flags int32) uint64
 	gObjectUnref                         func(obj uintptr)
 
+	gtkTransparentOnce  sync.Once
 	gtkBackdropOnce     sync.Once
 	gtkNativeBackdropOK bool
 	cssParseErrCount    atomic.Int32
@@ -373,10 +375,28 @@ func clearGTKGraphicsOffloadOpaqueBackdrop(widget uintptr, depth int) {
 		if gtkGraphicsOffloadSetEnabled != nil {
 			gtkGraphicsOffloadSetEnabled(widget, gtkGraphicsOffloadDisabled)
 		}
+		gtkWidgetQueueDraw(widget)
 	}
 	for child := gtkWidgetGetFirstChild(widget); child != 0; child = gtkWidgetGetNextSibling(child) {
 		clearGTKGraphicsOffloadOpaqueBackdrop(child, depth+1)
 	}
+}
+
+// ensureGTKTransparentCSS installs a USER-priority (800) transparent background rule so desktop
+// GTK4 themes like KDE Breeze-GTK cannot paint an opaque window backdrop behind MyGo's alpha surface.
+func ensureGTKTransparentCSS(gdkDisplay uintptr) {
+	gtkTransparentOnce.Do(func() {
+		if gdkDisplay == 0 || gtkCSSProviderNew == nil || gtkCSSProviderLoadFromString == nil || gtkStyleContextAddProviderForDisplay == nil {
+			return
+		}
+		provider := gtkCSSProviderNew()
+		if provider == 0 {
+			return
+		}
+		defer gObjectUnref(provider)
+		gtkCSSProviderLoadFromString(provider, cstr(transparentOverrideCSS))
+		gtkStyleContextAddProviderForDisplay(gdkDisplay, provider, gtkStyleProviderPriorityUser+1)
+	})
 }
 
 func ensureGTKBackdropCSS(gdkDisplay uintptr) bool {
@@ -676,7 +696,8 @@ func applyX11Blur(gdkDisplay, gdkSurface uintptr, enabled bool) {
 	if enabled {
 		// In KWin's BlurEffect & KF6WindowSystemX11Plugin, setting _KDE_NET_WM_BLUR_BEHIND_REGION
 		// with 0 cardinals (nelements = 0) blurs the ENTIRE window dynamically across resizes!
-		xChangeProperty(xDpy, xid, atomBlur, atomCardinal, 32, 0, nil, 0)
+		var dummy uint32
+		xChangeProperty(xDpy, xid, atomBlur, atomCardinal, 32, 0, unsafe.Pointer(&dummy), 0)
 	} else {
 		xDeleteProperty(xDpy, xid, atomBlur)
 	}
@@ -692,8 +713,11 @@ func tryApplyNow(win *mygo.Window, enabled bool) bool {
 		return false
 	}
 
-	// Always clear GtkGraphicsOffload's opaque black-background on transparent MyGo windows!
+	// Always clear GtkGraphicsOffload's opaque black-background and override opaque GTK themes (e.g. Breeze-GTK)!
 	clearGTKGraphicsOffloadOpaqueBackdrop(gtkWin, 0)
+	if gdkDefault := gdkDisplayGetDefault(); gdkDefault != 0 {
+		ensureGTKTransparentCSS(gdkDefault)
+	}
 
 	// On Wayland GTK 4.18+/4.20+, apply native CSS backdrop-filter immediately even before map.
 	if gdkDefault := gdkDisplayGetDefault(); gdkDefault != 0 && hasWayland && gTypeCheckInstanceIsA(gdkDefault, gdkWaylandDisplayGetType()) {
@@ -738,10 +762,17 @@ func tryApplyNow(win *mygo.Window, enabled bool) bool {
 }
 
 // ApplyWindowBlur enables or disables OS compositor Gaussian background blur on win
-// and clears any opaque toolkit subsurface backdrop. Hidden windows are skipped because
-// AttachBlurLifecycle re-applies blur on OnShow.
+// and clears any opaque toolkit subsurface backdrop. Hidden windows are skipped when called
+// from settings toggles because AttachBlurLifecycle applies blur automatically on OnShow.
 func ApplyWindowBlur(win *mygo.Window, enabled bool) {
-	if win == nil || win.IsDestroyed() || !win.IsVisible() {
+	applyWindowBlur(win, enabled, false)
+}
+
+func applyWindowBlur(win *mygo.Window, enabled bool, fromShow bool) {
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	if !fromShow && !win.IsVisible() {
 		return
 	}
 	loadBridge()
@@ -753,28 +784,38 @@ func ApplyWindowBlur(win *mygo.Window, enabled bool) {
 	gen := blurGen[win]
 	blurGenMu.Unlock()
 
+	maxTries := 8
+	if fromShow {
+		maxTries = 15
+	}
 	var attempt func(tries int)
 	attempt = func(tries int) {
 		blurGenMu.Lock()
 		cur := blurGen[win]
 		blurGenMu.Unlock()
-		if cur != gen || win.IsDestroyed() || !win.IsVisible() {
+		if cur != gen || win.IsDestroyed() {
+			return
+		}
+		if !fromShow && !win.IsVisible() {
 			return
 		}
 		win.Update(func() {
 			blurGenMu.Lock()
 			stillCurrent := blurGen[win] == gen
 			blurGenMu.Unlock()
-			if !stillCurrent || win.IsDestroyed() || !win.IsVisible() {
+			if !stillCurrent || win.IsDestroyed() {
+				return
+			}
+			if !fromShow && !win.IsVisible() {
 				return
 			}
 			if tryApplyNow(win, enabled) || tries <= 0 {
 				return
 			}
-			time.AfterFunc(50*time.Millisecond, func() { attempt(tries - 1) })
+			time.AfterFunc(40*time.Millisecond, func() { attempt(tries - 1) })
 		})
 	}
-	attempt(8)
+	attempt(maxTries)
 }
 
 // AttachBlurLifecycle automatically applies compositor Gaussian blur and transparent
@@ -784,6 +825,9 @@ func AttachBlurLifecycle(win *mygo.Window, isEnabled func() bool) {
 		return
 	}
 	win.OnShow(func() {
-		ApplyWindowBlur(win, isEnabled())
+		applyWindowBlur(win, isEnabled(), true)
 	})
+	if win.IsVisible() {
+		applyWindowBlur(win, isEnabled(), true)
+	}
 }
