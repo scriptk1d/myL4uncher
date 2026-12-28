@@ -150,6 +150,7 @@ type HostContext struct {
 	HideLauncher func()
 	OpenSession  func(session ToolSession, asWindow bool)
 	OpenFeature  func(featureCode string, payload Payload)
+	OpenDetached func(featureCode string, payload Payload)
 	OpenSettings func()
 }
 

@@ -3,6 +3,7 @@ package apps
 import (
 	"bufio"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -69,6 +70,10 @@ func (p *Provider) RefreshAsync() {
 	go func() {
 		installed, _ := mygo.Shell.InstalledApps()
 		extra := p.scanExtraDirs()
+		var excluded []string
+		if p.cfgStore != nil {
+			excluded = p.cfgStore.Get().ExcludedAppPatterns
+		}
 
 		seen := map[string]bool{}
 		var list []indexedApp
@@ -81,6 +86,17 @@ func (p *Provider) RefreshAsync() {
 				continue
 			}
 			seen[key] = true
+
+			var nameZH string
+			var extraTokens []string
+			if runtime.GOOS == "linux" && strings.HasSuffix(strings.ToLower(a.Path), ".desktop") {
+				nameZH, extraTokens = parseDesktopEntryAliases(a.Path)
+			}
+
+			if matchesExcludedPattern(a, nameZH, excluded) {
+				continue
+			}
+
 			loc := describeLocation(a)
 			var aliases []string
 			base := strings.TrimSuffix(filepath.Base(a.Path), filepath.Ext(a.Path))
@@ -90,13 +106,7 @@ func (p *Provider) RefreshAsync() {
 			if idShort := cleanDesktopID(a.ID); idShort != "" && !strings.EqualFold(idShort, a.Name) {
 				aliases = append(aliases, idShort)
 			}
-
-			var nameZH string
-			if runtime.GOOS == "linux" && strings.HasSuffix(strings.ToLower(a.Path), ".desktop") {
-				zhTitle, extraTokens := parseDesktopEntryAliases(a.Path)
-				nameZH = zhTitle
-				aliases = append(aliases, extraTokens...)
-			}
+			aliases = append(aliases, extraTokens...)
 			if nameZH != "" && !strings.EqualFold(nameZH, a.Name) {
 				aliases = append(aliases, a.Name, nameZH)
 			}
@@ -118,6 +128,42 @@ func (p *Provider) RefreshAsync() {
 			p.onUpdated()
 		}
 	}()
+}
+
+func matchesExcludedPattern(a mygo.InstalledApp, nameZH string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	fields := []string{
+		strings.ToLower(a.Name),
+		strings.ToLower(a.ID),
+		strings.ToLower(a.Path),
+		strings.ToLower(nameZH),
+	}
+	for _, raw := range patterns {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		isGlob := strings.ContainsAny(pat, "*?[")
+		for _, f := range fields {
+			if f == "" {
+				continue
+			}
+			if isGlob {
+				if ok, err := filepath.Match(pat, f); err == nil && ok {
+					return true
+				}
+				if ok, err := filepath.Match(pat, filepath.Base(f)); err == nil && ok {
+					return true
+				}
+			}
+			if strings.Contains(f, pat) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // parseDesktopEntryAliases extracts localized Chinese names and search keywords from a freedesktop .desktop file.
@@ -229,6 +275,26 @@ func (p *Provider) Manifest() core.ToolManifest {
 				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "theme"}},
 			},
 			{
+				Code:       "apps.lock",
+				Title:      "Lock Screen",
+				TitleZH:    "锁定屏幕",
+				Subtitle:   "Immediately lock the current desktop session",
+				SubtitleZH: "立即锁定当前系统桌面会话",
+				Keywords:   []string{"lock", "lockscreen", "screen", "锁屏", "锁定屏幕"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "lock"}},
+			},
+			{
+				Code:       "apps.sleep",
+				Title:      "Sleep / Suspend",
+				TitleZH:    "休眠 / 睡眠",
+				Subtitle:   "Put this computer to sleep",
+				SubtitleZH: "使当前计算机进入睡眠/挂起状态",
+				Keywords:   []string{"sleep", "suspend", "休眠", "睡眠", "待机"},
+				Mode:       core.ModeInstantAction,
+				Triggers:   []core.TriggerRule{{Kind: core.TriggerKeyword, Keyword: "sleep"}},
+			},
+			{
 				Code:       "apps.open_downloads",
 				Title:      "Open Downloads Folder",
 				TitleZH:    "打开下载目录 (Downloads)",
@@ -327,7 +393,9 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 			Bitmap:   func() *ui.Bitmap { return p.iconBitmap(appCopy) },
 			Mode:     core.ModeInstantAction,
 			Activate: func(host core.HostContext) {
-				host.HideLauncher()
+				if host.HideLauncher != nil {
+					host.HideLauncher()
+				}
 				_ = mygo.Shell.LaunchApp(appCopy)
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
@@ -340,7 +408,9 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 						ID:    "launch",
 						Title: openLbl,
 						Run: func() {
-							host.HideLauncher()
+							if host.HideLauncher != nil {
+								host.HideLauncher()
+							}
 							_ = mygo.Shell.LaunchApp(appCopy)
 						},
 					},
@@ -352,7 +422,9 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 							Title:  revLbl,
 							Detail: appCopy.Path,
 							Run: func() {
-								host.HideLauncher()
+								if host.HideLauncher != nil {
+									host.HideLauncher()
+								}
 								_ = mygo.Shell.RevealItem(appCopy.Path)
 							},
 						},
@@ -361,8 +433,12 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 							Title:  cpLbl,
 							Detail: appCopy.Path,
 							Run: func() {
-								host.CopyText(appCopy.Path)
-								host.Toast(i18n.T("已复制应用路径", "Copied application path"))
+								if host.CopyText != nil {
+									host.CopyText(appCopy.Path)
+								}
+								if host.Toast != nil {
+									host.Toast(i18n.T("已复制应用路径", "Copied application path"))
+								}
 							},
 						},
 					)
@@ -391,12 +467,32 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 		if p.cfgStore != nil {
 			_ = p.cfgStore.Update(func(c *store.Config) { c.ThemeMode = next })
 		}
-		host.Toast(i18n.T("已切换主题模式: ", "Switched theme: ") + next)
+		if host.Toast != nil {
+			host.Toast(i18n.T("已切换主题模式: ", "Switched theme: ") + next)
+		}
+		return true
+	case "apps.lock":
+		if host.HideLauncher != nil {
+			host.HideLauncher()
+		}
+		if err := lockScreen(); err != nil && host.Toast != nil {
+			host.Toast(i18n.T("锁屏失败: ", "Lock screen failed: ") + err.Error())
+		}
+		return true
+	case "apps.sleep":
+		if host.HideLauncher != nil {
+			host.HideLauncher()
+		}
+		if err := sleepSystem(); err != nil && host.Toast != nil {
+			host.Toast(i18n.T("休眠失败: ", "Sleep failed: ") + err.Error())
+		}
 		return true
 	case "apps.open_downloads":
 		if home, err := os.UserHomeDir(); err == nil {
 			dl := filepath.Join(home, "Downloads")
-			host.HideLauncher()
+			if host.HideLauncher != nil {
+				host.HideLauncher()
+			}
 			_ = mygo.Shell.OpenPath(dl)
 		}
 		return true
@@ -405,11 +501,15 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 		p.icons = map[string]*ui.Bitmap{}
 		p.iconMu.Unlock()
 		p.RefreshAsync()
-		host.Toast(i18n.T("正在后台刷新应用索引…", "Refreshing application index…"))
+		if host.Toast != nil {
+			host.Toast(i18n.T("正在后台刷新应用索引…", "Refreshing application index…"))
+		}
 		return true
 	case "apps.open_userdata":
 		if p.dataDir != "" {
-			host.HideLauncher()
+			if host.HideLauncher != nil {
+				host.HideLauncher()
+			}
 			_ = mygo.Shell.OpenPath(p.dataDir)
 		}
 		return true
@@ -418,6 +518,66 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 		return true
 	}
 	return false
+}
+
+func runFirstCommand(candidates [][]string) error {
+	var lastErr error
+	for _, argv := range candidates {
+		if len(argv) == 0 {
+			continue
+		}
+		path, err := exec.LookPath(argv[0])
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := exec.Command(path, argv[1:]...).Start(); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
+func lockScreen() error {
+	switch runtime.GOOS {
+	case "darwin":
+		return runFirstCommand([][]string{
+			{"osascript", "-e", `tell application "System Events" to keystroke "q" using {control down, command down}`},
+			{"pmset", "displaysleepnow"},
+		})
+	case "windows":
+		return runFirstCommand([][]string{
+			{"rundll32.exe", "user32.dll,LockWorkStation"},
+		})
+	default:
+		return runFirstCommand([][]string{
+			{"loginctl", "lock-session"},
+			{"xdg-screensaver", "lock"},
+			{"qdbus6", "org.freedesktop.ScreenSaver", "/ScreenSaver", "Lock"},
+			{"qdbus", "org.freedesktop.ScreenSaver", "/ScreenSaver", "Lock"},
+			{"gnome-screensaver-command", "-l"},
+		})
+	}
+}
+
+func sleepSystem() error {
+	switch runtime.GOOS {
+	case "darwin":
+		return runFirstCommand([][]string{
+			{"pmset", "sleepnow"},
+		})
+	case "windows":
+		return runFirstCommand([][]string{
+			{"rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"},
+		})
+	default:
+		return runFirstCommand([][]string{
+			{"systemctl", "suspend"},
+			{"loginctl", "suspend"},
+		})
+	}
 }
 
 func (p *Provider) iconBitmap(app mygo.InstalledApp) *ui.Bitmap {

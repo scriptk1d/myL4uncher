@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -50,9 +51,9 @@ func (p *Provider) Manifest() core.ToolManifest {
 				Code:       "codec.json",
 				Title:      "JSON Formatter & Inspector",
 				TitleZH:    "JSON 格式化与路径透视",
-				Subtitle:   "Pretty-print, minify, sort keys, escape/unescape, query paths, and validate JSON",
-				SubtitleZH: "语法高亮美化、压缩、键排序、转义/反转义与点号路径查询",
-				Keywords:   []string{"json", "format", "minify", "pretty", "格式化"},
+				Subtitle:   "Pretty-print, minify, sort keys, escape/unescape, Go struct, query paths, and validate JSON",
+				SubtitleZH: "语法高亮美化、压缩、键排序、转义/反转义、生成 Go Struct 与路径查询",
+				Keywords:   []string{"json", "format", "minify", "pretty", "struct", "格式化"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
 				Triggers: []core.TriggerRule{
@@ -98,9 +99,11 @@ func (p *Provider) Manifest() core.ToolManifest {
 				SubtitleZH: "URL 百分号编解码与 Query 参数键值拆解表",
 				Keywords:   []string{"urlencode", "urldecode", "percent", "query", "url编解码"},
 				Mode:       core.ModeInlineView,
+				SuperPanel: true,
 				Triggers: []core.TriggerRule{
 					{Kind: core.TriggerKeyword, Keyword: "urlencode"},
 					{Kind: core.TriggerKeyword, Keyword: "urldecode"},
+					{Kind: core.TriggerRegex, Semantic: core.PayloadURL, Priority: 45},
 				},
 			},
 			{
@@ -209,9 +212,15 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 				Icon:        uikit.IconClock,
 				Mode:        core.ModeInstantAction,
 				Activate: func(host core.HostContext) {
-					host.CopyText(sec)
-					host.Toast(i18n.T("已复制时间戳 ", "Copied timestamp ") + sec)
-					host.HideLauncher()
+					if host.CopyText != nil {
+						host.CopyText(sec)
+					}
+					if host.Toast != nil {
+						host.Toast(i18n.T("已复制时间戳 ", "Copied timestamp ") + sec)
+					}
+					if host.HideLauncher != nil {
+						host.HideLauncher()
+					}
 				},
 			},
 		}
@@ -238,9 +247,15 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 					Icon:        uikit.IconClock,
 					Mode:        core.ModeInstantAction,
 					Activate: func(host core.HostContext) {
-						host.CopyText(formatted)
-						host.Toast(i18n.T("已复制 ", "Copied ") + formatted)
-						host.HideLauncher()
+						if host.CopyText != nil {
+							host.CopyText(formatted)
+						}
+						if host.Toast != nil {
+							host.Toast(i18n.T("已复制 ", "Copied ") + formatted)
+						}
+						if host.HideLauncher != nil {
+							host.HideLauncher()
+						}
 					},
 				},
 			}
@@ -298,6 +313,7 @@ type jsonSession struct {
 	st         *editor.State
 	status     *ui.Signal[string]
 	queryMatch *ui.Signal[string]
+	goStruct   *ui.Signal[string]
 }
 
 func newJSONSession(ctx core.SessionContext) *jsonSession {
@@ -315,7 +331,7 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 	buf := editor.NewBuffer(initial)
 	buf.SetLanguage(editor.LanguageFor("payload.json"))
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set(i18n.T("输入点号路径查询字段（如 user.name 或 items.0）…", "Enter dot-path query (e.g. user.name or items.0)…"))
+		ctx.SubPlaceholder.Set(i18n.T("输入路径查询字段（如 user.name 或 items[0].id）…", "Enter path query (e.g. user.name or items[0].id)…"))
 	}
 	js := &jsonSession{
 		ctx:        ctx,
@@ -323,6 +339,7 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 		st:         &editor.State{Buffer: buf, Theme: &editor.Theme{Transparent: true}},
 		status:     ui.NewSignal(""),
 		queryMatch: ui.NewSignal(""),
+		goStruct:   ui.NewSignal(""),
 	}
 	js.validateCurrent()
 	buf.OnEdit(func(_, _ editor.Snapshot, _ []editor.Change) {
@@ -355,24 +372,25 @@ func (js *jsonSession) validateCurrent() {
 	}
 }
 
-func (js *jsonSession) evaluatePathQuery() {
-	if js.ctx.SubInput == nil {
-		return
-	}
-	path := strings.TrimSpace(js.ctx.SubInput.Peek())
+var reBracketIndex = regexp.MustCompile(`\[(\d+)\]`)
+
+// QueryJSONPath evaluates a dot/bracket path expression (e.g. "items[0].name" or "user.id") against raw JSON.
+func QueryJSONPath(rawJSON, path string) string {
+	path = strings.TrimSpace(path)
 	if path == "" {
-		js.queryMatch.Set("")
-		return
+		return ""
 	}
 	var root any
-	dec := json.NewDecoder(strings.NewReader(js.buf.String()))
+	dec := json.NewDecoder(strings.NewReader(rawJSON))
 	dec.UseNumber()
 	if err := dec.Decode(&root); err != nil {
-		js.queryMatch.Set("")
-		return
+		return ""
 	}
+	normalized := reBracketIndex.ReplaceAllString(path, ".$1")
+	normalized = strings.TrimPrefix(normalized, "$")
+	normalized = strings.TrimPrefix(normalized, ".")
 	cur := root
-	for _, seg := range strings.Split(path, ".") {
+	for _, seg := range strings.Split(normalized, ".") {
 		if seg == "" {
 			continue
 		}
@@ -380,28 +398,31 @@ func (js *jsonSession) evaluatePathQuery() {
 		case map[string]any:
 			next, ok := node[seg]
 			if !ok {
-				js.queryMatch.Set("<not found>")
-				return
+				return "<not found>"
 			}
 			cur = next
 		case []any:
 			idx, err := strconv.Atoi(seg)
 			if err != nil || idx < 0 || idx >= len(node) {
-				js.queryMatch.Set("<index out of bounds>")
-				return
+				return "<index out of bounds>"
 			}
 			cur = node[idx]
 		default:
-			js.queryMatch.Set("<leaf reached>")
-			return
+			return "<leaf reached>"
 		}
 	}
 	if sVal, ok := cur.(string); ok {
-		js.queryMatch.Set(sVal)
-		return
+		return sVal
 	}
 	b, _ := json.Marshal(cur)
-	js.queryMatch.Set(string(b))
+	return string(b)
+}
+
+func (js *jsonSession) evaluatePathQuery() {
+	if js.ctx.SubInput == nil {
+		return
+	}
+	js.queryMatch.Set(QueryJSONPath(js.buf.String(), js.ctx.SubInput.Peek()))
 }
 
 func (js *jsonSession) applyTransform(fn func(string) (string, error), okMsg string) {
@@ -412,6 +433,16 @@ func (js *jsonSession) applyTransform(fn func(string) (string, error), okMsg str
 	}
 	js.buf.Set(out)
 	js.status.Set(okMsg)
+}
+
+func (js *jsonSession) generateGoStruct() {
+	out, err := JSONToGoStruct(js.buf.String(), "AutoGenerated")
+	if err != nil {
+		js.status.Set("Error: " + err.Error())
+		return
+	}
+	js.goStruct.Set(out)
+	copyToast(js.ctx, out, i18n.T("已生成并复制 Go Struct", "Copied Go struct"))
 }
 
 func (js *jsonSession) openJSONFile() {
@@ -452,6 +483,7 @@ func (js *jsonSession) Actions() []core.ActionItem {
 		{ID: "min", Title: i18n.T("压缩单行 JSON", "Minify JSON"), Run: func() {
 			js.applyTransform(minifyJSONText, "Minified JSON")
 		}},
+		{ID: "go-struct", Title: i18n.T("生成 Go Struct 定义并复制", "Convert JSON to Go Struct"), Run: js.generateGoStruct},
 		{ID: "escape", Title: i18n.T("转义为 JSON 字符串字面量", "Escape as JSON String"), Run: func() {
 			js.applyTransform(func(in string) (string, error) {
 				b, err := json.Marshal(in)
@@ -486,6 +518,7 @@ func (js *jsonSession) Render() {
 			ui.Button(i18n.TFunc("压缩", "Minify")).Style(uikit.SquareControl).OnClick(func() {
 				js.applyTransform(minifyJSONText, "Minified JSON")
 			})
+			ui.Button("Go Struct").Style(uikit.SquareControl).OnClick(js.generateGoStruct)
 			ui.Button(i18n.TFunc("转义", "Escape")).Style(uikit.SquareControl).OnClick(func() {
 				js.applyTransform(func(in string) (string, error) {
 					b, err := json.Marshal(in)
@@ -521,6 +554,23 @@ func (js *jsonSession) Render() {
 			})
 		})
 
+		ui.Show(func() bool { return js.goStruct.Get() != "" }, func() {
+			ui.Column().Style(s.Padding(8, 14), s.Gap(6), s.Background(s.Palette.Surface)).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text("Go Struct").Style(uikit.SectionHeading, s.Grow(1))
+					ui.Button(i18n.TFunc("复制", "Copy")).Style(uikit.SquareControl).OnClick(func() {
+						copyToast(js.ctx, js.goStruct.Peek(), i18n.T("已复制 Go Struct", "Copied Go struct"))
+					})
+					ui.Button(i18n.TFunc("关闭", "Close")).Style(uikit.SquareControl).OnClick(func() {
+						js.goStruct.Set("")
+					})
+				})
+				ui.ScrollView().Style(s.MaxHeight(160)).Children(func() {
+					ui.Text(js.goStruct).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
+				})
+			})
+		})
+
 		ui.Divider()
 		editor.View(js.st).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
 		ui.Divider()
@@ -528,6 +578,100 @@ func (js *jsonSession) Render() {
 			ui.Text(js.status).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		})
 	})
+}
+
+// JSONToGoStruct converts a valid JSON document into an idiomatic Go struct definition.
+func JSONToGoStruct(raw, typeName string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty JSON input")
+	}
+	if typeName == "" {
+		typeName = "AutoGenerated"
+	}
+	var root any
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	sb.WriteString("type ")
+	sb.WriteString(typeName)
+	sb.WriteString(" ")
+	writeGoType(&sb, root, 0)
+	return sb.String(), nil
+}
+
+func writeGoType(sb *strings.Builder, v any, indent int) {
+	switch val := v.(type) {
+	case map[string]any:
+		if len(val) == 0 {
+			sb.WriteString("map[string]any")
+			return
+		}
+		sb.WriteString("struct {\n")
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		pad := strings.Repeat("\t", indent+1)
+		for _, k := range keys {
+			sb.WriteString(pad)
+			sb.WriteString(goExportedFieldName(k))
+			sb.WriteString(" ")
+			writeGoType(sb, val[k], indent+1)
+			sb.WriteString(fmt.Sprintf(" `json:%q`\n", k))
+		}
+		sb.WriteString(strings.Repeat("\t", indent))
+		sb.WriteString("}")
+	case []any:
+		sb.WriteString("[]")
+		if len(val) == 0 {
+			sb.WriteString("any")
+			return
+		}
+		writeGoType(sb, val[0], indent)
+	case string:
+		sb.WriteString("string")
+	case bool:
+		sb.WriteString("bool")
+	case json.Number:
+		if strings.ContainsAny(val.String(), ".eE") {
+			sb.WriteString("float64")
+		} else {
+			sb.WriteString("int64")
+		}
+	default:
+		sb.WriteString("any")
+	}
+}
+
+func goExportedFieldName(key string) string {
+	parts := strings.FieldsFunc(key, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(parts) == 0 {
+		return "Field"
+	}
+	var out strings.Builder
+	for _, p := range parts {
+		upper := strings.ToUpper(p)
+		switch upper {
+		case "ID", "URL", "URI", "API", "HTTP", "HTTPS", "JSON", "XML", "HTML", "CSS", "SQL", "UUID", "IP", "CPU", "RAM":
+			out.WriteString(upper)
+		default:
+			runes := []rune(p)
+			runes[0] = unicode.ToUpper(runes[0])
+			out.WriteString(string(runes))
+		}
+	}
+	res := out.String()
+	if res == "" || unicode.IsDigit(rune(res[0])) {
+		return "Field" + res
+	}
+	return res
 }
 
 func unescapeJSONText(in string) (string, error) {
@@ -724,20 +868,43 @@ func newBase64Session(ctx core.SessionContext) *base64Session {
 	}
 }
 
-func (bs *base64Session) ManifestID() string         { return "codec" }
-func (bs *base64Session) FeatureCode() string        { return "codec.base64" }
-func (bs *base64Session) Title() string              { return "Base64" }
-func (bs *base64Session) Icon() *ui.SVG              { return uikit.IconCode }
-func (bs *base64Session) PreferredHeight() int       { return 480 }
-func (bs *base64Session) Close()                     {}
-func (bs *base64Session) Actions() []core.ActionItem { return nil }
+func (bs *base64Session) ManifestID() string   { return "codec" }
+func (bs *base64Session) FeatureCode() string  { return "codec.base64" }
+func (bs *base64Session) Title() string        { return "Base64" }
+func (bs *base64Session) Icon() *ui.SVG        { return uikit.IconCode }
+func (bs *base64Session) PreferredHeight() int { return 480 }
+func (bs *base64Session) Close()               {}
+
+func (bs *base64Session) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "copy-encoded", Title: i18n.T("复制 Base64 编码结果", "Copy Encoded Base64"), Run: func() {
+			src := bs.rawText.Peek()
+			enc := base64.StdEncoding.EncodeToString([]byte(src))
+			if bs.urlSafe.Peek() {
+				enc = base64.RawURLEncoding.EncodeToString([]byte(src))
+			}
+			copyToast(bs.ctx, enc, i18n.T("已复制 Base64", "Copied Base64"))
+		}},
+		{ID: "copy-decoded", Title: i18n.T("复制 Base64 解码原文", "Copy Decoded UTF-8"), Run: func() {
+			if dec, ok := tryDecodeAnyBase64(bs.rawText.Peek()); ok {
+				copyToast(bs.ctx, dec, i18n.T("已复制解码文本", "Copied decoded text"))
+			}
+		}},
+		{ID: "toggle-urlsafe", Title: i18n.T("切换 URL-Safe 模式", "Toggle URL-Safe Mode"), Run: func() {
+			bs.urlSafe.Set(!bs.urlSafe.Peek())
+		}},
+	}
+}
 
 func (bs *base64Session) Render() {
 	if bs.ctx.SubInput != nil {
+		subReady := false
 		ui.Watch(bs.ctx.SubInput.Get, func(v, _ string) {
-			if v != "" {
-				bs.rawText.Set(v)
+			if !subReady {
+				subReady = true
+				return
 			}
+			bs.rawText.Set(v)
 		})
 	}
 	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
@@ -808,13 +975,31 @@ func newURLSession(ctx core.SessionContext) *urlSession {
 	return &urlSession{ctx: ctx, src: ui.NewSignal(seed)}
 }
 
-func (us *urlSession) ManifestID() string         { return "codec" }
-func (us *urlSession) FeatureCode() string        { return "codec.url" }
-func (us *urlSession) Title() string              { return "URL Codec" }
-func (us *urlSession) Icon() *ui.SVG              { return uikit.IconGlobe }
-func (us *urlSession) PreferredHeight() int       { return 460 }
-func (us *urlSession) Close()                     {}
-func (us *urlSession) Actions() []core.ActionItem { return nil }
+func (us *urlSession) ManifestID() string   { return "codec" }
+func (us *urlSession) FeatureCode() string  { return "codec.url" }
+func (us *urlSession) Title() string        { return "URL Codec" }
+func (us *urlSession) Icon() *ui.SVG        { return uikit.IconGlobe }
+func (us *urlSession) PreferredHeight() int { return 460 }
+func (us *urlSession) Close()               {}
+
+func (us *urlSession) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "copy-query-enc", Title: i18n.T("复制 Query 编码结果", "Copy Query Encoded"), Run: func() {
+			copyToast(us.ctx, url.QueryEscape(us.src.Peek()), i18n.T("已复制 Query 编码", "Copied Query Encoded"))
+		}},
+		{ID: "copy-path-enc", Title: i18n.T("复制 Path 编码结果", "Copy Path Encoded"), Run: func() {
+			copyToast(us.ctx, url.PathEscape(us.src.Peek()), i18n.T("已复制 Path 编码", "Copied Path Encoded"))
+		}},
+		{ID: "copy-dec", Title: i18n.T("复制 URL 解码结果", "Copy URL Decoded"), Run: func() {
+			raw := us.src.Peek()
+			out, err := url.QueryUnescape(raw)
+			if err != nil {
+				out = raw
+			}
+			copyToast(us.ctx, out, i18n.T("已复制 URL 解码", "Copied URL Decoded"))
+		}},
+	}
+}
 
 func (us *urlSession) Render() {
 	if us.ctx.SubInput != nil {
@@ -869,13 +1054,48 @@ func newJWTSession(ctx core.SessionContext) *jwtSession {
 	return &jwtSession{ctx: ctx, token: ui.NewSignal(seed)}
 }
 
-func (js *jwtSession) ManifestID() string         { return "codec" }
-func (js *jwtSession) FeatureCode() string        { return "codec.jwt" }
-func (js *jwtSession) Title() string              { return "JWT Inspector" }
-func (js *jwtSession) Icon() *ui.SVG              { return uikit.IconCode }
-func (js *jwtSession) PreferredHeight() int       { return 520 }
-func (js *jwtSession) Close()                     {}
-func (js *jwtSession) Actions() []core.ActionItem { return nil }
+func (js *jwtSession) ManifestID() string   { return "codec" }
+func (js *jwtSession) FeatureCode() string  { return "codec.jwt" }
+func (js *jwtSession) Title() string        { return "JWT Inspector" }
+func (js *jwtSession) Icon() *ui.SVG        { return uikit.IconCode }
+func (js *jwtSession) PreferredHeight() int { return 520 }
+func (js *jwtSession) Close()               {}
+
+func decodeJWTSegments(tok string) (hdrPretty, payPretty string, payRaw []byte, ok bool) {
+	parts := strings.Split(strings.TrimSpace(tok), ".")
+	if len(parts) < 2 {
+		return "", "", nil, false
+	}
+	hdrRaw, err1 := base64.RawURLEncoding.DecodeString(parts[0])
+	payRaw, err2 := base64.RawURLEncoding.DecodeString(parts[1])
+	if err1 != nil || err2 != nil {
+		return "", "", nil, false
+	}
+	hdrPretty, _ = formatJSONText(string(hdrRaw), false)
+	payPretty, _ = formatJSONText(string(payRaw), false)
+	if hdrPretty == "" {
+		hdrPretty = string(hdrRaw)
+	}
+	if payPretty == "" {
+		payPretty = string(payRaw)
+	}
+	return hdrPretty, payPretty, payRaw, true
+}
+
+func (js *jwtSession) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "copy-header", Title: i18n.T("复制 JWT Header JSON", "Copy Decoded JWT Header"), Run: func() {
+			if hdr, _, _, ok := decodeJWTSegments(js.token.Peek()); ok {
+				copyToast(js.ctx, hdr, i18n.T("已复制 JWT Header", "Copied JWT header"))
+			}
+		}},
+		{ID: "copy-payload", Title: i18n.T("复制 JWT Payload JSON", "Copy Decoded JWT Payload"), Run: func() {
+			if _, pay, _, ok := decodeJWTSegments(js.token.Peek()); ok {
+				copyToast(js.ctx, pay, i18n.T("已复制 JWT Payload", "Copied JWT payload"))
+			}
+		}},
+	}
+}
 
 func (js *jwtSession) Render() {
 	if js.ctx.SubInput != nil {
@@ -887,26 +1107,16 @@ func (js *jwtSession) Render() {
 		ui.Dynamic(func() {
 			cpLbl := i18n.T("复制", "Copy")
 			tok := strings.TrimSpace(js.token.Get())
-			parts := strings.Split(tok, ".")
-			if len(parts) < 2 {
+			if len(strings.Split(tok, ".")) < 2 {
 				ui.Text(i18n.T("请在上方输入框粘贴 JWT Token。", "Paste a 3-part JWT token into the SubInput bar above.")).
 					Style(s.TextColor(s.Palette.TextMuted))
 				return
 			}
-			hdrRaw, err1 := base64.RawURLEncoding.DecodeString(parts[0])
-			payRaw, err2 := base64.RawURLEncoding.DecodeString(parts[1])
-			if err1 != nil || err2 != nil {
+			hdrPretty, payPretty, payRaw, ok := decodeJWTSegments(tok)
+			if !ok {
 				ui.Text(i18n.T("JWT Base64URL 解码失败，请检查令牌格式。", "Failed to base64url-decode JWT segments.")).
 					Style(s.TextColor(s.Palette.Danger))
 				return
-			}
-			hdrPretty, _ := formatJSONText(string(hdrRaw), false)
-			payPretty, _ := formatJSONText(string(payRaw), false)
-			if hdrPretty == "" {
-				hdrPretty = string(hdrRaw)
-			}
-			if payPretty == "" {
-				payPretty = string(payRaw)
 			}
 
 			var claims map[string]any
@@ -930,16 +1140,16 @@ func (js *jwtSession) Render() {
 			ui.Column().Style(uikit.CardBox).Children(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
 					ui.Text("Header").Style(uikit.SectionHeading, s.Grow(1))
-					ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() { copyToast(js.ctx, hdrPretty, "Copied JWT header") })
+					ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() { copyToast(js.ctx, hdrPretty, i18n.T("已复制 JWT Header", "Copied JWT header")) })
 				})
-				ui.Text(hdrPretty).Style(s.FontSize(12)).Selectable()
+				ui.Text(hdrPretty).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
 			})
 			ui.Column().Style(uikit.CardBox).Children(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
 					ui.Text("Payload Claims").Style(uikit.SectionHeading, s.Grow(1))
-					ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() { copyToast(js.ctx, payPretty, "Copied JWT payload") })
+					ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() { copyToast(js.ctx, payPretty, i18n.T("已复制 JWT Payload", "Copied JWT payload")) })
 				})
-				ui.Text(payPretty).Style(s.FontSize(12)).Selectable()
+				ui.Text(payPretty).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
 			})
 		})
 	})
@@ -960,6 +1170,7 @@ type hashSession struct {
 	textSrc  *ui.Signal[string]
 	digests  *ui.Signal[hashDigests]
 	fileMode *ui.Signal[bool]
+	postMain func(func())
 }
 
 func newHashSession(ctx core.SessionContext) *hashSession {
@@ -969,13 +1180,13 @@ func newHashSession(ctx core.SessionContext) *hashSession {
 		digests:  ui.NewSignal(hashDigests{}),
 		fileMode: ui.NewSignal(false),
 	}
+	if ctx.SubPlaceholder != nil {
+		ctx.SubPlaceholder.Set(i18n.T("输入文本实时计算哈希，或点击下方按钮选择大文件…", "Type text in SubInput or pick a local file to compute checksums…"))
+	}
 	if len(ctx.Payload.Files) > 0 {
 		hs.hashFileAsync(ctx.Payload.Files[0], nil)
 	} else {
 		seed := seedTextFromContext(ctx, "hash", "md5", "sha1", "sha256", "sha512")
-		if ctx.SubPlaceholder != nil {
-			ctx.SubPlaceholder.Set(i18n.T("输入文本实时计算哈希，或点击下方按钮选择大文件…", "Type text in SubInput or pick a local file to compute checksums…"))
-		}
 		if ctx.SubInput != nil && seed != "" && !strings.Contains(seed, "\n") {
 			ctx.SubInput.Set(seed)
 		}
@@ -992,6 +1203,8 @@ func (hs *hashSession) hashFileAsync(path string, win *mygo.Window) {
 		d := computeFileHashes(path)
 		if win != nil {
 			win.Update(func() { hs.digests.Set(d) })
+		} else if hs.postMain != nil {
+			hs.postMain(func() { hs.digests.Set(d) })
 		} else {
 			hs.digests.Set(d)
 		}
@@ -1053,18 +1266,37 @@ func (hs *hashSession) Close()               {}
 func (hs *hashSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "pick-file", Title: i18n.T("选择本地文件计算哈希…", "Pick File to Hash…"), Run: hs.pickFileToHash},
+		{ID: "copy-sha256", Title: i18n.T("复制 SHA-256 摘要", "Copy SHA-256 Digest"), Run: func() {
+			copyToast(hs.ctx, hs.digests.Peek().SHA256, i18n.T("已复制 SHA-256", "Copied SHA-256"))
+		}},
+		{ID: "copy-md5", Title: i18n.T("复制 MD5 摘要", "Copy MD5 Digest"), Run: func() {
+			copyToast(hs.ctx, hs.digests.Peek().MD5, i18n.T("已复制 MD5", "Copied MD5"))
+		}},
 	}
 }
 
 func (hs *hashSession) Render() {
+	c := ui.Current()
+	hs.postMain = c.Post
+
 	if hs.ctx.SubInput != nil {
+		subReady := false
 		ui.Watch(hs.ctx.SubInput.Get, func(v, _ string) {
+			if !subReady {
+				subReady = true
+				return
+			}
 			hs.fileMode.Set(false)
 			hs.textSrc.Set(v)
 			hs.digests.Set(computeBytesHashes("Text", []byte(v)))
 		})
 	}
+	textReady := false
 	ui.Watch(hs.textSrc.Get, func(v, _ string) {
+		if !textReady {
+			textReady = true
+			return
+		}
 		if !hs.fileMode.Peek() {
 			hs.digests.Set(computeBytesHashes("Text", []byte(v)))
 		}
@@ -1147,13 +1379,36 @@ func parseFlexibleTime(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (ts *timeSession) ManifestID() string         { return "codec" }
-func (ts *timeSession) FeatureCode() string        { return "codec.time" }
-func (ts *timeSession) Title() string              { return i18n.T("时间戳转换", "Timestamp") }
-func (ts *timeSession) Icon() *ui.SVG              { return uikit.IconClock }
-func (ts *timeSession) PreferredHeight() int       { return 440 }
-func (ts *timeSession) Close()                     {}
-func (ts *timeSession) Actions() []core.ActionItem { return nil }
+func (ts *timeSession) ManifestID() string   { return "codec" }
+func (ts *timeSession) FeatureCode() string  { return "codec.time" }
+func (ts *timeSession) Title() string        { return i18n.T("时间戳转换", "Timestamp") }
+func (ts *timeSession) Icon() *ui.SVG        { return uikit.IconClock }
+func (ts *timeSession) PreferredHeight() int { return 440 }
+func (ts *timeSession) Close()               {}
+
+func (ts *timeSession) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "now", Title: i18n.T("重置为当前时间 (Now)", "Set to Current Time (Now)"), Run: func() {
+			now := time.Now()
+			ts.cur.Set(now)
+			if ts.ctx.SubInput != nil {
+				ts.ctx.SubInput.Set(strconv.FormatInt(now.Unix(), 10))
+			}
+		}},
+		{ID: "copy-sec", Title: i18n.T("复制 Unix 秒级时间戳", "Copy Unix Seconds"), Run: func() {
+			v := strconv.FormatInt(ts.cur.Peek().Unix(), 10)
+			copyToast(ts.ctx, v, i18n.T("已复制 ", "Copied ")+v)
+		}},
+		{ID: "copy-ms", Title: i18n.T("复制 Unix 毫秒时间戳", "Copy Unix Milliseconds"), Run: func() {
+			v := strconv.FormatInt(ts.cur.Peek().UnixMilli(), 10)
+			copyToast(ts.ctx, v, i18n.T("已复制 ", "Copied ")+v)
+		}},
+		{ID: "copy-iso", Title: i18n.T("复制 ISO-8601 时间", "Copy ISO-8601 (RFC3339)"), Run: func() {
+			v := ts.cur.Peek().Format(time.RFC3339)
+			copyToast(ts.ctx, v, i18n.T("已复制 ", "Copied ")+v)
+		}},
+	}
+}
 
 func (ts *timeSession) Render() {
 	if ts.ctx.SubInput != nil {
@@ -1252,6 +1507,9 @@ func (us *uuidSession) Actions() []core.ActionItem {
 		{ID: "regen", Title: i18n.T("重新生成全部标识符", "Regenerate All IDs"), Shortcut: "CmdOrCtrl+R", Run: func() {
 			us.bundle.Set(generateBundle())
 		}},
+		{ID: "copy-batch", Title: i18n.T("批量复制 5 个 UUID", "Copy 5 UUIDs"), Run: func() {
+			copyToast(us.ctx, us.bundle.Peek().Batch5, i18n.T("已复制 5 个 UUID", "Copied 5 UUIDs"))
+		}},
 	}
 }
 
@@ -1307,13 +1565,35 @@ func newRegexSession(ctx core.SessionContext) *regexSession {
 	}
 }
 
-func (rs *regexSession) ManifestID() string         { return "codec" }
-func (rs *regexSession) FeatureCode() string        { return "codec.regex" }
-func (rs *regexSession) Title() string              { return i18n.T("正则测试", "Regex Tester") }
-func (rs *regexSession) Icon() *ui.SVG              { return uikit.IconCode }
-func (rs *regexSession) PreferredHeight() int       { return 530 }
-func (rs *regexSession) Close()                     {}
-func (rs *regexSession) Actions() []core.ActionItem { return nil }
+func (rs *regexSession) ManifestID() string   { return "codec" }
+func (rs *regexSession) FeatureCode() string  { return "codec.regex" }
+func (rs *regexSession) Title() string        { return i18n.T("正则测试", "Regex Tester") }
+func (rs *regexSession) Icon() *ui.SVG        { return uikit.IconCode }
+func (rs *regexSession) PreferredHeight() int { return 530 }
+func (rs *regexSession) Close()               {}
+
+func (rs *regexSession) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "copy-replaced", Title: i18n.T("复制替换结果", "Copy Replaced Output"), Run: func() {
+			if rs.ctx.SubInput == nil {
+				return
+			}
+			if re, err := regexp.Compile(rs.ctx.SubInput.Peek()); err == nil {
+				out := re.ReplaceAllString(rs.sample.Peek(), rs.replace.Peek())
+				copyToast(rs.ctx, out, i18n.T("已复制替换文本", "Copied replaced text"))
+			}
+		}},
+		{ID: "copy-matches", Title: i18n.T("复制全部匹配项（按行分隔）", "Copy All Matches (One per Line)"), Run: func() {
+			if rs.ctx.SubInput == nil {
+				return
+			}
+			if re, err := regexp.Compile(rs.ctx.SubInput.Peek()); err == nil {
+				found := re.FindAllString(rs.sample.Peek(), 200)
+				copyToast(rs.ctx, strings.Join(found, "\n"), i18n.T("已复制全部匹配项", "Copied matches"))
+			}
+		}},
+	}
+}
 
 func (rs *regexSession) Render() {
 	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {

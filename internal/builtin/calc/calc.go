@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	s "github.com/egoist/mygo/style"
@@ -30,6 +31,7 @@ type EvalResult struct {
 var (
 	reUnitConv  = regexp.MustCompile(`(?i)^\s*=?([+-]?\d+(?:\.\d+)?)\s*([a-z°]+)\s+(?:to|in|->)\s+([a-z°]+)\s*$`)
 	rePercentOf = regexp.MustCompile(`(?i)^\s*=?([+-]?\d+(?:\.\d+)?)\s*%\s+of\s+([+-]?\d+(?:\.\d+)?)\s*$`)
+	reXorWord   = regexp.MustCompile(`(?i)\bxor\b`)
 )
 
 // Evaluate parses and evaluates arithmetic, scientific, programmer bitwise/base, percentage, or unit expressions.
@@ -109,7 +111,7 @@ func Evaluate(expr string) (EvalResult, bool) {
 }
 
 func normalizeBitwiseKeywords(s string) string {
-	return regexp.MustCompile(`(?i)\bxor\b`).ReplaceAllString(s, "⊕")
+	return reXorWord.ReplaceAllString(s, "⊕")
 }
 
 func hasBasePrefix(s string) bool {
@@ -118,7 +120,7 @@ func hasBasePrefix(s string) bool {
 }
 
 func hasMathOperatorOrCall(s string) bool {
-	if regexp.MustCompile(`(?i)\bxor\b`).MatchString(s) {
+	if reXorWord.MatchString(s) {
 		return true
 	}
 	if strings.ContainsAny(s, "+-*/%^()&|<>~") {
@@ -616,6 +618,8 @@ func evalFunc(name string, args []float64) (float64, error) {
 			return math.Atan(x), nil
 		case "sqrt":
 			return math.Sqrt(x), nil
+		case "cbrt":
+			return math.Cbrt(x), nil
 		case "abs":
 			return math.Abs(x), nil
 		case "ln":
@@ -632,6 +636,10 @@ func evalFunc(name string, args []float64) (float64, error) {
 			return math.Ceil(x), nil
 		case "round":
 			return math.Round(x), nil
+		case "deg":
+			return x * 180.0 / math.Pi, nil
+		case "rad":
+			return x * math.Pi / 180.0, nil
 		}
 	}
 	if len(args) == 2 {
@@ -642,6 +650,8 @@ func evalFunc(name string, args []float64) (float64, error) {
 			return min(args[0], args[1]), nil
 		case "max":
 			return max(args[0], args[1]), nil
+		case "hypot":
+			return math.Hypot(args[0], args[1]), nil
 		case "xor":
 			return float64(int64(args[0]) ^ int64(args[1])), nil
 		}
@@ -660,6 +670,7 @@ func formatFloat(v float64) string {
 
 // Provider exposes both instant inline calculation and an interactive calculator tape workbench.
 type Provider struct {
+	histMu  sync.Mutex
 	history []EvalResult
 }
 
@@ -717,9 +728,15 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 			Mode:        core.ModeInstantAction,
 			Activate: func(host core.HostContext) {
 				p.recordHistory(res)
-				host.CopyText(res.Primary)
-				host.Toast(i18n.T("已复制结果 ", "Copied ") + res.Primary)
-				host.HideLauncher()
+				if host.CopyText != nil {
+					host.CopyText(res.Primary)
+				}
+				if host.Toast != nil {
+					host.Toast(i18n.T("已复制结果 ", "Copied ") + res.Primary)
+				}
+				if host.HideLauncher != nil {
+					host.HideLauncher()
+				}
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
 				items := []core.ActionItem{
@@ -728,8 +745,12 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 						Title: i18n.T("复制结果 (", "Copy Result (") + res.Primary + ")",
 						Run: func() {
 							p.recordHistory(res)
-							host.CopyText(res.Primary)
-							host.Toast(i18n.T("已复制 ", "Copied ") + res.Primary)
+							if host.CopyText != nil {
+								host.CopyText(res.Primary)
+							}
+							if host.Toast != nil {
+								host.Toast(i18n.T("已复制 ", "Copied ") + res.Primary)
+							}
 						},
 					},
 					{
@@ -737,8 +758,12 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 						Title: i18n.T("复制完整算式与结果", "Copy Expression = Result"),
 						Run: func() {
 							text := res.Input + " = " + res.Primary
-							host.CopyText(text)
-							host.Toast(i18n.T("已复制 ", "Copied ") + text)
+							if host.CopyText != nil {
+								host.CopyText(text)
+							}
+							if host.Toast != nil {
+								host.Toast(i18n.T("已复制 ", "Copied ") + text)
+							}
 						},
 					},
 					{
@@ -757,8 +782,12 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 						ID:    "copy-hex",
 						Title: i18n.T("复制十六进制 (", "Copy Hexadecimal (") + hexStr + ")",
 						Run: func() {
-							host.CopyText(hexStr)
-							host.Toast(i18n.T("已复制 ", "Copied ") + hexStr)
+							if host.CopyText != nil {
+								host.CopyText(hexStr)
+							}
+							if host.Toast != nil {
+								host.Toast(i18n.T("已复制 ", "Copied ") + hexStr)
+							}
 						},
 					})
 				}
@@ -769,11 +798,25 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 }
 
 func (p *Provider) recordHistory(r EvalResult) {
+	p.histMu.Lock()
+	defer p.histMu.Unlock()
 	p.history = slices.DeleteFunc(p.history, func(x EvalResult) bool { return x.Input == r.Input })
 	p.history = slices.Insert(p.history, 0, r)
 	if len(p.history) > 30 {
 		p.history = p.history[:30]
 	}
+}
+
+func (p *Provider) snapshotHistory() []EvalResult {
+	p.histMu.Lock()
+	defer p.histMu.Unlock()
+	return slices.Clone(p.history)
+}
+
+func (p *Provider) clearHistory() {
+	p.histMu.Lock()
+	defer p.histMu.Unlock()
+	p.history = nil
 }
 
 // ExecuteInstant is unused as instant results use DynamicCandidates.
@@ -791,7 +834,7 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	sess := &calcSession{
 		provider: p,
 		ctx:      ctx,
-		tape:     ui.NewSignalFunc(slices.Clone(p.history), nil),
+		tape:     ui.NewSignalFunc(p.snapshotHistory(), nil),
 	}
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T(
@@ -826,7 +869,7 @@ func (cs *calcSession) commitCurrent() {
 	}
 	if res, ok := Evaluate(cs.ctx.SubInput.Peek()); ok {
 		cs.provider.recordHistory(res)
-		cs.tape.Set(slices.Clone(cs.provider.history))
+		cs.tape.Set(cs.provider.snapshotHistory())
 		cs.copyWithToast(res.Primary)
 	}
 }
@@ -835,7 +878,7 @@ func (cs *calcSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "eval-copy", Title: i18n.T("计算并复制结果", "Evaluate & Copy Result"), Shortcut: "Enter", Run: cs.commitCurrent},
 		{ID: "clear-tape", Title: i18n.T("清空历史计算纸带", "Clear Calculation Tape"), Run: func() {
-			cs.provider.history = nil
+			cs.provider.clearHistory()
 			cs.tape.Set(nil)
 		}},
 	}
@@ -878,7 +921,7 @@ func (cs *calcSession) Render() {
 				ui.Text(i18n.T("支持的表达式示例", "Supported Expression Examples")).Style(uikit.SectionHeading)
 				ui.Text("• (1920 * 1080) / 1e6   ·   sqrt(144) + sin(pi/2)   ·   20% of 450   ·   200 + 15%").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Text("• 0xFF00 | 0x00AA   ·   0xFF xor 0x0F   ·   1 << 16   ·   0b110101").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.Text("• 4096 mib to gib   ·   100 c to f   ·   2.5 km in ft   ·   500 g to lb").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text("• 4096 mib to gib   ·   100 c to f   ·   2.5 km in ft   ·   deg(pi)   ·   hypot(3, 4)").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 
@@ -886,7 +929,7 @@ func (cs *calcSession) Render() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
 				ui.Text(i18n.TFunc("历史计算纸带", "Recent Tape")).Style(uikit.SectionHeading, s.Grow(1))
 				ui.Button(i18n.TFunc("清空", "Clear")).Style(uikit.SquareControl).OnClick(func() {
-					cs.provider.history = nil
+					cs.provider.clearHistory()
 					cs.tape.Set(nil)
 				})
 			})

@@ -174,7 +174,9 @@ func TestAllBuiltinInlineSessionsRenderWithZeroUntrackedReads(t *testing.T) {
 		{"codec.uuid", core.Payload{}},
 		{"codec.regex", core.InspectText("contact dev@myl4uncher.app")},
 		{"navigator.files", core.Payload{}},
+		{"clipboard.history", core.Payload{}},
 		{"color.convert", core.InspectText("#4F7CFF")},
+		{"color.image_info", core.Payload{}},
 		{"notes.scratchpad", core.InspectText("## Idea\nPure Go launcher")},
 	}
 
@@ -313,4 +315,65 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 		t.Fatalf("clicking '简体中文' chip failed to switch Settings to Chinese, got %v", setTester.Texts())
 	}
 	assertZeroUntracked(t, "Settings:zh-CN", setTester)
+}
+
+func TestSettingsReactiveSignalsAndDetachedToastHook(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+	appCountSig := ui.NewSignal(12)
+	portalNoteSig := ui.NewSignal("Wayland portal warning")
+
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		AppCountSig:         appCountSig,
+		PortalHotkeyNoteSig: portalNoteSig,
+	})
+	tt := ui.NewTester(sc.View, 940, 860)
+
+	// Switch to Global Shortcuts and verify reactive portal note.
+	if err := tt.Click("Global Shortcuts"); err != nil {
+		t.Fatalf("Click Global Shortcuts failed: %v", err)
+	}
+	tt.Advance(0)
+	if !tt.HasText("Wayland portal warning") {
+		t.Fatalf("expected reactive portal note in Global Shortcuts, texts=%v", tt.Texts())
+	}
+	portalNoteSig.Set("")
+	tt.Advance(0)
+	if tt.HasText("Wayland portal warning") {
+		t.Fatalf("expected portal note to disappear reactively when cleared")
+	}
+
+	// Switch to Index & About and verify reactive app count updates.
+	if err := tt.Click("Index & About"); err != nil {
+		t.Fatalf("Click Index & About failed: %v", err)
+	}
+	tt.Advance(0)
+	if !tt.HasText("Application Index (12 applications indexed)") {
+		t.Fatalf("expected initial app count 12, texts=%v", tt.Texts())
+	}
+	appCountSig.Set(42)
+	tt.Advance(0)
+	if !tt.HasText("Application Index (42 applications indexed)") {
+		t.Fatalf("expected reactive app count 42, texts=%v", tt.Texts())
+	}
+	assertZeroUntracked(t, "SettingsReactive", tt)
+
+	// Verify DetachedHost wires SetToast callback on View mount.
+	_, _, prov, ok := reg.LookupFeature("codec.json")
+	if !ok {
+		t.Fatal("codec.json not found")
+	}
+	sess := prov.OpenSession(core.SessionContext{
+		FeatureCode:    "codec.json",
+		SubInput:       ui.NewSignal(""),
+		SubPlaceholder: ui.NewSignal(""),
+	})
+	var gotToastFn func(string)
+	dHost := NewDetachedHost(sess, nil, nil, nil, nil)
+	dHost.SetToast = func(fn func(string)) { gotToastFn = fn }
+	dTester := ui.NewTester(dHost.View, 860, 600)
+	if gotToastFn == nil {
+		t.Fatal("expected DetachedHost.View to wire SetToast callback")
+	}
+	assertZeroUntracked(t, "DetachedHostToast", dTester)
+	sess.Close()
 }

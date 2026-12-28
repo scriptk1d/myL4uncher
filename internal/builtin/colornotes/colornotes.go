@@ -1,9 +1,16 @@
 package colornotes
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,38 +26,55 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
-// Provider exposes the built-in Color Picker/Converter and Multi-Tab Quick Scratchpad Notes.
+// Provider exposes the built-in Color Picker/Converter, Image Inspector/Palette Extractor,
+// and Multi-Tab Quick Scratchpad Notes.
 type Provider struct {
 	notesStore *store.NotesStore
 }
 
-// NewProvider creates the color and scratchpad built-in provider.
+// NewProvider creates the color, image inspector, and scratchpad built-in provider.
 func NewProvider(notesStore *store.NotesStore) *Provider {
 	return &Provider{notesStore: notesStore}
 }
 
-// Manifest declares color conversion and scratchpad features.
+// Manifest declares color conversion, image palette inspection, and scratchpad features.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
 		ID:            "color_notes",
 		Name:          "Color & Scratchpad",
-		NameZH:        "取色器与多标签随手记",
-		Description:   "Color picker/converter and persistent multi-tab Markdown scratchpad",
-		DescriptionZH: "色值实时互转/WCAG对比度检测与可独立置顶的多标签 Markdown 便签",
+		NameZH:        "取色器、图片分析与随手记",
+		Description:   "Color picker/converter, image palette inspector, and persistent multi-tab Markdown scratchpad",
+		DescriptionZH: "色值实时互转/OKLCH/WCAG对比度、图片主色板提取与可独立置顶的多标签 Markdown 便签",
 		Icon:          uikit.IconNote,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "color.convert",
 				Title:      "Color Picker & Converter",
 				TitleZH:    "颜色选择器与色值转换",
-				Subtitle:   "Inspect HEX, RGB, HSL, CSS variables, and WCAG contrast ratios",
-				SubtitleZH: "可视化取色盘与 HEX / RGB / RGBA / HSL / WCAG 对比度实时互转",
-				Keywords:   []string{"color", "hex", "rgb", "hsl", "picker", "颜色", "取色", "色值"},
+				Subtitle:   "Inspect HEX, RGB, HSL, OKLCH, CSS variables, and WCAG contrast ratios",
+				SubtitleZH: "可视化取色盘与 HEX / RGB / RGBA / HSL / OKLCH / WCAG 对比度实时互转",
+				Keywords:   []string{"color", "hex", "rgb", "hsl", "oklch", "picker", "颜色", "取色", "色值"},
 				Mode:       core.ModeInlineView,
 				SuperPanel: true,
 				Triggers: []core.TriggerRule{
 					{Kind: core.TriggerKeyword, Keyword: "color"},
 					{Kind: core.TriggerRegex, Semantic: core.PayloadColor, Priority: 75},
+				},
+			},
+			{
+				Code:       "color.image_info",
+				Title:      "Image Inspector & Palette",
+				TitleZH:    "图片信息与主色板提取",
+				Subtitle:   "Inspect image dimensions, format, dominant color palette, and save PNG",
+				SubtitleZH: "查看剪贴板截图或本地图片分辨率、格式、提取前 6 主色调并导出 PNG",
+				Keywords:   []string{"image", "img", "palette", "screenshot", "dominant", "图片", "主色", "取色板"},
+				Mode:       core.ModeInlineView,
+				SuperPanel: true,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "img"},
+					{Kind: core.TriggerKeyword, Keyword: "palette"},
+					{Kind: core.TriggerImage, Priority: 70},
+					{Kind: core.TriggerFiles, Extensions: []string{".png", ".jpg", ".jpeg", ".gif"}, MaxLen: 1, Priority: 50},
 				},
 			},
 			{
@@ -86,10 +110,10 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 	rgbStr := fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8)
 	h, sat, l := rgbToHSL(r8, g8, b8)
 	hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
-	sub := "Press Enter to open interactive Color Picker & WCAG Contrast Inspector"
+	sub := "Press Enter to open interactive Color Picker, OKLCH & WCAG Contrast Inspector"
 	badge := "Color"
 	if i18n.PeekZH() {
-		sub = "按 Enter 打开可视化取色盘与 WCAG 对比度检测面板"
+		sub = "按 Enter 打开可视化取色盘、OKLCH 与 WCAG 对比度检测面板"
 		badge = "颜色识别"
 	}
 	return []core.Candidate{
@@ -116,12 +140,16 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 // ExecuteInstant is unused for color_notes.
 func (p *Provider) ExecuteInstant(string, string, core.Payload, core.HostContext) bool { return false }
 
-// OpenSession opens either the Color Converter or the Multi-Tab Scratchpad.
+// OpenSession opens Color Converter, Image Inspector, or Multi-Tab Scratchpad.
 func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
-	if ctx.FeatureCode == "color.convert" {
+	switch ctx.FeatureCode {
+	case "color.convert":
 		return newColorSession(ctx)
+	case "color.image_info":
+		return newImageInfoSession(ctx)
+	default:
+		return newNotesSession(p.notesStore, ctx)
 	}
-	return newNotesSession(p.notesStore, ctx)
 }
 
 // --- 1. Color Picker & Converter ---
@@ -141,7 +169,7 @@ func newColorSession(ctx core.SessionContext) *colorSession {
 		initCol = parsed
 	}
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set(i18n.T("输入 #RRGGBB 或 rgb(r, g, b) 快速定位颜色…", "Type #RRGGBB or rgb(r, g, b) to jump to a color…"))
+		ctx.SubPlaceholder.Set(i18n.T("输入 #RRGGBB、rgb(r,g,b)、rgba(...) 或 hsl(h,s%,l%)…", "Type #RRGGBB, rgb(...), rgba(...), or hsl(...) to jump…"))
 	}
 	return &colorSession{
 		ctx:   ctx,
@@ -149,13 +177,43 @@ func newColorSession(ctx core.SessionContext) *colorSession {
 	}
 }
 
-func (cs *colorSession) ManifestID() string         { return "color_notes" }
-func (cs *colorSession) FeatureCode() string        { return "color.convert" }
-func (cs *colorSession) Title() string              { return i18n.T("取色器", "Color Picker") }
-func (cs *colorSession) Icon() *ui.SVG              { return uikit.IconPalette }
-func (cs *colorSession) PreferredHeight() int       { return 500 }
-func (cs *colorSession) Close()                     {}
-func (cs *colorSession) Actions() []core.ActionItem { return nil }
+func (cs *colorSession) ManifestID() string   { return "color_notes" }
+func (cs *colorSession) FeatureCode() string  { return "color.convert" }
+func (cs *colorSession) Title() string        { return i18n.T("取色器", "Color Picker") }
+func (cs *colorSession) Icon() *ui.SVG        { return uikit.IconPalette }
+func (cs *colorSession) PreferredHeight() int { return 520 }
+func (cs *colorSession) Close()               {}
+
+func (cs *colorSession) copyColorValue(v string) {
+	if cs.ctx.CopyText != nil {
+		cs.ctx.CopyText(v)
+	}
+	if cs.ctx.Toast != nil {
+		cs.ctx.Toast(i18n.T("已复制 ", "Copied ") + v)
+	}
+}
+
+func (cs *colorSession) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "copy-hex", Title: i18n.T("复制 HEX 色值", "Copy HEX Color"), Run: func() {
+			r8, g8, b8, _ := colorRGBA8(cs.color.Peek())
+			cs.copyColorValue(fmt.Sprintf("#%02X%02X%02X", r8, g8, b8))
+		}},
+		{ID: "copy-rgb", Title: i18n.T("复制 RGB 色值", "Copy RGB Color"), Run: func() {
+			r8, g8, b8, _ := colorRGBA8(cs.color.Peek())
+			cs.copyColorValue(fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8))
+		}},
+		{ID: "copy-hsl", Title: i18n.T("复制 HSL 色值", "Copy HSL Color"), Run: func() {
+			r8, g8, b8, _ := colorRGBA8(cs.color.Peek())
+			h, sat, l := rgbToHSL(r8, g8, b8)
+			cs.copyColorValue(fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l))
+		}},
+		{ID: "copy-oklch", Title: i18n.T("复制 OKLCH 色值", "Copy OKLCH Color"), Run: func() {
+			r8, g8, b8, _ := colorRGBA8(cs.color.Peek())
+			cs.copyColorValue(formatOKLCH(r8, g8, b8))
+		}},
+	}
+}
 
 func (cs *colorSession) Render() {
 	if cs.ctx.SubInput != nil {
@@ -182,6 +240,7 @@ func (cs *colorSession) Render() {
 				rgbaStr := fmt.Sprintf("rgba(%d, %d, %d, %.2f)", r8, g8, b8, float64(a8)/255.0)
 				h, sat, l := rgbToHSL(r8, g8, b8)
 				hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
+				oklchStr := formatOKLCH(r8, g8, b8)
 				cssVar := fmt.Sprintf("--accent-color: %s;", hexStr)
 
 				lum := relativeLuminance(r8, g8, b8)
@@ -203,20 +262,13 @@ func (cs *colorSession) Render() {
 					ui.Text(hexStr + "   ·   " + rgbStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(14))
 				})
 
-				cp := func(v string) {
-					if cs.ctx.CopyText != nil {
-						cs.ctx.CopyText(v)
-					}
-					if cs.ctx.Toast != nil {
-						cs.ctx.Toast(i18n.T("已复制 ", "Copied ") + v)
-					}
-				}
-				uikit.RenderKVCard("HEX", hexStr, cpLbl, cp)
-				uikit.RenderKVCard("HEX8 (Alpha)", hex8Str, cpLbl, cp)
-				uikit.RenderKVCard("RGB", rgbStr, cpLbl, cp)
-				uikit.RenderKVCard("RGBA", rgbaStr, cpLbl, cp)
-				uikit.RenderKVCard("HSL", hslStr, cpLbl, cp)
-				uikit.RenderKVCard("CSS Variable", cssVar, cpLbl, cp)
+				uikit.RenderKVCard("HEX", hexStr, cpLbl, cs.copyColorValue)
+				uikit.RenderKVCard("HEX8 (Alpha)", hex8Str, cpLbl, cs.copyColorValue)
+				uikit.RenderKVCard("RGB", rgbStr, cpLbl, cs.copyColorValue)
+				uikit.RenderKVCard("RGBA", rgbaStr, cpLbl, cs.copyColorValue)
+				uikit.RenderKVCard("HSL", hslStr, cpLbl, cs.copyColorValue)
+				uikit.RenderKVCard("OKLCH", oklchStr, cpLbl, cs.copyColorValue)
+				uikit.RenderKVCard("CSS Variable", cssVar, cpLbl, cs.copyColorValue)
 
 				whiteContrast := (1.0 + 0.05) / (lum + 0.05)
 				blackContrast := (lum + 0.05) / (0.0 + 0.05)
@@ -233,7 +285,7 @@ func (cs *colorSession) Render() {
 					"WCAG Contrast",
 					fmt.Sprintf("White %.2f:1 (%s)  ·  Black %.2f:1 (%s)", whiteContrast, wcagTag(whiteContrast), blackContrast, wcagTag(blackContrast)),
 					cpLbl,
-					cp,
+					cs.copyColorValue,
 				)
 			})
 		})
@@ -245,11 +297,18 @@ func parseCSSColor(raw string) (s.Color, bool) {
 	if strings.HasPrefix(t, "#") {
 		hexPart := t[1:]
 		switch len(hexPart) {
-		case 3:
+		case 3, 4:
 			r, err1 := strconv.ParseUint(strings.Repeat(string(hexPart[0]), 2), 16, 8)
 			g, err2 := strconv.ParseUint(strings.Repeat(string(hexPart[1]), 2), 16, 8)
 			b, err3 := strconv.ParseUint(strings.Repeat(string(hexPart[2]), 2), 16, 8)
 			if err1 == nil && err2 == nil && err3 == nil {
+				if len(hexPart) == 4 {
+					a, err4 := strconv.ParseUint(strings.Repeat(string(hexPart[3]), 2), 16, 8)
+					if err4 != nil {
+						return s.Color{}, false
+					}
+					return s.RGBA(uint8(r), uint8(g), uint8(b), float32(a)/255.0), true
+				}
 				return s.RGB(uint8(r), uint8(g), uint8(b)), true
 			}
 		case 6, 8:
@@ -259,9 +318,11 @@ func parseCSSColor(raw string) (s.Color, bool) {
 			if err1 == nil && err2 == nil && err3 == nil {
 				col := s.RGB(uint8(r), uint8(g), uint8(b))
 				if len(hexPart) == 8 {
-					if a, err4 := strconv.ParseUint(hexPart[6:8], 16, 8); err4 == nil {
-						col = s.RGBA(uint8(r), uint8(g), uint8(b), float32(a)/255.0)
+					a, err4 := strconv.ParseUint(hexPart[6:8], 16, 8)
+					if err4 != nil {
+						return s.Color{}, false
 					}
+					col = s.RGBA(uint8(r), uint8(g), uint8(b), float32(a)/255.0)
 				}
 				return col, true
 			}
@@ -279,7 +340,91 @@ func parseCSSColor(raw string) (s.Color, bool) {
 			}
 		}
 	}
+	if strings.HasPrefix(lower, "rgba(") && strings.HasSuffix(lower, ")") {
+		inner := strings.Split(lower[5:len(lower)-1], ",")
+		if len(inner) == 4 {
+			r, e1 := strconv.Atoi(strings.TrimSpace(inner[0]))
+			g, e2 := strconv.Atoi(strings.TrimSpace(inner[1]))
+			b, e3 := strconv.Atoi(strings.TrimSpace(inner[2]))
+			a, e4 := parseAlpha(inner[3])
+			if e1 == nil && e2 == nil && e3 == nil && e4 == nil {
+				return s.RGBA(uint8(clampInt(r, 0, 255)), uint8(clampInt(g, 0, 255)), uint8(clampInt(b, 0, 255)), a), true
+			}
+		}
+	}
+	if (strings.HasPrefix(lower, "hsl(") || strings.HasPrefix(lower, "hsla(")) && strings.HasSuffix(lower, ")") {
+		isHSLA := strings.HasPrefix(lower, "hsla(")
+		start := 4
+		if isHSLA {
+			start = 5
+		}
+		inner := strings.Split(lower[start:len(lower)-1], ",")
+		if (isHSLA && len(inner) == 4) || (!isHSLA && len(inner) == 3) {
+			h, e1 := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(inner[0]), "deg")), 64)
+			sat, e2 := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(inner[1]), "%")), 64)
+			l, e3 := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(inner[2]), "%")), 64)
+			a := float32(1.0)
+			var e4 error
+			if isHSLA {
+				a, e4 = parseAlpha(inner[3])
+			}
+			if e1 == nil && e2 == nil && e3 == nil && e4 == nil {
+				r8, g8, b8 := hslToRGB(h, sat, l)
+				if isHSLA {
+					return s.RGBA(r8, g8, b8, a), true
+				}
+				return s.RGB(r8, g8, b8), true
+			}
+		}
+	}
 	return s.Color{}, false
+}
+
+func parseAlpha(raw string) (float32, error) {
+	t := strings.TrimSpace(raw)
+	if strings.HasSuffix(t, "%") {
+		v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(t, "%")), 64)
+		if err != nil {
+			return 0, err
+		}
+		return float32(max(0.0, min(1.0, v/100.0))), nil
+	}
+	v, err := strconv.ParseFloat(t, 64)
+	if err != nil {
+		return 0, err
+	}
+	return float32(max(0.0, min(1.0, v))), nil
+}
+
+func hslToRGB(hDeg, satPct, lPct float64) (uint8, uint8, uint8) {
+	h := math.Mod(hDeg, 360)
+	if h < 0 {
+		h += 360
+	}
+	sat := max(0.0, min(100.0, satPct)) / 100.0
+	l := max(0.0, min(100.0, lPct)) / 100.0
+	c := (1 - math.Abs(2*l-1)) * sat
+	x := c * (1 - math.Abs(math.Mod(h/60.0, 2)-1))
+	m := l - c/2
+	var r1, g1, b1 float64
+	switch {
+	case h < 60:
+		r1, g1, b1 = c, x, 0
+	case h < 120:
+		r1, g1, b1 = x, c, 0
+	case h < 180:
+		r1, g1, b1 = 0, c, x
+	case h < 240:
+		r1, g1, b1 = 0, x, c
+	case h < 300:
+		r1, g1, b1 = x, 0, c
+	default:
+		r1, g1, b1 = c, 0, x
+	}
+	toByte := func(v float64) uint8 {
+		return uint8(clampInt(int(math.Round((v+m)*255.0)), 0, 255))
+	}
+	return toByte(r1), toByte(g1), toByte(b1)
 }
 
 func colorRGBA8(c s.Color) (uint8, uint8, uint8, uint8) {
@@ -316,6 +461,44 @@ func rgbToHSL(r8, g8, b8 uint8) (int, int, int) {
 	return int(math.Round(h * 360)), int(math.Round(sat * 100)), int(math.Round(l * 100))
 }
 
+// rgbToOKLCH converts 8-bit sRGB to perceptual OKLCH (L in [0,1], C >= 0, H in [0,360)).
+func rgbToOKLCH(r8, g8, b8 uint8) (float64, float64, float64) {
+	lin := func(v uint8) float64 {
+		c := float64(v) / 255.0
+		if c <= 0.04045 {
+			return c / 12.92
+		}
+		return math.Pow((c+0.055)/1.055, 2.4)
+	}
+	r, g, b := lin(r8), lin(g8), lin(b8)
+	l := 0.4122214708*r + 0.5363325363*g + 0.0514459929*b
+	m := 0.2119034982*r + 0.6806995451*g + 0.1073969566*b
+	sv := 0.0883024619*r + 0.2817188376*g + 0.6299787005*b
+
+	l3 := math.Cbrt(l)
+	m3 := math.Cbrt(m)
+	s3 := math.Cbrt(sv)
+
+	L := 0.2104542553*l3 + 0.7936177850*m3 - 0.0040720468*s3
+	A := 1.9779984951*l3 - 2.4285922050*m3 + 0.4505937099*s3
+	B := 0.0259040371*l3 + 0.7827717662*m3 - 0.8086757660*s3
+
+	C := math.Hypot(A, B)
+	H := math.Atan2(B, A) * 180.0 / math.Pi
+	if H < 0 {
+		H += 360.0
+	}
+	if C < 1e-4 {
+		H = 0
+	}
+	return max(0, min(1, L)), C, H
+}
+
+func formatOKLCH(r8, g8, b8 uint8) string {
+	L, C, H := rgbToOKLCH(r8, g8, b8)
+	return fmt.Sprintf("oklch(%.1f%% %.3f %.1f)", L*100.0, C, H)
+}
+
 func relativeLuminance(r8, g8, b8 uint8) float64 {
 	lin := func(v uint8) float64 {
 		c := float64(v) / 255.0
@@ -329,7 +512,343 @@ func relativeLuminance(r8, g8, b8 uint8) float64 {
 
 func clampInt(v, lo, hi int) int { return max(lo, min(v, hi)) }
 
-// --- 2. Multi-Tab Quick Scratchpad ---
+// --- 2. Image Inspector & Dominant Palette Extractor ---
+
+// DominantColor represents a quantized palette swatch extracted from an image.
+type DominantColor struct {
+	R, G, B uint8
+	Hex     string
+	Share   float64
+}
+
+type imageInspection struct {
+	Label   string
+	Format  string
+	Width   int
+	Height  int
+	Bytes   int
+	PNGData []byte
+	Bitmap  *ui.Bitmap
+	Palette []DominantColor
+	Err     string
+}
+
+type imageInfoSession struct {
+	ctx  core.SessionContext
+	info *ui.Signal[imageInspection]
+}
+
+func newImageInfoSession(ctx core.SessionContext) *imageInfoSession {
+	if ctx.SubPlaceholder != nil {
+		ctx.SubPlaceholder.Set(i18n.T("粘贴图片或点击下方按钮选择本地图片文件进行解析…", "Paste an image or click Pick Image to inspect dimensions & palette…"))
+	}
+	var initInfo imageInspection
+	switch {
+	case len(ctx.Payload.ImagePNG) > 0:
+		initInfo = inspectImageBytes(i18n.T("剪贴板图片", "Clipboard Image"), ctx.Payload.ImagePNG)
+	case len(ctx.Payload.Files) > 0:
+		if data, err := os.ReadFile(ctx.Payload.Files[0]); err == nil {
+			initInfo = inspectImageBytes(filepath.Base(ctx.Payload.Files[0]), data)
+		} else {
+			initInfo = imageInspection{Err: err.Error()}
+		}
+	}
+	return &imageInfoSession{
+		ctx:  ctx,
+		info: ui.NewSignalFunc(initInfo, nil),
+	}
+}
+
+func inspectImageBytes(label string, raw []byte) imageInspection {
+	if len(raw) == 0 {
+		return imageInspection{Err: "empty image data"}
+	}
+	img, format, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return imageInspection{Label: label, Bytes: len(raw), Err: err.Error()}
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+
+	pngBytes := raw
+	if format != "png" {
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err == nil {
+			pngBytes = buf.Bytes()
+		}
+	}
+	bmp, _ := ui.DecodeBitmap(pngBytes)
+	return imageInspection{
+		Label:   label,
+		Format:  strings.ToUpper(format),
+		Width:   w,
+		Height:  h,
+		Bytes:   len(raw),
+		PNGData: pngBytes,
+		Bitmap:  bmp,
+		Palette: ExtractDominantColors(img, 6),
+	}
+}
+
+// ExtractDominantColors quantizes image pixels into RGB buckets and returns up to limit distinct dominant colors.
+func ExtractDominantColors(img image.Image, limit int) []DominantColor {
+	if img == nil || limit <= 0 {
+		return nil
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	step := max(1, int(math.Sqrt(float64(w*h)/12000.0)))
+
+	type bucket struct {
+		count int
+		sumR  int64
+		sumG  int64
+		sumB  int64
+	}
+	buckets := map[uint16]*bucket{}
+	total := 0
+	for y := b.Min.Y; y < b.Max.Y; y += step {
+		for x := b.Min.X; x < b.Max.X; x += step {
+			r32, g32, b32, a32 := img.At(x, y).RGBA()
+			if a32 < 0x4000 {
+				continue
+			}
+			r8, g8, b8 := uint8(r32>>8), uint8(g32>>8), uint8(b32>>8)
+			// 4 bits per channel (4096 buckets)
+			key := uint16(r8>>4)<<8 | uint16(g8>>4)<<4 | uint16(b8>>4)
+			bk := buckets[key]
+			if bk == nil {
+				bk = &bucket{}
+				buckets[key] = bk
+			}
+			bk.count++
+			bk.sumR += int64(r8)
+			bk.sumG += int64(g8)
+			bk.sumB += int64(b8)
+			total++
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+
+	type scored struct {
+		r, g, b uint8
+		count   int
+	}
+	list := make([]scored, 0, len(buckets))
+	for _, bk := range buckets {
+		list = append(list, scored{
+			r:     uint8(bk.sumR / int64(bk.count)),
+			g:     uint8(bk.sumG / int64(bk.count)),
+			b:     uint8(bk.sumB / int64(bk.count)),
+			count: bk.count,
+		})
+	}
+	slices.SortFunc(list, func(a, b scored) int {
+		return cmp.Compare(b.count, a.count)
+	})
+
+	var out []DominantColor
+	for _, c := range list {
+		tooClose := false
+		for _, prev := range out {
+			dr := int(c.r) - int(prev.R)
+			dg := int(c.g) - int(prev.G)
+			db := int(c.b) - int(prev.B)
+			if dr*dr+dg*dg+db*db < 38*38 {
+				tooClose = true
+				break
+			}
+		}
+		if tooClose {
+			continue
+		}
+		out = append(out, DominantColor{
+			R:     c.r,
+			G:     c.g,
+			B:     c.b,
+			Hex:   fmt.Sprintf("#%02X%02X%02X", c.r, c.g, c.b),
+			Share: float64(c.count) / float64(total),
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	if a <= 0 {
+		return 1
+	}
+	return a
+}
+
+func (is *imageInfoSession) ManifestID() string   { return "color_notes" }
+func (is *imageInfoSession) FeatureCode() string  { return "color.image_info" }
+func (is *imageInfoSession) Title() string        { return i18n.T("图片分析与取色", "Image Inspector") }
+func (is *imageInfoSession) Icon() *ui.SVG        { return uikit.IconPalette }
+func (is *imageInfoSession) PreferredHeight() int { return 540 }
+func (is *imageInfoSession) Close()               {}
+
+func (is *imageInfoSession) pickImageFile() {
+	win := mygo.CurrentWindow()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:  win,
+			Title:   "Select Image File",
+			Filters: []mygo.FileFilter{{Name: "Images", Extensions: []string{"png", "jpg", "jpeg", "gif"}}},
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil {
+			return
+		}
+		insp := inspectImageBytes(filepath.Base(paths[0]), data)
+		if win != nil {
+			win.Update(func() { is.info.Set(insp) })
+		} else {
+			is.info.Set(insp)
+		}
+	}()
+}
+
+func (is *imageInfoSession) pasteFromClipboard() {
+	data := mygo.Clipboard.ReadImage()
+	if len(data) == 0 {
+		if is.ctx.Toast != nil {
+			is.ctx.Toast(i18n.T("剪贴板中没有图片", "No image in clipboard"))
+		}
+		return
+	}
+	is.info.Set(inspectImageBytes(i18n.T("剪贴板图片", "Clipboard Image"), data))
+}
+
+func (is *imageInfoSession) savePNG() {
+	cur := is.info.Peek()
+	if len(cur.PNGData) == 0 {
+		return
+	}
+	win := mygo.CurrentWindow()
+	data := slices.Clone(cur.PNGData)
+	go func() {
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:      win,
+			DefaultPath: "image.png",
+		})
+		if err != nil || path == "" {
+			return
+		}
+		_ = store.WriteFileAtomic(path, data)
+		if win != nil && is.ctx.Toast != nil {
+			win.Update(func() { is.ctx.Toast(i18n.T("已保存 PNG 至 ", "Saved PNG to ") + path) })
+		}
+	}()
+}
+
+func (is *imageInfoSession) Actions() []core.ActionItem {
+	return []core.ActionItem{
+		{ID: "pick-image", Title: i18n.T("选择本地图片文件…", "Pick Local Image…"), Run: is.pickImageFile},
+		{ID: "paste-image", Title: i18n.T("从剪贴板读取图片", "Paste Image from Clipboard"), Run: is.pasteFromClipboard},
+		{ID: "save-png", Title: i18n.T("导出保存为 PNG…", "Save Image as PNG…"), Run: is.savePNG},
+		{ID: "copy-palette", Title: i18n.T("复制全部主色 HEX 列表", "Copy All Palette HEX Codes"), Run: func() {
+			cur := is.info.Peek()
+			if len(cur.Palette) == 0 {
+				return
+			}
+			var hexes []string
+			for _, c := range cur.Palette {
+				hexes = append(hexes, c.Hex)
+			}
+			out := strings.Join(hexes, ", ")
+			if is.ctx.CopyText != nil {
+				is.ctx.CopyText(out)
+			}
+			if is.ctx.Toast != nil {
+				is.ctx.Toast(i18n.T("已复制主色板: ", "Copied palette: ") + out)
+			}
+		}},
+	}
+}
+
+func (is *imageInfoSession) Render() {
+	ui.Column().Style(uikit.PageFill).Children(func() {
+		ui.Row().Style(uikit.ToolbarRow).Children(func() {
+			ui.PrimaryButton(i18n.TFunc("选择图片…", "Pick Image…")).Style(uikit.SquareControl).OnClick(is.pickImageFile)
+			ui.Button(i18n.TFunc("从剪贴板读取", "Paste Clipboard")).Style(uikit.SquareControl).OnClick(is.pasteFromClipboard)
+			ui.Spacer()
+			ui.Button(i18n.TFunc("保存 PNG…", "Save PNG…")).Style(uikit.SquareControl).OnClick(is.savePNG)
+		})
+		ui.Divider()
+		ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(12)).Children(func() {
+			ui.Dynamic(func() {
+				cur := is.info.Get()
+				if cur.Err != "" {
+					ui.Text("Image decode error: " + cur.Err).Style(s.TextColor(s.Palette.Danger))
+					return
+				}
+				if cur.Width == 0 || cur.Height == 0 {
+					ui.Text(i18n.T("暂无图片。请先截图后唤起，或点击上方「选择图片…」/「从剪贴板读取」。", "No image loaded. Copy an image or click Pick Image / Paste Clipboard above.")).
+						Style(s.TextColor(s.Palette.TextMuted))
+					return
+				}
+
+				g := gcdInt(cur.Width, cur.Height)
+				meta := fmt.Sprintf("%s  ·  %d × %d px (%d:%d)  ·  %s  ·  %.1f KiB",
+					cur.Label, cur.Width, cur.Height, cur.Width/g, cur.Height/g, cur.Format, float64(cur.Bytes)/1024.0)
+				ui.Text(meta).Style(uikit.SectionHeading)
+
+				if cur.Bitmap != nil {
+					ui.Box().Style(uikit.CardBox, s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Image(cur.Bitmap).Style(s.MaxWidth(s.Fill), s.MaxHeight(220), s.Radius(0))
+					})
+				}
+
+				if len(cur.Palette) > 0 {
+					ui.Text(i18n.T("主色板提取 (点击复制或进入取色器)", "Dominant Color Palette")).Style(uikit.SectionHeading)
+					cpLbl := i18n.T("复制", "Copy")
+					openLbl := i18n.T("取色器", "Inspect")
+					for _, sw := range cur.Palette {
+						swCopy := sw
+						col := s.RGB(swCopy.R, swCopy.G, swCopy.B)
+						ui.Row().Style(uikit.CardRow).Children(func() {
+							ui.Box().Style(s.Width(28), s.Height(28), s.Radius(0), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Background(col), s.NoShrink(true))
+							ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+								ui.Text(swCopy.Hex).Style(s.Font("monospace"), s.FontSize(13), s.FontWeight(s.Bold))
+								ui.Text(fmt.Sprintf("rgb(%d, %d, %d)  ·  %s  ·  %.1f%%", swCopy.R, swCopy.G, swCopy.B, formatOKLCH(swCopy.R, swCopy.G, swCopy.B), swCopy.Share*100)).
+									Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							})
+							ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() {
+								if is.ctx.CopyText != nil {
+									is.ctx.CopyText(swCopy.Hex)
+								}
+								if is.ctx.Toast != nil {
+									is.ctx.Toast(i18n.T("已复制 ", "Copied ") + swCopy.Hex)
+								}
+							})
+							if is.ctx.SwitchFeature != nil {
+								ui.Button(openLbl).Style(uikit.SquareControl).OnClick(func() {
+									is.ctx.SwitchFeature("color.convert", core.InspectText(swCopy.Hex))
+								})
+							}
+						})
+					}
+				}
+			})
+		})
+	})
+}
+
+// --- 3. Multi-Tab Quick Scratchpad ---
 
 type notesSession struct {
 	store      *store.NotesStore

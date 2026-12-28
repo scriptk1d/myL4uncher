@@ -21,9 +21,10 @@ type NoteTab struct {
 
 // NotesStore manages persistent multi-tab scratchpad notes.
 type NotesStore struct {
-	mu   sync.RWMutex
-	path string
-	tabs []NoteTab
+	mu      sync.RWMutex
+	writeMu sync.Mutex
+	path    string
+	tabs    []NoteTab
 }
 
 // NewNotesStore loads notes from filePath or seeds a default welcome scratchpad.
@@ -58,6 +59,23 @@ func (s *NotesStore) Tabs() []NoteTab {
 	return slices.Clone(s.tabs)
 }
 
+func (s *NotesStore) persistAsync() {
+	if s.path == "" {
+		return
+	}
+	path := s.path
+	go func() {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		s.mu.RLock()
+		snap, err := json.MarshalIndent(s.tabs, "", "  ")
+		s.mu.RUnlock()
+		if err == nil && len(snap) > 0 {
+			_ = WriteFileAtomic(path, snap)
+		}
+	}()
+}
+
 // SaveTab updates or appends tab and persists to disk.
 func (s *NotesStore) SaveTab(tab NoteTab) {
 	tab.UpdatedAt = time.Now().Unix()
@@ -71,13 +89,8 @@ func (s *NotesStore) SaveTab(tab NoteTab) {
 	} else {
 		s.tabs = append(s.tabs, tab)
 	}
-	snap, _ := json.MarshalIndent(s.tabs, "", "  ")
-	path := s.path
 	s.mu.Unlock()
-
-	if path != "" && len(snap) > 0 {
-		go func() { _ = WriteFileAtomic(path, snap) }()
-	}
+	s.persistAsync()
 }
 
 // CreateTab creates and persists a new scratchpad tab with optional initial text.
@@ -95,13 +108,8 @@ func (s *NotesStore) CreateTab(title, content string) NoteTab {
 		UpdatedAt: time.Now().Unix(),
 	}
 	s.tabs = append(s.tabs, tab)
-	snap, _ := json.MarshalIndent(s.tabs, "", "  ")
-	path := s.path
 	s.mu.Unlock()
-
-	if path != "" && len(snap) > 0 {
-		go func() { _ = WriteFileAtomic(path, snap) }()
-	}
+	s.persistAsync()
 	return tab
 }
 
@@ -120,12 +128,7 @@ func (s *NotesStore) DeleteTab(id string) []NoteTab {
 		}}
 	}
 	out := slices.Clone(s.tabs)
-	snap, _ := json.MarshalIndent(s.tabs, "", "  ")
-	path := s.path
 	s.mu.Unlock()
-
-	if path != "" && len(snap) > 0 {
-		go func() { _ = WriteFileAtomic(path, snap) }()
-	}
+	s.persistAsync()
 	return out
 }

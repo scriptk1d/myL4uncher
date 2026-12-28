@@ -20,6 +20,7 @@ type DetachedHost struct {
 	AlwaysOnTop    *ui.Signal[bool]
 	SetAlwaysOnTop func(bool)
 	CloseWindow    func()
+	SetToast       func(func(string))
 
 	paletteCtrl *palette.Controller
 }
@@ -57,6 +58,9 @@ func NewDetachedHost(
 func (d *DetachedHost) View() {
 	c := ui.Current()
 	uikit.ApplyRootSurface(c, false, true)
+	if d.SetToast != nil {
+		d.SetToast(c.Toast)
+	}
 
 	ui.Shortcut(ui.Cmd, ui.KeyK, func() { d.paletteCtrl.Toggle() })
 	ui.Shortcut(ui.Cmd, ui.KeyW, func() {

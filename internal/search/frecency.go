@@ -1,12 +1,14 @@
 package search
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -22,6 +24,7 @@ type FrecencyEntry struct {
 // items a user launches most recently and frequently rank higher.
 type FrecencyTracker struct {
 	mu      sync.RWMutex
+	writeMu sync.Mutex
 	path    string
 	entries map[string]FrecencyEntry
 }
@@ -57,12 +60,20 @@ func (f *FrecencyTracker) Record(id string) {
 		Score:    decayed,
 		LastUnix: now,
 	}
-	snap := f.snapshotBytesLocked()
 	path := f.path
 	f.mu.Unlock()
 
-	if path != "" && len(snap) > 0 {
-		go func() { _ = atomicWrite(path, snap) }()
+	if path != "" {
+		go func() {
+			f.writeMu.Lock()
+			defer f.writeMu.Unlock()
+			f.mu.RLock()
+			snap := f.snapshotBytesLocked()
+			f.mu.RUnlock()
+			if len(snap) > 0 {
+				_ = atomicWrite(path, snap)
+			}
+		}()
 	}
 }
 
@@ -106,13 +117,12 @@ func (f *FrecencyTracker) RecentIDs(limit int) []string {
 	}
 	f.mu.RUnlock()
 
-	for i := 0; i < len(list); i++ {
-		for j := i + 1; j < len(list); j++ {
-			if list[j].score > list[i].score {
-				list[i], list[j] = list[j], list[i]
-			}
+	slices.SortFunc(list, func(a, b pair) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
 		}
-	}
+		return cmp.Compare(a.id, b.id)
+	})
 	if len(list) > limit {
 		list = list[:limit]
 	}
@@ -125,6 +135,8 @@ func (f *FrecencyTracker) RecentIDs(limit int) []string {
 
 // Reset clears all recorded frecency history.
 func (f *FrecencyTracker) Reset() error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
 	f.mu.Lock()
 	f.entries = make(map[string]FrecencyEntry)
 	path := f.path

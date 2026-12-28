@@ -216,14 +216,20 @@ type registryScanState struct {
 var (
 	activeScanMu sync.Mutex
 	activeScan   *registryScanState
-	pinnedBytes  [][]byte
+	cstrMu       sync.Mutex
+	cstrPool     = map[string][]byte{}
 	pinnedTypes  [][]uintptr
 	pinnedMsgs   [][]wlMessage
 )
 
 func cstr(s string) *byte {
+	cstrMu.Lock()
+	defer cstrMu.Unlock()
+	if b, ok := cstrPool[s]; ok {
+		return &b[0]
+	}
 	b := append([]byte(s), 0)
-	pinnedBytes = append(pinnedBytes, b)
+	cstrPool[s] = b
 	return &b[0]
 }
 

@@ -50,6 +50,7 @@ type Config struct {
 	DisabledFeatures       map[string]bool     `json:"disabled_features"`
 	PinnedSuperPanel       map[string]bool     `json:"pinned_super_panel"`
 	ExtraAppDirs           []string            `json:"extra_app_dirs"`
+	ExcludedAppPatterns    []string            `json:"excluded_app_patterns"`
 	WebBangs               []WebBang           `json:"web_bangs"`
 }
 
@@ -100,14 +101,16 @@ func DefaultConfig() Config {
 			"color.convert":      true,
 			"navigator.web_open": true,
 		},
-		ExtraAppDirs: nil,
-		WebBangs:     DefaultWebBangs(),
+		ExtraAppDirs:        nil,
+		ExcludedAppPatterns: nil,
+		WebBangs:            DefaultWebBangs(),
 	}
 }
 
 // ConfigStore manages thread-safe reading and atomic persistence of Config.
 type ConfigStore struct {
 	mu        sync.RWMutex
+	writeMu   sync.Mutex
 	path      string
 	cfg       Config
 	listeners []func(Config)
@@ -231,7 +234,9 @@ func (s *ConfigStore) Update(fn func(*Config)) error {
 		var data []byte
 		data, err = json.MarshalIndent(next, "", "  ")
 		if err == nil {
+			s.writeMu.Lock()
 			err = WriteFileAtomic(path, data)
+			s.writeMu.Unlock()
 		}
 	}
 	for _, l := range listeners {
@@ -251,11 +256,12 @@ func cloneConfig(c Config) Config {
 	out := c
 	out.FeatureShortcuts = make(map[string]string, len(c.FeatureShortcuts))
 	for k, v := range c.FeatureShortcuts {
-		out.FeatureShortcuts[k] = v
+		if v != "" {
+			out.FeatureShortcuts[k] = v
+		}
 	}
 	out.CustomAliases = make(map[string][]string, len(c.CustomAliases))
 	for k, v := range c.CustomAliases {
-		out.FeatureShortcuts[k] = out.FeatureShortcuts[k] // no-op safe
 		out.CustomAliases[k] = append([]string(nil), v...)
 	}
 	out.DisabledFeatures = make(map[string]bool, len(c.DisabledFeatures))
@@ -267,6 +273,7 @@ func cloneConfig(c Config) Config {
 		out.PinnedSuperPanel[k] = v
 	}
 	out.ExtraAppDirs = append([]string(nil), c.ExtraAppDirs...)
+	out.ExcludedAppPatterns = append([]string(nil), c.ExcludedAppPatterns...)
 	out.WebBangs = append([]WebBang(nil), c.WebBangs...)
 	return out
 }

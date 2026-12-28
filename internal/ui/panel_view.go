@@ -43,6 +43,7 @@ type PanelCallbacks struct {
 	OnResizeHeight   func(heightDIP int)
 	OnDetachSession  func(sess core.ToolSession, subInput *ui.Signal[string], subPlaceholder *ui.Signal[string])
 	OnOpenWindowSess func(sess core.ToolSession)
+	OnOpenDetached   func(featureCode string, payload core.Payload)
 	OnOpenSettings   func()
 	OnCopyText       func(text string)
 	OnReadClip       func() core.Payload
@@ -194,6 +195,11 @@ func (p *PanelController) DetachActive() {
 	sess := p.ActiveSession.Peek()
 	if sess == nil {
 		if cand, ok := p.selectedCandidate(); ok && cand.Mode == core.ModeInlineView && cand.FeatureCode != "" {
+			if p.cb.OnOpenDetached != nil {
+				p.hide()
+				p.cb.OnOpenDetached(cand.FeatureCode, cand.Payload)
+				return
+			}
 			if _, _, prov, found := p.registry.LookupFeature(cand.FeatureCode); found && p.cb.OnDetachSession != nil {
 				subSig := ui.NewSignal("")
 				subPh := ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
@@ -261,6 +267,18 @@ func (p *PanelController) hostContext() core.HostContext {
 			eff := payload
 			if eff.IsEmpty() {
 				eff = p.effectivePayload()
+			}
+			p.MountFeature(featureCode, eff)
+		},
+		OpenDetached: func(featureCode string, payload core.Payload) {
+			eff := payload
+			if eff.IsEmpty() {
+				eff = p.effectivePayload()
+			}
+			if p.cb.OnOpenDetached != nil {
+				p.hide()
+				p.cb.OnOpenDetached(featureCode, eff)
+				return
 			}
 			p.MountFeature(featureCode, eff)
 		},

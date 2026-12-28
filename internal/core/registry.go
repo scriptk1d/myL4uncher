@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -341,16 +342,25 @@ func evalPayloadTrigger(tr TriggerRule, p Payload) (int, bool) {
 			if tr.MaxLen > 0 && len(p.Files) > tr.MaxLen {
 				return 0, false
 			}
-			if len(tr.Extensions) > 0 {
-				matchedExt := false
+			if tr.Directory != nil || len(tr.Extensions) > 0 {
+				matchedFile := false
 				for _, f := range p.Files {
-					ext := strings.ToLower(filepath.Ext(f))
-					if slices.Contains(tr.Extensions, ext) {
-						matchedExt = true
-						break
+					if tr.Directory != nil {
+						fi, err := os.Stat(f)
+						if err != nil || fi.IsDir() != *tr.Directory {
+							continue
+						}
 					}
+					if len(tr.Extensions) > 0 {
+						ext := strings.ToLower(filepath.Ext(f))
+						if !slices.Contains(tr.Extensions, ext) {
+							continue
+						}
+					}
+					matchedFile = true
+					break
 				}
-				if !matchedExt {
+				if !matchedFile {
 					return 0, false
 				}
 			}
@@ -414,8 +424,17 @@ func (r *Registry) featureToCandidate(
 				}
 			case ModeWindow:
 				if feat.Code == "settings.open" && host.OpenSettings != nil {
-					host.HideLauncher()
+					if host.HideLauncher != nil {
+						host.HideLauncher()
+					}
 					host.OpenSettings()
+					return
+				}
+				if host.OpenDetached != nil {
+					if host.HideLauncher != nil {
+						host.HideLauncher()
+					}
+					host.OpenDetached(feat.Code, payload)
 					return
 				}
 			}
@@ -428,6 +447,9 @@ func (r *Registry) featureToCandidate(
 					FeatureCode: feat.Code,
 					Query:       query,
 					Payload:     payload,
+					CopyText:    host.CopyText,
+					Toast:       host.Toast,
+					RequestHide: host.HideLauncher,
 				})
 				if sess != nil {
 					host.OpenSession(sess, feat.Mode == ModeWindow)
@@ -450,15 +472,71 @@ func (r *Registry) featureToCandidate(
 					Shortcut: "CmdOrCtrl+D",
 					Run: func() {
 						r.RecordUse(id)
+						if host.OpenDetached != nil {
+							if host.HideLauncher != nil {
+								host.HideLauncher()
+							}
+							host.OpenDetached(feat.Code, payload)
+							return
+						}
 						if host.OpenSession != nil {
 							sess := p.OpenSession(SessionContext{
 								FeatureCode: feat.Code,
 								Query:       query,
 								Payload:     payload,
+								CopyText:    host.CopyText,
+								Toast:       host.Toast,
+								RequestHide: host.HideLauncher,
 							})
 							if sess != nil {
-								host.HideLauncher()
+								if host.HideLauncher != nil {
+									host.HideLauncher()
+								}
 								host.OpenSession(sess, true)
+							}
+						}
+					},
+				})
+			}
+			if r.cfgStore != nil {
+				isPinned := r.cfgStore.Get().PinnedSuperPanel[feat.Code]
+				pinTitle := "Pin to Super Panel"
+				pinDetail := "Always show in Super Panel quick launcher"
+				if i18n.PeekZH() {
+					pinTitle = "固定到超级面板"
+					pinDetail = "在超级面板中常驻显示此功能"
+				}
+				if isPinned {
+					pinTitle = "Unpin from Super Panel"
+					pinDetail = "Remove from Super Panel pinned items"
+					if i18n.PeekZH() {
+						pinTitle = "从超级面板取消固定"
+						pinDetail = "不再在超级面板中常驻显示"
+					}
+				}
+				actions = append(actions, ActionItem{
+					ID:     "toggle-super-panel",
+					Title:  pinTitle,
+					Detail: pinDetail,
+					Run: func() {
+						var nowPinned bool
+						_ = r.cfgStore.Update(func(c *store.Config) {
+							if c.PinnedSuperPanel == nil {
+								c.PinnedSuperPanel = map[string]bool{}
+							}
+							if c.PinnedSuperPanel[feat.Code] {
+								delete(c.PinnedSuperPanel, feat.Code)
+								nowPinned = false
+							} else {
+								c.PinnedSuperPanel[feat.Code] = true
+								nowPinned = true
+							}
+						})
+						if host.Toast != nil {
+							if nowPinned {
+								host.Toast(i18n.T("已固定到超级面板", "Pinned to Super Panel"))
+							} else {
+								host.Toast(i18n.T("已从超级面板取消固定", "Unpinned from Super Panel"))
 							}
 						}
 					},

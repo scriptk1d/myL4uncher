@@ -80,7 +80,7 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		Buffer:   sess.previewBuf,
 		ReadOnly: true,
 	}
-	p.clipStore.OnChange(func() {
+	sess.unsub = p.clipStore.OnChange(func() {
 		sess.refreshSignal()
 	})
 	return sess
@@ -99,6 +99,7 @@ type clipSession struct {
 	previewState *editor.State
 	bitmaps      map[string]*ui.Bitmap
 	postMain     func(func())
+	unsub        func()
 }
 
 func (cs *clipSession) ManifestID() string   { return "clipboard" }
@@ -106,7 +107,12 @@ func (cs *clipSession) FeatureCode() string  { return "clipboard.history" }
 func (cs *clipSession) Title() string        { return i18n.T("剪贴板历史", "Clipboard History") }
 func (cs *clipSession) Icon() *ui.SVG        { return uikit.IconClipboard }
 func (cs *clipSession) PreferredHeight() int { return 520 }
-func (cs *clipSession) Close()               {}
+func (cs *clipSession) Close() {
+	if cs.unsub != nil {
+		cs.unsub()
+		cs.unsub = nil
+	}
+}
 
 func (cs *clipSession) refreshSignal() {
 	list := cs.clipStore.List()
@@ -165,6 +171,10 @@ func (cs *clipSession) pipeSelectedTo(featureCode string) {
 		cs.ctx.SwitchFeature(featureCode, core.InspectText(entry.Text))
 	case store.ClipFiles:
 		cs.ctx.SwitchFeature(featureCode, core.InspectFiles(entry.Files))
+	case store.ClipImage:
+		if data, err := cs.clipStore.ReadBlob(entry); err == nil && len(data) > 0 {
+			cs.ctx.SwitchFeature(featureCode, core.InspectImage(data))
+		}
 	}
 }
 
@@ -178,6 +188,7 @@ func (cs *clipSession) Actions() []core.ActionItem {
 		}},
 		{ID: "to-json", Title: i18n.T("发送到 JSON 格式化工作台", "Send to JSON Workbench"), Run: func() { cs.pipeSelectedTo("codec.json") }},
 		{ID: "to-note", Title: i18n.T("转存到随手记便签", "Save to Quick Scratchpad"), Run: func() { cs.pipeSelectedTo("notes.scratchpad") }},
+		{ID: "to-image", Title: i18n.T("发送到图片信息与主色提取", "Inspect Image & Palette"), Run: func() { cs.pipeSelectedTo("color.image_info") }},
 		{ID: "delete", Title: i18n.T("删除当前记录", "Delete Selected Entry"), Destructive: true, Run: func() {
 			if e, ok := cs.selectedEntry(); ok {
 				cs.clipStore.Delete(e.ID)
@@ -364,6 +375,9 @@ func (cs *clipSession) renderPreviewPane() {
 						ui.Button("→ JSON").Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("codec.json") })
 						ui.Button(i18n.T("→ 随手记", "→ Note")).Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("notes.scratchpad") })
 					}
+					if entry.Kind == store.ClipImage && cs.ctx.SwitchFeature != nil {
+						ui.Button(i18n.T("→ 取色", "→ Palette")).Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("color.image_info") })
+					}
 					pinLabel := "Pin"
 					if zh {
 						pinLabel = "固定"
@@ -423,16 +437,32 @@ func (cs *clipSession) loadBitmap(entry store.ClipEntry) *ui.Bitmap {
 
 func relativeTime(unixSec int64) string {
 	diff := max(0, time.Now().Unix()-unixSec)
+	zh := i18n.PeekZH()
 	switch {
 	case diff < 10:
+		if zh {
+			return "刚刚"
+		}
 		return "just now"
 	case diff < 60:
+		if zh {
+			return fmt.Sprintf("%d秒前", diff)
+		}
 		return fmt.Sprintf("%ds ago", diff)
 	case diff < 3600:
+		if zh {
+			return fmt.Sprintf("%d分钟前", diff/60)
+		}
 		return fmt.Sprintf("%dm ago", diff/60)
 	case diff < 86400:
+		if zh {
+			return fmt.Sprintf("%d小时前", diff/3600)
+		}
 		return fmt.Sprintf("%dh ago", diff/3600)
 	default:
+		if zh {
+			return fmt.Sprintf("%d天前", diff/86400)
+		}
 		return fmt.Sprintf("%dd ago", diff/86400)
 	}
 }

@@ -28,10 +28,12 @@ type SettingsHooks struct {
 	RebindToolHotkey  func(featureCode, accel string) error
 	ActiveMainHotkey  func() string
 	ActiveSuperHotkey func() string
-	PortalHotkeyNote  func() string
-	PauseHotkeys      func(paused bool)
-	ReloadApps        func()
-	AppCount          func() int
+	PortalHotkeyNote    func() string
+	PortalHotkeyNoteSig *ui.Signal[string]
+	PauseHotkeys        func(paused bool)
+	ReloadApps          func()
+	AppCount            func() int
+	AppCountSig         *ui.Signal[int]
 	ResetFrecency     func() error
 	ClearClipHistory  func()
 	SetMaxClipItems   func(maxItems int)
@@ -66,6 +68,7 @@ type SettingsController struct {
 	autoClip      *ui.Signal[string]
 	maxClip       *ui.Signal[string]
 	extraDirs     *ui.Signal[string]
+	excludedApps  *ui.Signal[string]
 
 	// Shortcut signals
 	mainKey  *ui.Signal[ui.KeyShortcut]
@@ -100,6 +103,13 @@ var directHotkeyTargets = []struct {
 	{"codec.time", "Unix 时间戳转换器", "Timestamp Converter"},
 	{"codec.hash", "文件与文本哈希校验", "Hash & Checksum"},
 	{"color.convert", "取色与颜色转换器", "Color Picker & Converter"},
+	{"color.image_info", "图片分析与主色板提取", "Image Inspector & Palette"},
+	{"navigator.files", "本地文件快速浏览", "Quick File Navigator"},
+	{"codec.base64", "Base64 编解码", "Base64 Encode / Decode"},
+	{"codec.url", "URL 编解码与参数解析", "URL Encode & Query Parser"},
+	{"codec.jwt", "JWT 令牌解码器", "JWT Token Decoder"},
+	{"codec.uuid", "UUID / NanoID / 随机密码", "UUID & Token Generator"},
+	{"codec.regex", "正则表达式实时测试", "Regex Live Tester"},
 }
 
 // NewSettingsController initializes reactive signals from ConfigStore.
@@ -157,6 +167,7 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		autoClip:       ui.NewSignal(strconv.Itoa(cfg.AutoAttachClipboardSec)),
 		maxClip:        ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
 		extraDirs:      ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
+		excludedApps:  ui.NewSignal(strings.Join(cfg.ExcludedAppPatterns, "\n")),
 		mainKey:        ui.NewSignal(mainParsed),
 		superKey:       ui.NewSignal(superParsed),
 		toolKeys:       tKeys,
@@ -650,7 +661,13 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 		"Press the summon shortcut once to open the search bar, and press it again to close. Click any recorder box to bind.",
 	)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
-	if sc.hooks.PortalHotkeyNote != nil {
+	if sc.hooks.PortalHotkeyNoteSig != nil {
+		ui.Show(func() bool { return sc.hooks.PortalHotkeyNoteSig.Get() != "" }, func() {
+			uikit.Card(func() {
+				ui.Text(sc.hooks.PortalHotkeyNoteSig.Get).Style(s.FontSize(11.5), s.TextColor(s.Palette.Warning))
+			}, s.BorderColor(s.Palette.Warning))
+		})
+	} else if sc.hooks.PortalHotkeyNote != nil {
 		if note := sc.hooks.PortalHotkeyNote(); note != "" {
 			uikit.Card(func() {
 				ui.Text(note).Style(s.FontSize(11.5), s.TextColor(s.Palette.Warning))
@@ -958,7 +975,9 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 	uikit.Card(func() {
 		ui.Text(func() string {
 			count := 0
-			if sc.hooks.AppCount != nil {
+			if sc.hooks.AppCountSig != nil {
+				count = sc.hooks.AppCountSig.Get()
+			} else if sc.hooks.AppCount != nil {
 				count = sc.hooks.AppCount()
 			}
 			if i18n.IsZH() {
@@ -974,6 +993,13 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			Placeholder("~/Applications\n~/.local/share/applications").
 			Style(s.Height(76), s.Width(s.Fill), uikit.SquareControl)
 
+		ui.Text(i18n.TFunc("排除扫描的应用名称或路径规则（每行一条，支持子串或通配符 *）：", "Excluded Application Patterns (one per line, substring or * glob):")).
+			Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+		ui.TextArea(sc.excludedApps).
+			Label("Excluded application patterns").
+			Placeholder("uninstall\n*helper*\n/opt/internal/*").
+			Style(s.Height(68), s.Width(s.Fill), uikit.SquareControl)
+
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {
 			uikit.PrimaryButtonSM(i18n.TFunc("保存并重建应用索引", "Save & Rebuild Index"), func() {
 				var dirs []string
@@ -982,7 +1008,16 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 						dirs = append(dirs, d)
 					}
 				}
-				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ExtraAppDirs = dirs })
+				var excluded []string
+				for _, line := range strings.Split(sc.excludedApps.Peek(), "\n") {
+					if pat := strings.TrimSpace(line); pat != "" {
+						excluded = append(excluded, pat)
+					}
+				}
+				_ = sc.cfgStore.Update(func(cfg *store.Config) {
+					cfg.ExtraAppDirs = dirs
+					cfg.ExcludedAppPatterns = excluded
+				})
 				if sc.hooks.ReloadApps != nil {
 					sc.hooks.ReloadApps()
 				}

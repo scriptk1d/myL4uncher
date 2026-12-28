@@ -43,11 +43,13 @@ type ClipEntry struct {
 
 // ClipboardStore persists bounded clipboard history and content-addressed image blobs.
 type ClipboardStore struct {
-	mu        sync.RWMutex
-	baseDir   string
-	maxItems  int
-	items     []ClipEntry // Ordered newest first
-	listeners []func()
+	mu           sync.RWMutex
+	writeMu      sync.Mutex
+	baseDir      string
+	maxItems     int
+	items        []ClipEntry // Ordered newest first
+	nextListenID uint64
+	listeners    map[uint64]func()
 }
 
 // NewClipboardStore initializes or loads a ClipboardStore rooted at baseDir.
@@ -57,8 +59,9 @@ func NewClipboardStore(baseDir string, maxItems int) *ClipboardStore {
 		maxItems = 200
 	}
 	cs := &ClipboardStore{
-		baseDir:  baseDir,
-		maxItems: maxItems,
+		baseDir:   baseDir,
+		maxItems:  maxItems,
+		listeners: make(map[uint64]func()),
 	}
 	if baseDir != "" {
 		if data, err := os.ReadFile(filepath.Join(baseDir, "index.json")); err == nil {
@@ -77,7 +80,7 @@ func (s *ClipboardStore) SetMaxItems(maxItems int) {
 	s.maxItems = maxItems
 	evicted := s.trimLocked()
 	s.persistAsyncLocked(evicted)
-	listeners := slices.Clone(s.listeners)
+	listeners := s.snapshotListenersLocked()
 	s.mu.Unlock()
 	for _, fn := range listeners {
 		fn()
@@ -164,7 +167,9 @@ func (s *ClipboardStore) AddImage(pngBytes []byte) (ClipEntry, bool) {
 func (s *ClipboardStore) upsert(entry ClipEntry, blob []byte) ClipEntry {
 	if len(blob) > 0 && s.baseDir != "" {
 		blobPath := filepath.Join(s.baseDir, "blobs", entry.BlobName)
+		s.writeMu.Lock()
 		_ = WriteFileAtomic(blobPath, blob)
+		s.writeMu.Unlock()
 	}
 
 	s.mu.Lock()
@@ -175,7 +180,7 @@ func (s *ClipboardStore) upsert(entry ClipEntry, blob []byte) ClipEntry {
 	s.items = slices.Insert(s.items, 0, entry)
 	evicted := s.trimLocked()
 	s.persistAsyncLocked(evicted)
-	listeners := slices.Clone(s.listeners)
+	listeners := s.snapshotListenersLocked()
 	s.mu.Unlock()
 
 	for _, fn := range listeners {
@@ -211,7 +216,7 @@ func (s *ClipboardStore) TogglePin(id string) bool {
 		}
 	}
 	s.persistAsyncLocked(nil)
-	listeners := slices.Clone(s.listeners)
+	listeners := s.snapshotListenersLocked()
 	s.mu.Unlock()
 	for _, fn := range listeners {
 		fn()
@@ -228,7 +233,7 @@ func (s *ClipboardStore) Delete(id string) {
 		s.items = slices.Delete(s.items, idx, idx+1)
 	}
 	s.persistAsyncLocked(evicted)
-	listeners := slices.Clone(s.listeners)
+	listeners := s.snapshotListenersLocked()
 	s.mu.Unlock()
 	for _, fn := range listeners {
 		fn()
@@ -248,34 +253,55 @@ func (s *ClipboardStore) ClearUnpinned() {
 	}
 	s.items = kept
 	s.persistAsyncLocked(evicted)
-	listeners := slices.Clone(s.listeners)
+	listeners := s.snapshotListenersLocked()
 	s.mu.Unlock()
 	for _, fn := range listeners {
 		fn()
 	}
 }
 
-// OnChange subscribes to history mutations.
-func (s *ClipboardStore) OnChange(fn func()) {
+// OnChange subscribes to history mutations and returns an unsubscribe function.
+func (s *ClipboardStore) OnChange(fn func()) func() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.listeners = append(s.listeners, fn)
+	s.nextListenID++
+	id := s.nextListenID
+	s.listeners[id] = fn
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.listeners, id)
+		s.mu.Unlock()
+	}
+}
+
+func (s *ClipboardStore) snapshotListenersLocked() []func() {
+	out := make([]func(), 0, len(s.listeners))
+	for _, fn := range s.listeners {
+		out = append(out, fn)
+	}
+	return out
 }
 
 func (s *ClipboardStore) trimLocked() []ClipEntry {
-	if len(s.items) <= s.maxItems {
+	unpinnedCount := 0
+	for _, it := range s.items {
+		if !it.Pinned {
+			unpinnedCount++
+		}
+	}
+	if unpinnedCount <= s.maxItems {
 		return nil
 	}
 	var kept, evicted []ClipEntry
-	unpinnedCount := 0
+	keptUnpinned := 0
 	for _, it := range s.items {
 		if it.Pinned {
 			kept = append(kept, it)
 			continue
 		}
-		if len(kept)+1 <= s.maxItems || unpinnedCount < max(10, s.maxItems/2) && len(kept) < s.maxItems {
+		if keptUnpinned < s.maxItems {
 			kept = append(kept, it)
-			unpinnedCount++
+			keptUnpinned++
 		} else {
 			evicted = append(evicted, it)
 		}
@@ -286,10 +312,6 @@ func (s *ClipboardStore) trimLocked() []ClipEntry {
 
 func (s *ClipboardStore) persistAsyncLocked(evicted []ClipEntry) {
 	if s.baseDir == "" {
-		return
-	}
-	snap, err := json.MarshalIndent(s.items, "", "  ")
-	if err != nil {
 		return
 	}
 	baseDir := s.baseDir
@@ -306,7 +328,14 @@ func (s *ClipboardStore) persistAsyncLocked(evicted []ClipEntry) {
 		}
 	}
 	go func() {
-		_ = WriteFileAtomic(filepath.Join(baseDir, "index.json"), snap)
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		s.mu.RLock()
+		snap, err := json.MarshalIndent(s.items, "", "  ")
+		s.mu.RUnlock()
+		if err == nil {
+			_ = WriteFileAtomic(filepath.Join(baseDir, "index.json"), snap)
+		}
 		for _, p := range removeBlobs {
 			_ = os.Remove(p)
 		}

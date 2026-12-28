@@ -57,6 +57,11 @@ type Application struct {
 	settingsCtrl *launcherui.SettingsController
 	detachedWins []*mygo.Window
 	tray         *mygo.Tray
+	trayMenu     *mygo.Menu
+	lastLang     string
+
+	appCountSig   *ui.Signal[int]
+	portalNoteSig *ui.Signal[string]
 
 	isPositioningMain bool
 	lastBlurHideAt    time.Time
@@ -102,15 +107,20 @@ func New() *Application {
 		noteStore:      noteStore,
 		registry:       registry,
 		activeToolKeys: map[string]string{},
+		lastLang:       cfg.Language,
+		appCountSig:    ui.NewSignal(0),
+		portalNoteSig:  ui.NewSignal(""),
 	}
 
 	a.appsProv = apps.NewProvider(cfgStore, dataDir, func() {
-		if a.panelWin != nil {
-			a.panelWin.Update(func() {
+		count := a.appsProv.Count()
+		a.broadcastUIUpdate(func() {
+			a.appCountSig.Set(count)
+			if a.panelCtrl != nil {
 				q := a.panelCtrl.Query.Peek()
 				a.panelCtrl.Query.Set(q)
-			})
-		}
+			}
+		})
 	})
 
 	registry.Register(a.appsProv)
@@ -161,6 +171,7 @@ func (a *Application) Ready() {
 		OnOpenWindowSess: func(sess core.ToolSession) {
 			a.openDetachedWindow(sess, nil, nil)
 		},
+		OnOpenDetached: a.OpenFeatureDetached,
 		OnOpenSettings: a.OpenSettings,
 		OnCopyText:     a.safeCopyText,
 		OnReadClip:     a.readLiveClipboardPayload,
@@ -256,6 +267,7 @@ func (a *Application) Ready() {
 				OpenFeature: func(featureCode string, payload core.Payload) {
 					a.ShowMainWithFeature(featureCode, payload)
 				},
+				OpenDetached: a.OpenFeatureDetached,
 				OpenSession: func(sess core.ToolSession, asWindow bool) {
 					if asWindow {
 						a.openDetachedWindow(sess, nil, nil)
@@ -347,6 +359,10 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 			platformfx.ApplyWindowBlur(dw, childBlur)
 		}
 	}
+	if updated.Language != a.lastLang {
+		a.lastLang = updated.Language
+		a.refreshTrayMenu()
+	}
 }
 
 // ToggleMain hides or summons the Main Floating Panel (`Alt+Space` press once = summon, press again = close).
@@ -398,6 +414,9 @@ func (a *Application) ShowMain() {
 func (a *Application) ShowMainWithFeature(featureCode string, payload core.Payload) {
 	if a.panelWin == nil {
 		return
+	}
+	if a.superWin != nil && a.superWin.IsVisible() {
+		a.superWin.Hide()
 	}
 	if a.panelCtrl.MountFeature(featureCode, payload) {
 		if featureCode != "settings.open" {
@@ -489,9 +508,61 @@ func (a *Application) ToggleSuperPanel() {
 	a.superWin.Focus()
 }
 
-func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signal[string], subPh *ui.Signal[string]) {
+// OpenFeatureDetached opens a built-in feature directly inside a standalone detached window with full SessionContext.
+func (a *Application) OpenFeatureDetached(featureCode string, payload core.Payload) {
+	if featureCode == "settings.open" {
+		a.OpenSettings()
+		return
+	}
+	feat, _, prov, ok := a.registry.LookupFeature(featureCode)
+	if !ok {
+		return
+	}
+	subSig := ui.NewSignal("")
+	subPh := ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
+	var toastFn func(string)
+	var closeWin func()
+	sess := prov.OpenSession(core.SessionContext{
+		FeatureCode:    feat.Code,
+		Query:          "",
+		Payload:        payload,
+		SubInput:       subSig,
+		SubPlaceholder: subPh,
+		CopyText:       a.safeCopyText,
+		Toast: func(msg string) {
+			if toastFn != nil && msg != "" {
+				toastFn(msg)
+			}
+		},
+		RequestHide: func() {
+			if closeWin != nil {
+				closeWin()
+			}
+		},
+		RequestExit: func() {
+			if closeWin != nil {
+				closeWin()
+			}
+		},
+		SwitchFeature: func(nextCode string, nextPayload core.Payload) {
+			a.ShowMainWithFeature(nextCode, nextPayload)
+		},
+	})
 	if sess == nil {
 		return
+	}
+	closeWin = a.openDetachedWindowWithToast(sess, subSig, subPh, func(fn func(string)) {
+		toastFn = fn
+	})
+}
+
+func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signal[string], subPh *ui.Signal[string]) {
+	_ = a.openDetachedWindowWithToast(sess, subSig, subPh, nil)
+}
+
+func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig *ui.Signal[string], subPh *ui.Signal[string], setToast func(func(string))) func() {
+	if sess == nil {
+		return nil
 	}
 	cfg := a.cfgStore.Get()
 	vibrancy := mygo.VibrancyNone
@@ -500,6 +571,11 @@ func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signa
 	}
 
 	var win *mygo.Window
+	closeWin := func() {
+		if win != nil {
+			win.Close()
+		}
+	}
 	host := launcherui.NewDetachedHost(
 		sess,
 		subSig,
@@ -509,12 +585,9 @@ func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signa
 				win.SetAlwaysOnTop(onTop)
 			}
 		},
-		func() {
-			if win != nil {
-				win.Close()
-			}
-		},
+		closeWin,
 	)
+	host.SetToast = setToast
 
 	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:        "myL4uncher — " + sess.Title(),
@@ -540,6 +613,7 @@ func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signa
 	})
 	win.Show()
 	win.Focus()
+	return closeWin
 }
 
 // OpenSettings opens or focuses the visual Settings & Tool Management window.
@@ -579,15 +653,18 @@ func (a *Application) OpenSettings() {
 			defer a.hkMu.Unlock()
 			return a.portalHotkeyNote
 		},
-		PauseHotkeys:     a.pauseHotkeys,
-		ReloadApps:       a.appsProv.RefreshAsync,
-		AppCount:         a.appsProv.Count,
+		PortalHotkeyNoteSig: a.portalNoteSig,
+		PauseHotkeys:        a.pauseHotkeys,
+		ReloadApps:          a.appsProv.RefreshAsync,
+		AppCount:            a.appsProv.Count,
+		AppCountSig:         a.appCountSig,
 		ResetFrecency:    a.frecency.Reset,
 		ClearClipHistory: a.clipStore.ClearUnpinned,
 		SetMaxClipItems:  a.clipStore.SetMaxItems,
 		SetOpenAtLogin:   mygo.App.SetOpenAtLogin,
 		OpenDataDir:      func() { _ = mygo.Shell.OpenPath(a.dataDir) },
 	})
+	a.appCountSig.Set(a.appsProv.Count())
 	ctrl.RefreshOpenAtLogin()
 	a.settingsCtrl = ctrl
 
@@ -623,20 +700,26 @@ func (a *Application) mainShortcutOpts(requested string) mygo.GlobalShortcutOpti
 		ID:          "toggle-main-panel",
 		Description: "Summon or hide myL4uncher search bar",
 		OnKeys: func(bound string) {
+			var note string
 			a.hkMu.Lock()
 			if bound != "" {
 				a.activeMainKey = bound
 				a.portalHotkeyNote = ""
 			} else {
-				a.portalHotkeyNote = i18n.T(
+				note = i18n.T(
 					"提示：Wayland 桌面未绑定 "+requested+"（KDE Plasma 中 Alt+Space 默认被 KRunner 占用）。可在系统设置 → 快捷键中为 myL4uncher 启用，或在下方录制新热键（如 Alt+Shift+Space）。",
 					"Note: Desktop portal did not bind "+requested+" (often held by KRunner on KDE). Free it in OS Shortcuts or record a new chord below.",
 				)
+				a.portalHotkeyNote = note
 			}
 			a.hkMu.Unlock()
-			if bound != "" && a.panelCtrl != nil {
-				a.panelCtrl.ShortcutHint.Set(bound)
-			}
+			a.broadcastUIUpdate(func() {
+				a.portalNoteSig.Set(note)
+				if bound != "" && a.panelCtrl != nil {
+					a.panelCtrl.ShortcutHint.Set(bound)
+				}
+				a.refreshTrayMenu()
+			})
 		},
 	}
 }
@@ -650,9 +733,12 @@ func (a *Application) superShortcutOpts() mygo.GlobalShortcutOptions {
 				a.hkMu.Lock()
 				a.activeSuperKey = bound
 				a.hkMu.Unlock()
-				if a.superCtrl != nil {
-					a.superCtrl.ShortcutHint.Set(bound)
-				}
+				a.broadcastUIUpdate(func() {
+					if a.superCtrl != nil {
+						a.superCtrl.ShortcutHint.Set(bound)
+					}
+					a.refreshTrayMenu()
+				})
 			}
 		},
 	}
@@ -761,13 +847,16 @@ func (a *Application) pauseHotkeys(paused bool) {
 
 func (a *Application) rebindMainHotkey(accel string) error {
 	a.hkMu.Lock()
-	defer a.hkMu.Unlock()
 	if a.activeMainKey != "" && !a.hotkeysPaused {
 		mygo.GlobalShortcut.Unregister(a.activeMainKey)
 	}
 	a.portalHotkeyNote = ""
 	if accel == "" {
 		a.activeMainKey = ""
+		a.hkMu.Unlock()
+		a.portalNoteSig.Set("")
+		a.panelCtrl.ShortcutHint.Set("")
+		a.refreshTrayMenu()
 		return nil
 	}
 	if !a.hotkeysPaused {
@@ -775,22 +864,28 @@ func (a *Application) rebindMainHotkey(accel string) error {
 			if a.activeMainKey != "" {
 				_ = mygo.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain)
 			}
+			a.hkMu.Unlock()
 			return err
 		}
 	}
 	a.activeMainKey = accel
+	a.hkMu.Unlock()
+	a.portalNoteSig.Set("")
 	a.panelCtrl.ShortcutHint.Set(accel)
+	a.refreshTrayMenu()
 	return nil
 }
 
 func (a *Application) rebindSuperHotkey(accel string) error {
 	a.hkMu.Lock()
-	defer a.hkMu.Unlock()
 	if a.activeSuperKey != "" && !a.hotkeysPaused {
 		mygo.GlobalShortcut.Unregister(a.activeSuperKey)
 	}
 	if accel == "" {
 		a.activeSuperKey = ""
+		a.hkMu.Unlock()
+		a.superCtrl.ShortcutHint.Set("")
+		a.refreshTrayMenu()
 		return nil
 	}
 	if !a.hotkeysPaused {
@@ -798,11 +893,14 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 			if a.activeSuperKey != "" {
 				_ = mygo.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(), a.ToggleSuperPanel)
 			}
+			a.hkMu.Unlock()
 			return err
 		}
 	}
 	a.activeSuperKey = accel
+	a.hkMu.Unlock()
 	a.superCtrl.ShortcutHint.Set(accel)
+	a.refreshTrayMenu()
 	return nil
 }
 
@@ -895,6 +993,11 @@ func (a *Application) captureAndStoreClipboard() core.Payload {
 }
 
 func (a *Application) readLiveClipboardPayload() core.Payload {
+	for _, rawFmt := range mygo.Clipboard.AvailableFormats() {
+		if containsConcealedMarker(rawFmt) {
+			return core.Payload{}
+		}
+	}
 	formats := mygo.Clipboard.Formats()
 	if _, ok := transfer.PreferredFormat(formats, transfer.FileList, transfer.URIList); ok {
 		if files, err := mygo.Clipboard.ReadFiles(); err == nil && len(files) > 0 {
@@ -911,8 +1014,9 @@ func (a *Application) readLiveClipboardPayload() core.Payload {
 }
 
 func containsConcealedMarker(formatName string) bool {
-	for _, marker := range []string{"ConcealedType", "PasswordManager", "passwordManagerHint", "ExcludeClipboardContentFromMonitorProcessing"} {
-		if bytes.Contains([]byte(formatName), []byte(marker)) {
+	lower := strings.ToLower(formatName)
+	for _, marker := range []string{"concealedtype", "passwordmanager", "passwordmanagerhint", "excludeclipboardcontentfrommonitorprocessing"} {
+		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
@@ -921,17 +1025,11 @@ func containsConcealedMarker(formatName string) bool {
 
 // --- System Tray ---
 
-func (a *Application) setupTray() {
-	tray, err := mygo.NewTray(mygo.TrayOptions{
-		Icon:           buildTrayIconPNG(),
-		IconIsTemplate: runtime.GOOS == "darwin",
-		ToolTip:        "myL4uncher (" + uikit.FormatShortcut(a.activeMainKey) + ")",
-	})
-	if err != nil {
-		log.Printf("system tray unavailable: %v", err)
-		return
-	}
-	a.tray = tray
+func (a *Application) buildTrayMenu() *mygo.Menu {
+	a.hkMu.Lock()
+	mainKey := a.activeMainKey
+	superKey := a.activeSuperKey
+	a.hkMu.Unlock()
 
 	zh := i18n.PeekZH()
 	labelToggle, labelSuper, labelClip, labelPad, labelJSON, labelSet, labelLogin :=
@@ -941,9 +1039,9 @@ func (a *Application) setupTray() {
 			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "随手记便签", "JSON 格式化工具", "设置中心…", "开机自动启动"
 	}
 
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		{Label: labelToggle, Accelerator: a.activeMainKey, Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleMain() }},
-		{Label: labelSuper, Accelerator: a.activeSuperKey, Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleSuperPanel() }},
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{Label: labelToggle, Accelerator: mainKey, Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleMain() }},
+		{Label: labelSuper, Accelerator: superKey, Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleSuperPanel() }},
 		mygo.Separator(),
 		{Label: labelClip, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("clipboard.history", core.Payload{}) }},
 		{Label: labelPad, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("notes.scratchpad", core.Payload{}) }},
@@ -963,14 +1061,42 @@ func (a *Application) setupTray() {
 		mygo.Separator(),
 		{Role: mygo.RoleQuit},
 	})
+}
+
+func (a *Application) refreshTrayMenu() {
+	if a.tray == nil {
+		return
+	}
+	a.hkMu.Lock()
+	mainKey := a.activeMainKey
+	a.hkMu.Unlock()
+	a.tray.SetToolTip("myL4uncher (" + uikit.FormatShortcut(mainKey) + ")")
+	a.trayMenu = a.buildTrayMenu()
+	if runtime.GOOS == "linux" {
+		a.tray.SetMenu(a.trayMenu)
+	}
+}
+
+func (a *Application) setupTray() {
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		Icon:           buildTrayIconPNG(),
+		IconIsTemplate: runtime.GOOS == "darwin",
+		ToolTip:        "myL4uncher (" + uikit.FormatShortcut(a.activeMainKey) + ")",
+	})
+	if err != nil {
+		log.Printf("system tray unavailable: %v", err)
+		return
+	}
+	a.tray = tray
+	a.trayMenu = a.buildTrayMenu()
 
 	if runtime.GOOS == "linux" {
-		tray.SetMenu(menu)
+		tray.SetMenu(a.trayMenu)
 		tray.OnClick(a.ToggleMain)
 	} else {
 		tray.OnClick(a.ToggleMain)
 		tray.OnRightClick(func() {
-			tray.SetMenu(menu)
+			tray.SetMenu(a.trayMenu)
 			defer tray.SetMenu(nil)
 			tray.PopUpMenu()
 		})
