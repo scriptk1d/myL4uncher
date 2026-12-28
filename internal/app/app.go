@@ -19,7 +19,6 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
-	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/apps"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/calc"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/clipboard"
@@ -33,6 +32,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	launcherui "github.com/scriptk1d/myL4uncher/internal/ui"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/components"
 )
 
 var (
@@ -51,27 +51,29 @@ type Application struct {
 	registry  *core.Registry
 	appsProv  *apps.Provider
 
-	panelWin     *mygo.Window
-	panelCtrl    *launcherui.PanelController
-	superWin     *mygo.Window
-	superCtrl    *launcherui.SuperPanelController
-	settingsWin  *mygo.Window
-	settingsCtrl *launcherui.SettingsController
-	detachedWins []*mygo.Window
-	tray         *mygo.Tray
-	trayMenu     *mygo.Menu
+	panelWin          *mygo.Window
+	panelCtrl         *launcherui.PanelController
+	superWin          *mygo.Window
+	superCtrl         *launcherui.SuperPanelController
+	settingsWin       *mygo.Window
+	settingsCtrl      *launcherui.SettingsController
+	detachedWins      []*mygo.Window
+	tray              *mygo.Tray
+	trayMenu          *mygo.Menu
+	lastTraySignature string
 	lastLang          string
 	lastZoomPct       int
 	lastGaussianBlur  bool
 	lastBlurStyle     string
 	lastBlurChildren  bool
-	lastOpacity       float64
 	lastPanelLogicalH int
 
 	appCountSig   *ui.Signal[int]
 	portalNoteSig *ui.Signal[string]
 
 	isPositioningMain atomic.Bool
+	dragGuardUntilNS  atomic.Int64
+	dragFocusSeq      atomic.Uint64
 	lastBlurHideAt    time.Time
 
 	hkMu             sync.Mutex
@@ -101,6 +103,7 @@ func New() *Application {
 	uikit.BlurChildWindowsSignal.Set(cfg.BlurChildWindows)
 	uikit.ThemeModeSignal.Set(cfg.ThemeMode)
 	uikit.ThemeSchemeSignal.Set(cfg.ThemeScheme)
+	uikit.SyncThemeManager()
 	uikit.ZoomCtrl.Set(cfg.UIZoomPct)
 
 	frecency := search.NewFrecencyTracker(filepath.Join(dataDir, "frecency.json"))
@@ -109,19 +112,18 @@ func New() *Application {
 	registry := core.NewRegistry(cfgStore, frecency)
 
 	a := &Application{
-		dataDir:        dataDir,
-		cfgStore:       cfgStore,
-		frecency:       frecency,
-		clipStore:      clipStore,
-		noteStore:      noteStore,
-		registry:       registry,
-		activeToolKeys: map[string]string{},
+		dataDir:           dataDir,
+		cfgStore:          cfgStore,
+		frecency:          frecency,
+		clipStore:         clipStore,
+		noteStore:         noteStore,
+		registry:          registry,
+		activeToolKeys:    map[string]string{},
 		lastLang:          cfg.Language,
 		lastZoomPct:       cfg.UIZoomPct,
 		lastGaussianBlur:  cfg.GaussianBlur,
 		lastBlurStyle:     cfg.BlurStyle,
 		lastBlurChildren:  cfg.BlurChildWindows,
-		lastOpacity:       cfg.WindowOpacity,
 		lastPanelLogicalH: launcherui.PanelCompactHeight,
 		appCountSig:       ui.NewSignal(0),
 		portalNoteSig:     ui.NewSignal(""),
@@ -159,10 +161,12 @@ func (a *Application) Ready() {
 	cfg := a.cfgStore.Get()
 
 	uikit.SystemDarkSignal.Set(mygo.Theme.IsDark())
+	uikit.SyncThemeManager()
 	mygo.Theme.OnUpdated(func() {
 		isDark := mygo.Theme.IsDark()
 		a.broadcastUIUpdate(func() {
 			uikit.SystemDarkSignal.Set(isDark)
+			uikit.SyncThemeManager()
 		})
 	})
 
@@ -171,6 +175,9 @@ func (a *Application) Ready() {
 			if a.panelWin != nil {
 				a.panelWin.Hide()
 			}
+		},
+		OnDragArm: func() {
+			a.dragGuardUntilNS.Store(time.Now().Add(900 * time.Millisecond).UnixNano())
 		},
 		OnResizeHeight: func(heightDIP int) {
 			if heightDIP <= 0 {
@@ -230,20 +237,62 @@ func (a *Application) Ready() {
 			a.panelWin.Hide()
 		}
 	})
+	a.panelWin.OnFocus(func() {
+		if a.panelCtrl != nil && a.panelCtrl.ActiveSession.Peek() == nil {
+			a.panelCtrl.FocusInput()
+		}
+	})
 	a.panelWin.OnBlur(func() {
-		// Do not auto-hide while Settings is open so the user can live-preview opacity, blur, and position sliders!
+		// Do not auto-hide while Settings is open or during an active X11/Wayland WM window-move grab!
 		if a.settingsWin != nil && !a.settingsWin.IsDestroyed() && a.settingsWin.IsVisible() {
 			return
 		}
-		if a.cfgStore.Get().HideOnBlur && !a.panelCtrl.Pinned.Peek() {
-			a.lastBlurHideAt = time.Now()
-			a.panelWin.Hide()
+		if time.Now().UnixNano() < a.dragGuardUntilNS.Load() {
+			return
 		}
+		if !a.cfgStore.Get().HideOnBlur || a.panelCtrl.Pinned.Peek() {
+			return
+		}
+		time.AfterFunc(90*time.Millisecond, func() {
+			if a.panelWin == nil || a.panelWin.IsDestroyed() {
+				return
+			}
+			a.panelWin.Update(func() {
+				if a.panelWin == nil || a.panelWin.IsDestroyed() || !a.panelWin.IsVisible() || a.panelWin.IsFocused() {
+					return
+				}
+				if a.settingsWin != nil && !a.settingsWin.IsDestroyed() && a.settingsWin.IsVisible() {
+					return
+				}
+				if time.Now().UnixNano() < a.dragGuardUntilNS.Load() {
+					return
+				}
+				if a.cfgStore.Get().HideOnBlur && !a.panelCtrl.Pinned.Peek() {
+					a.lastBlurHideAt = time.Now()
+					a.panelWin.Hide()
+				}
+			})
+		})
 	})
 	a.panelWin.OnMove(func() {
 		if a.isPositioningMain.Load() || a.panelWin == nil || !a.panelWin.IsVisible() {
 			return
 		}
+		// Extend drag focus guard throughout the WM move grab and restore keyboard focus once the drag settles.
+		a.dragGuardUntilNS.Store(time.Now().Add(700 * time.Millisecond).UnixNano())
+		seq := a.dragFocusSeq.Add(1)
+		time.AfterFunc(260*time.Millisecond, func() {
+			if a.dragFocusSeq.Load() != seq || a.panelWin == nil || a.panelWin.IsDestroyed() {
+				return
+			}
+			a.panelWin.Update(func() {
+				if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() &&
+					(a.settingsWin == nil || a.settingsWin.IsDestroyed() || !a.settingsWin.IsVisible()) {
+					a.panelWin.Focus()
+					a.panelCtrl.FocusInput()
+				}
+			})
+		})
 		x, y := a.panelWin.Position()
 		cur := a.cfgStore.Get()
 		if cur.HasCustomPanelPos && cur.PanelPositionMode == store.PositionCustom && cur.PanelCustomX == x && cur.PanelCustomY == y {
@@ -332,6 +381,9 @@ func (a *Application) Ready() {
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		_ = a.cfgStore.Flush()
+		a.frecency.Flush()
+		a.clipStore.Flush()
+		a.noteStore.Flush()
 	})
 
 	a.registerInitialHotkeys(cfg)
@@ -387,14 +439,16 @@ func (a *Application) scaledSuperPanelSize() (int, int) {
 	return a.clampToWorkArea(a.scaleDIP(launcherui.SuperPanelWidth), a.scaleDIP(launcherui.SuperPanelHeight))
 }
 
-// broadcastUIUpdate runs fn once on the main UI thread and schedules a frame on every open window.
+// broadcastUIUpdate runs fn once on the main UI thread using a currently visible window context
+// (falling back to any open window if all are hidden). Signal writes inside fn automatically
+// wake every subscribed window in MyGo's shared reactive graph without redundant frame storms.
 func (a *Application) broadcastUIUpdate(fn func()) {
 	var wins []*mygo.Window
-	if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-		wins = append(wins, a.panelWin)
-	}
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
 		wins = append(wins, a.settingsWin)
+	}
+	if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+		wins = append(wins, a.panelWin)
 	}
 	if a.superWin != nil && !a.superWin.IsDestroyed() {
 		wins = append(wins, a.superWin)
@@ -408,12 +462,14 @@ func (a *Application) broadcastUIUpdate(fn func()) {
 		fn()
 		return
 	}
-	wins[0].Update(fn)
-	for _, w := range wins[1:] {
+	target := wins[0]
+	for _, w := range wins {
 		if w.IsVisible() {
-			w.Update(func() {})
+			target = w
+			break
 		}
 	}
+	target.Update(fn)
 }
 
 func (a *Application) applyVisualSettings(updated store.Config) {
@@ -422,15 +478,15 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		prevZoom = 100
 	}
 	zoomChanged := updated.UIZoomPct != prevZoom
-	opacityCrossed := (a.lastOpacity >= 0.999) != (updated.WindowOpacity >= 0.999)
-	blurChanged := updated.GaussianBlur != a.lastGaussianBlur || updated.BlurStyle != a.lastBlurStyle || updated.BlurChildWindows != a.lastBlurChildren || opacityCrossed
+	osBlurChanged := updated.GaussianBlur != a.lastGaussianBlur ||
+		updated.BlurChildWindows != a.lastBlurChildren ||
+		(runtime.GOOS != "linux" && updated.BlurStyle != a.lastBlurStyle)
 	langChanged := updated.Language != a.lastLang
 
 	a.lastZoomPct = updated.UIZoomPct
 	a.lastGaussianBlur = updated.GaussianBlur
 	a.lastBlurStyle = updated.BlurStyle
 	a.lastBlurChildren = updated.BlurChildWindows
-	a.lastOpacity = updated.WindowOpacity
 	if langChanged {
 		a.lastLang = updated.Language
 	}
@@ -457,6 +513,7 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		if uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme {
 			uikit.ThemeSchemeSignal.Set(updated.ThemeScheme)
 		}
+		uikit.SyncThemeManager()
 		if uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct {
 			uikit.ZoomCtrl.Set(updated.UIZoomPct)
 		}
@@ -485,7 +542,7 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 			}
 		}
 
-		if blurChanged {
+		if osBlurChanged {
 			platformfx.ApplyWindowBlur(a.panelWin, updated.GaussianBlur, updated.BlurStyle)
 			platformfx.ApplyWindowBlur(a.superWin, updated.GaussianBlur, updated.BlurStyle)
 			childBlur := updated.GaussianBlur && updated.BlurChildWindows
@@ -791,17 +848,17 @@ func (a *Application) OpenSettings() {
 		ReloadApps:          a.appsProv.RefreshAsync,
 		AppCount:            a.appsProv.Count,
 		AppCountSig:         a.appCountSig,
-		ResetFrecency:    a.frecency.Reset,
-		ClearClipHistory: a.clipStore.ClearUnpinned,
-		SetMaxClipItems:  a.clipStore.SetMaxItems,
-		SetOpenAtLogin:   mygo.App.SetOpenAtLogin,
-		OpenDataDir:      func() { _ = mygo.Shell.OpenPath(a.dataDir) },
+		ResetFrecency:       a.frecency.Reset,
+		ClearClipHistory:    a.clipStore.ClearUnpinned,
+		SetMaxClipItems:     a.clipStore.SetMaxItems,
+		SetOpenAtLogin:      mygo.App.SetOpenAtLogin,
+		OpenDataDir:         func() { _ = mygo.Shell.OpenPath(a.dataDir) },
 	})
 	a.appCountSig.Set(a.appsProv.Count())
 	ctrl.RefreshOpenAtLogin()
 	a.settingsCtrl = ctrl
 
-	setW, setH := a.clampToWorkArea(a.scaleDIP(940), a.scaleDIP(640))
+	setW, setH := a.clampToWorkArea(a.scaleDIP(940), a.scaleDIP(680))
 	setMinW, setMinH := a.clampToWorkArea(min(setW, a.scaleDIP(740)), min(setH, a.scaleDIP(480)))
 	a.settingsWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:        "myL4uncher Settings",
@@ -893,10 +950,19 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 			mainCandidates = append(mainCandidates, def)
 		}
 	}
+	requestedMain := mainCandidates[0]
 	for _, acc := range mainCandidates {
 		if err := mygo.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.ToggleMain); err == nil {
 			a.activeMainKey = acc
 			a.panelCtrl.ShortcutHint.Set(acc)
+			if acc != requestedMain {
+				note := i18n.T(
+					"提示："+requestedMain+" 已被系统或其他程序占用，当前已自动绑定为 "+acc+"（可在下方重新录制）。",
+					"Note: "+requestedMain+" is held by another app; automatically bound to "+acc+" instead.",
+				)
+				a.portalHotkeyNote = note
+				a.portalNoteSig.Set(note)
+			}
 			break
 		} else {
 			log.Printf("main shortcut %s unavailable: %v", acc, err)
@@ -1205,7 +1271,13 @@ func (a *Application) refreshTrayMenu() {
 	}
 	a.hkMu.Lock()
 	mainKey := a.activeMainKey
+	superKey := a.activeSuperKey
 	a.hkMu.Unlock()
+	sig := mainKey + "|" + superKey + "|" + i18n.LangSignal.Peek()
+	if sig == a.lastTraySignature {
+		return
+	}
+	a.lastTraySignature = sig
 	a.tray.SetToolTip("myL4uncher (" + uikit.FormatShortcut(mainKey) + ")")
 	a.trayMenu = a.buildTrayMenu()
 	if runtime.GOOS == "linux" {
@@ -1225,6 +1297,7 @@ func (a *Application) setupTray() {
 	}
 	a.tray = tray
 	a.trayMenu = a.buildTrayMenu()
+	a.lastTraySignature = a.activeMainKey + "|" + a.activeSuperKey + "|" + i18n.LangSignal.Peek()
 
 	if runtime.GOOS == "linux" {
 		tray.SetMenu(a.trayMenu)

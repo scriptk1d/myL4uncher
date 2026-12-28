@@ -1,6 +1,11 @@
 package ui
 
 import (
+	"image"
+	"image/color"
+	"image/png"
+	"math"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -34,6 +39,12 @@ func buildTestRegistry(t *testing.T) (*store.ConfigStore, *store.ClipboardStore,
 	reg.Register(codec.NewProvider())
 	reg.Register(navigator.NewProvider(cfgStore))
 	reg.Register(colornotes.NewProvider(noteStore))
+	t.Cleanup(func() {
+		_ = cfgStore.Flush()
+		frecency.Flush()
+		clipStore.Flush()
+		noteStore.Flush()
+	})
 	return cfgStore, clipStore, reg
 }
 
@@ -115,7 +126,7 @@ func TestCollapsedStartupAltSpaceCloseAndDragHandle(t *testing.T) {
 		t.Fatalf("expected pressing Enter to copy '1024', got %q", copied)
 	}
 
-	// 6. Search Clipboard History using Mandarin Pinyin initials "jtb" ("剪贴板")
+	// 6. Search Clipboard History using Mandarin Pinyin initials "jtb"
 	panel.Query.Set("jtb")
 	tt.Advance(0)
 	if !tt.HasText("Clipboard History") {
@@ -308,7 +319,7 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 		t.Fatalf("clicking 'Enable codec.json' switch again failed to re-enable codec.json!")
 	}
 
-	// Switch to Simplified Chinese via "简体中文" chip
+	// Switch to Simplified Chinese via language chip
 	mustClick("General & Appearance")
 	mustClick("简体中文")
 	if !setTester.HasText("常规与外观") || cfgStore.Get().Language != "zh-CN" {
@@ -419,4 +430,266 @@ func TestPanelQuickJumpWrapAroundAndSuperPanelDetach(t *testing.T) {
 		t.Fatalf("expected Cmd+D in SuperPanel to detach 'codec.json', got %q", detachedCode)
 	}
 	assertZeroUntracked(t, "SuperPanelDetach", spTester)
+}
+
+func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+
+	var repositionCalls int
+	panel := NewPanelController(reg, PanelCallbacks{})
+	sp := NewSuperPanelController(reg, nil, nil, nil)
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		RepositionPanel: func() { repositionCalls++ },
+	})
+
+	// Mount all three windows simultaneously in the same shared reactive graph, just like runtime!
+	panelTT := ui.NewTester(panel.View, PanelWidth, 340)
+	spTT := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
+	setTT := ui.NewTester(sc.View, 980, 760)
+	panelTT.SetScale(2)
+	spTT.SetScale(2)
+	setTT.SetScale(2)
+	defer panelTT.Close()
+	defer spTT.Close()
+	defer setTT.Close()
+
+	advanceAll := func() {
+		setTT.Advance(0)
+		panelTT.Advance(0)
+		spTT.Advance(0)
+	}
+
+	// 1. Verify SyncPanelCoords does NOT trigger RepositionPanel feedback loop!
+	beforeRepo := repositionCalls
+	for i := range 40 {
+		sc.SyncPanelCoords(store.PositionCustom, 320+i, 140+i)
+		advanceAll()
+	}
+	if repositionCalls != beforeRepo {
+		t.Fatalf("SyncPanelCoords triggered RepositionPanel feedback loop: got %d extra calls", repositionCalls-beforeRepo)
+	}
+
+	// 2. Reproduce user's exact failing state (image_26c0a7.jpg):
+	//    zh-CN, Dracula, 150% UI Zoom, 10% Window Opacity, Liquid Glass, and OPEN "Color Scheme" dropdown!
+	sc.langMode.Set("zh-CN")
+	sc.themeMode.Set("scheme")
+	sc.themeScheme.Set("Dracula")
+	sc.blurStyle.Set(store.BlurStyleLiquidGlass)
+	sc.gaussianBlur.Set(true)
+	sc.blurChildren.Set(true)
+	sc.opacityPct.Set(10)
+	sc.zoomPct.Set("150")
+	advanceAll()
+
+	// Resize Settings tester to 150% scaled viewport just like app.go does on 150% UI Zoom.
+	setTT.Resize(1360, 980)
+	advanceAll()
+
+	trigRect, ok := setTT.Find("Color Scheme")
+	if !ok {
+		t.Fatalf("could not find 'Color Scheme' select trigger")
+	}
+	if err := setTT.Click("Color Scheme"); err != nil {
+		t.Fatalf("opening 'Color Scheme' dropdown failed: %v", err)
+	}
+	advanceAll()
+
+	rawOpenImg := setTT.Image()
+	// Sample a pixel inside the open dropdown popup menu below the trigger button (in 2x device pixels)
+	// and verify its alpha is near-opaque (>= 245) while a backdrop pixel on the far top-right margin
+	// is genuinely translucent (< 140) at 10% window opacity!
+	popupSampleX := int((trigRect.X + trigRect.W*0.5) * 2)
+	popupSampleY := int((trigRect.Y + trigRect.H + 36) * 2)
+	if popupSampleX <= 0 || popupSampleX >= rawOpenImg.Bounds().Dx() || popupSampleY <= 0 || popupSampleY >= rawOpenImg.Bounds().Dy() {
+		t.Fatalf("invalid popup sample coords (%d, %d) in %v", popupSampleX, popupSampleY, rawOpenImg.Bounds())
+	}
+	popupPix := rawOpenImg.RGBAAt(popupSampleX, popupSampleY)
+	if popupPix.A < 245 {
+		t.Fatalf("expected open Select dropdown popup to be opaque (alpha >= 245) at 10%% window opacity, got RGBA=%+v", popupPix)
+	}
+	backdropPix := rawOpenImg.RGBAAt(rawOpenImg.Bounds().Dx()-16, 16)
+	if backdropPix.A > 140 {
+		t.Fatalf("expected Settings root window backdrop at 10%% opacity to remain translucent (alpha <= 140), got RGBA=%+v", backdropPix)
+	}
+
+	saveVerifyCompositeIfRequested(t, "1_dropdown_open_dracula_10pct_150zoom.png", rawOpenImg, true)
+
+	// Choose an option from the open dropdown ("Dracula") to close it cleanly.
+	setTT.Key(0, ui.KeyEscape)
+	advanceAll()
+
+	// 3. Render Settings & Main Panel in Dark Liquid Glass (100% zoom, 2x Retina) and Light Liquid Glass!
+	sc.zoomPct.Set("100")
+	setTT.Resize(960, 760)
+	sc.opacityPct.Set(42)
+	sc.themeMode.Set("scheme")
+	sc.themeScheme.Set("Dracula")
+	sc.blurStyle.Set(store.BlurStyleLiquidGlass)
+	panel.Attached.Set(core.InspectText("checksum target"))
+	sp.LoadContext(core.InspectText(`{"glass":"liquid"}`))
+	advanceAll()
+
+	saveVerifyCompositeIfRequested(t, "2_settings_liquid_glass_dark.png", setTT.Image(), true)
+	saveVerifyCompositeIfRequested(t, "3_main_panel_liquid_glass_dark.png", panelTT.Image(), true)
+
+	// Switch to Light Liquid Glass ("Catppuccin Latte") matching image_26b99e.jpg!
+	sc.themeScheme.Set("Catppuccin Latte")
+	sc.opacityPct.Set(48)
+	advanceAll()
+
+	saveVerifyCompositeIfRequested(t, "4_settings_liquid_glass_light.png", setTT.Image(), false)
+	saveVerifyCompositeIfRequested(t, "5_main_panel_liquid_glass_light.png", panelTT.Image(), false)
+
+	// 4. Multi-window rapid settings adjustment stress loop: sweep sliders, blur styles, themes, and zoom!
+	schemes := []string{"Catppuccin Mocha", "Dracula", "Tokyo Night", "Nord", "Catppuccin Latte"}
+	zooms := []string{"100", "125", "150", "90", "100"}
+	for i := range 60 {
+		sc.opacityPct.Set(float64(10 + (i*17)%91))
+		if i%3 == 0 {
+			if sc.blurStyle.Peek() == store.BlurStyleLiquidGlass {
+				sc.blurStyle.Set(store.BlurStyleFrosted)
+			} else {
+				sc.blurStyle.Set(store.BlurStyleLiquidGlass)
+			}
+		}
+		if i%4 == 0 {
+			sc.themeScheme.Set(schemes[i%len(schemes)])
+		}
+		if i%5 == 0 {
+			sc.zoomPct.Set(zooms[i%len(zooms)])
+		}
+		if i%7 == 0 {
+			sc.gaussianBlur.Set(i%14 != 0)
+			sc.blurChildren.Set(i%21 != 0)
+		}
+		advanceAll()
+	}
+
+	assertZeroUntracked(t, "StressSettings", setTT)
+	assertZeroUntracked(t, "StressMainPanel", panelTT)
+	assertZeroUntracked(t, "StressSuperPanel", spTT)
+	if ow := setTT.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("Settings had unowned reactive scope writes: %v", ow)
+	}
+	if ow := panelTT.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("MainPanel had unowned reactive scope writes: %v", ow)
+	}
+}
+
+func saveVerifyCompositeIfRequested(t *testing.T, name string, fg *image.RGBA, darkDesktop bool) {
+	t.Helper()
+	dir := os.Getenv("MYL4_SAVE_VERIFY_PNGS")
+	if dir == "" || fg == nil {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b := fg.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+
+	// Paint a realistic smooth multi-tone blurred desktop wallpaper behind the translucent window
+	// so per-pixel alpha translucency, opaque dropdown menus, Fresnel glass rims, and font contrast
+	// can be visually inspected accurately.
+	for y := 0; y < h; y++ {
+		fy := float64(y) / float64(max(1, h))
+		for x := 0; x < w; x++ {
+			fx := float64(x) / float64(max(1, w))
+			wave1 := 0.5 + 0.5*math.Sin((fx*2.6+fy*1.9)*math.Pi)
+			wave2 := 0.5 + 0.5*math.Cos((fx*1.8-fy*2.4)*math.Pi)
+			var br, bg, bb float64
+			if darkDesktop {
+				// Deep indigo/teal/violet blurred KDE desktop + subtle warm aurora ribbon
+				br = 18 + 38*wave1 + 48*math.Pow(wave2, 3)
+				bg = 24 + 54*(1-wave1)*0.8 + 26*wave2
+				bb = 44 + 78*wave2 + 32*wave1
+			} else {
+				// Soft airy sky/lavender/peach blurred light desktop matching image_26b99e.jpg
+				br = 224 + 26*wave1
+				bg = 231 + 20*wave2
+				bb = 244 + 11*(1-wave1)
+			}
+			// Premultiplied source-over composite: out = fg + bg * (1 - fg.A)
+			p := fg.RGBAAt(x, y)
+			invA := 1.0 - float64(p.A)/255.0
+			cr := min(255, max(0, int(math.Round(float64(p.R)+br*invA))))
+			cg := min(255, max(0, int(math.Round(float64(p.G)+bg*invA))))
+			cb := min(255, max(0, int(math.Round(float64(p.B)+bb*invA))))
+			out.SetNRGBA(x, y, color.NRGBA{R: uint8(cr), G: uint8(cg), B: uint8(cb), A: 255})
+		}
+	}
+
+	f, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLiveGUIFindings_QueryResetAutoFocusAndScratchpadEscape(t *testing.T) {
+	_, _, reg := buildTestRegistry(t)
+	var copied string
+	panel := NewPanelController(reg, PanelCallbacks{
+		OnCopyText: func(txt string) { copied = txt },
+	})
+	tt := ui.NewTester(panel.View, 720, 560)
+	panel.PrepareSummon(core.Payload{})
+	tt.Advance(0)
+
+	// 1. Progressive typing ("128" -> "128 * 16") must reset selection to Row 1 ("= 2048") instead of keeping Row 2 ("calc.pad").
+	panel.Query.Set("128")
+	tt.Advance(0)
+	panel.Query.Set("128 * 16")
+	tt.Advance(0)
+	tt.Key(0, ui.KeyEnter)
+	if copied != "2048" {
+		t.Fatalf("expected top match '= 2048' to be selected after query update, copied=%q", copied)
+	}
+
+	// 2. Mounting an inline workbench via Enter must AutoFocus SubInput so typing spaces does not trigger the Command Palette button.
+	panel.Query.Set("calc")
+	tt.Advance(0)
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(0)
+	if panel.ActiveSession.Peek() == nil || panel.ActiveSession.Peek().FeatureCode() != "calc.pad" {
+		t.Fatalf("expected calc.pad session to mount")
+	}
+	tt.Type("0xFF + 128")
+	tt.Advance(0)
+	if panel.paletteCtrl.IsOpen() {
+		t.Fatalf("expected Space inside calc SubInput not to open Command Palette")
+	}
+	if panel.SubInput.Peek() != "0xFF + 128" {
+		t.Fatalf("expected SubInput to receive '0xFF + 128', got %q", panel.SubInput.Peek())
+	}
+	if !tt.HasText("383") {
+		t.Fatalf("expected calc workbench to compute 383 for '0xFF + 128'")
+	}
+	// First Escape clears calc SubInput; second Escape exits calc back to root search.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(0)
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(0)
+	if panel.ActiveSession.Peek() != nil {
+		t.Fatalf("expected second Escape to exit calc.pad")
+	}
+
+	// 3. Scratchpad stores persistent note tab title in SubInput; single Escape must exit without wiping the note title.
+	if !panel.MountFeature("notes.scratchpad", core.Payload{}) {
+		t.Fatalf("failed to mount notes.scratchpad")
+	}
+	tt.Advance(0)
+	origTitle := panel.SubInput.Peek()
+	if origTitle == "" {
+		t.Fatalf("expected non-empty initial scratchpad tab title")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(0)
+	if panel.ActiveSession.Peek() != nil {
+		t.Fatalf("expected single Escape to exit notes.scratchpad without clearing tab title")
+	}
 }

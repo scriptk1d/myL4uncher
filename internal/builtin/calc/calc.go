@@ -144,7 +144,7 @@ type unitSpec struct {
 }
 
 var unitTable = map[string]unitSpec{
-	"b": {category: "data", factor: 1, display: "B"},
+	"b":  {category: "data", factor: 1, display: "B"},
 	"kb": {category: "data", factor: 1e3, display: "KB"}, "mb": {category: "data", factor: 1e6, display: "MB"},
 	"gb": {category: "data", factor: 1e9, display: "GB"}, "tb": {category: "data", factor: 1e12, display: "TB"},
 	"kib": {category: "data", factor: 1024, display: "KiB"}, "mib": {category: "data", factor: 1024 * 1024, display: "MiB"},
@@ -936,7 +936,7 @@ func (cs *calcSession) Render() {
 			ui.For(cs.tape, func(r EvalResult) string { return r.Input }, func(it EvalResult) {
 				ui.Row().Style(uikit.CardRow).Children(func() {
 					ui.Text(it.Input).Style(s.Width(200), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-					ui.Text("= " + it.Primary).Style(uikit.MonoValue, s.FontWeight(s.Bold))
+					ui.Text("= "+it.Primary).Style(uikit.MonoValue, s.FontWeight(s.Bold))
 					ui.Button(i18n.TFunc("填入", "Reuse")).Style(uikit.SquareControl).OnClick(func() {
 						if cs.ctx.SubInput != nil {
 							cs.ctx.SubInput.Set(it.Input)

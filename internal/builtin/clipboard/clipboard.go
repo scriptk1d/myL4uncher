@@ -338,7 +338,7 @@ func (cs *clipSession) renderListPane() {
 						if e.Pinned {
 							prefix = "★ "
 						}
-						ui.Text(prefix + e.Summary).Style(s.SingleLine(true), s.FontSize(13))
+						ui.Text(prefix+e.Summary).Style(s.SingleLine(true), s.FontSize(13))
 						meta := fmt.Sprintf("%s · %s", strings.ToUpper(string(e.Kind)), relativeTime(e.UpdatedAt))
 						ui.Text(meta).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
 					})

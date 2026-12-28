@@ -9,11 +9,11 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
-	"github.com/scriptk1d/nothing"
-	"github.com/scriptk1d/nothing/palette"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/palette"
 )
 
 const (
@@ -40,6 +40,7 @@ func MatchesAccelerator(mods ui.Modifiers, key ui.Key, accel string) bool {
 // PanelCallbacks connects the pure mygo/ui PanelController to OS window operations.
 type PanelCallbacks struct {
 	OnHide           func()
+	OnDragArm        func()
 	OnResizeHeight   func(heightDIP int)
 	OnDetachSession  func(sess core.ToolSession, subInput *ui.Signal[string], subPlaceholder *ui.Signal[string])
 	OnOpenWindowSess func(sess core.ToolSession)
@@ -166,6 +167,7 @@ func (p *PanelController) EnterSession(sess core.ToolSession) {
 	if prev := p.ActiveSession.Peek(); prev != nil && prev != sess {
 		prev.Close()
 	}
+	p.mainInputMounted = false
 	p.ActiveSession.Set(sess)
 	p.syncHeight()
 	if p.subInputMounted {
@@ -387,11 +389,6 @@ var (
 		s.Radius(0),
 		s.Width(s.Fill),
 	)
-	candRowSelected = s.Of(
-		candRowBase,
-		s.Background(s.Palette.Accent.Alpha(0.90)),
-		s.TextColor(s.Palette.AccentText),
-	)
 	footerRowStyle = s.Of(
 		s.Direction(s.Horizontal),
 		s.Height(30),
@@ -433,6 +430,7 @@ func (p *PanelController) View() {
 		return strings.TrimSpace(p.Query.Get()) != "" || !p.Attached.Get().IsEmpty() || p.UnfoldEmpty.Get()
 	})
 
+	lastQueryForSelect := p.Query.Peek()
 	ui.Watch(p.Query.Get, func(q, _ string) {
 		if q != "" && p.UnfoldEmpty.Peek() {
 			p.UnfoldEmpty.Set(false)
@@ -440,10 +438,16 @@ func (p *PanelController) View() {
 	})
 
 	ui.WatchFunc(p.candidates.Get, func(list, _ []core.Candidate) {
+		curQ := p.Query.Peek()
+		queryChanged := curQ != lastQueryForSelect
+		lastQueryForSelect = curQ
 		if len(list) > 0 {
 			cur := p.ChosenID.Peek()
-			if cur == "" || !slices.ContainsFunc(list, func(it core.Candidate) bool { return it.ID == cur }) {
+			if queryChanged || cur == "" || !slices.ContainsFunc(list, func(it core.Candidate) bool { return it.ID == cur }) {
 				p.ChosenID.Set(list[0].ID)
+				if p.listEl != nil {
+					p.listEl.ScrollTo(0, 0)
+				}
 			}
 		} else {
 			p.ChosenID.Set("")
@@ -471,7 +475,10 @@ func (p *PanelController) View() {
 			}
 			return false
 		}).
-		Style(uikit.RootFrameStyle(true)).
+		Style(uikit.RootFrameStyle(true, false)).
+		Draw(func(painter *ui.Painter, box ui.Rect) {
+			uikit.DrawLiquidGlassBezel(painter, box, false)
+		}).
 		Children(func() {
 			p.renderOmniBar()
 
@@ -588,8 +595,8 @@ func (p *PanelController) handleEscape() {
 		p.paletteCtrl.Close()
 		return
 	}
-	if p.ActiveSession.Peek() != nil {
-		if p.SubInput.Peek() != "" {
+	if sess := p.ActiveSession.Peek(); sess != nil {
+		if sess.FeatureCode() != "notes.scratchpad" && p.SubInput.Peek() != "" {
 			p.SubInput.Set("")
 			return
 		}
@@ -627,6 +634,11 @@ func (p *PanelController) renderOmniBar() {
 	// Making the entire Omni-Bar row a DragWindow handle allows dragging any non-input empty area
 	// or the leading Bolt grip icon to reposition the summon bar while preserving input focus!
 	ui.Row().
+		OnPressInside(func() {
+			if p.cb.OnDragArm != nil {
+				p.cb.OnDragArm()
+			}
+		}).
 		DragWindow().
 		OnWindowDoubleClick(func() {}).
 		Style(omniRowStyle).
@@ -634,6 +646,7 @@ func (p *PanelController) renderOmniBar() {
 		Children(func() {
 			ui.DynamicOn(p.ActiveSession.Get, func(sess core.ToolSession) {
 				if sess != nil {
+					p.mainInputMounted = false
 					ui.Row().Style(uikit.ChipAccent, s.Cursor(s.CursorPointer)).OnClick(p.ExitSession).Label("Exit " + sess.Title()).Children(func() {
 						if ic := sess.Icon(); ic != nil {
 							ui.Icon(ic).Style(s.Width(13), s.Height(13))
@@ -642,12 +655,16 @@ func (p *PanelController) renderOmniBar() {
 						ui.Text("×").Style(s.FontSize(13), s.Opacity(0.75))
 					})
 
-					p.subInputEl = ui.TextInput(p.SubInput).
+					subInp := ui.TextInput(p.SubInput).
 						Placeholder(p.SubPlaceholder).
 						OnTextKey(p.interceptSummonTextKey).
 						Label("Tool SubInput").
 						FocusRing(false).
 						Style(omniInputStyle)
+					if sess.FeatureCode() != "notes.scratchpad" {
+						subInp = subInp.AutoFocus()
+					}
+					p.subInputEl = subInp
 					p.subInputMounted = true
 
 					uikit.IconButton(uikit.IconApps, i18n.T("动作与主题面板 (Ctrl+K)", "Tool Actions (Cmd/Ctrl+K)"), nil, func() {
@@ -659,6 +676,11 @@ func (p *PanelController) renderOmniBar() {
 
 				// Root Search Bar — Leading drag handle with move cursor & tooltip
 				ui.Box().
+					OnPressInside(func() {
+						if p.cb.OnDragArm != nil {
+							p.cb.OnDragArm()
+						}
+					}).
 					DragWindow().
 					OnWindowDoubleClick(func() {}).
 					Tooltip(i18n.TFunc("按住此处拖动可调整唤起位置（自动记忆）", "Drag here to reposition launcher bar (remembered automatically)")).
@@ -683,6 +705,7 @@ func (p *PanelController) renderOmniBar() {
 					})
 				})
 
+				p.subInputMounted = false
 				p.mainInputEl = ui.TextInput(p.Query).
 					Placeholder(i18n.TFunc(
 						"搜索应用、=数学运算、json、cb、~/路径…",
@@ -691,6 +714,7 @@ func (p *PanelController) renderOmniBar() {
 					OnTextKey(p.interceptSummonTextKey).
 					OnSubmit(p.activateSelected).
 					Label("Search apps and tools").
+					AutoFocus().
 					FocusRing(false).
 					Style(omniInputStyle)
 				p.mainInputMounted = true
@@ -731,7 +755,7 @@ func (p *PanelController) renderCandidateSection() {
 		p.listEl = ui.List(p.candidates, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
 			ui.Row().Style(s.Dynamic(func() s.Attr {
 				if r.Selected() {
-					return candRowSelected
+					return uikit.SelectedRowStyle(candRowBase)
 				}
 				return candRowBase
 			})).Children(func() {
@@ -739,13 +763,19 @@ func (p *PanelController) renderCandidateSection() {
 				ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
 					ui.Text(cand.Title).Style(s.SingleLine(true), s.FontSize(13.5), s.FontWeight(s.Semibold))
 					if cand.Subtitle != "" {
-						ui.Text(cand.Subtitle).Style(s.SingleLine(true), s.FontSize(11), s.Opacity(0.76))
+						ui.Text(cand.Subtitle).Style(s.SingleLine(true), s.FontSize(11), s.Opacity(0.84))
 					}
 				})
 				if cand.Badge != "" {
 					ui.Text(cand.Badge).Style(s.Dynamic(func() s.Attr {
 						if r.Selected() {
-							return s.Of(uikit.BadgePill, s.Background(s.Palette.AccentText.Alpha(0.18)), s.TextColor(s.Palette.AccentText), s.BorderColor(s.Transparent))
+							if uikit.IsLiquidGlassActive(false) {
+								if uikit.IsThemeDark() {
+									return s.Of(uikit.BadgePill, s.Background(s.RGBA(255, 255, 255, 0.18)), s.TextColor(s.RGB(255, 255, 255)), s.BorderColor(s.RGBA(255, 255, 255, 0.35)))
+								}
+								return s.Of(uikit.BadgePill, s.Background(s.RGBA(15, 23, 42, 0.08)), s.TextColor(s.RGB(15, 23, 42)), s.BorderColor(s.RGBA(15, 23, 42, 0.22)))
+							}
+							return s.Of(uikit.BadgePill, s.Background(s.Palette.AccentText.Alpha(0.16)), s.TextColor(s.Palette.AccentText), s.BorderColor(s.Palette.AccentText.Alpha(0.32)))
 						}
 						return uikit.BadgePill
 					}))
@@ -756,7 +786,7 @@ func (p *PanelController) renderCandidateSection() {
 						return strconv.Itoa(idx + 1)
 					}
 					return ""
-				}).Style(s.Font("monospace"), s.FontSize(10.5), s.Opacity(0.55), s.Width(14), s.NoShrink(true))
+				}).Style(s.Font("monospace"), s.FontSize(10.5), s.Opacity(0.70), s.Width(14), s.NoShrink(true))
 			})
 		}).Select(p.ChosenID).
 			RowHeight(PanelRowHeight).
@@ -910,6 +940,7 @@ func (p *PanelController) mountActionPalette() {
 			entry.OnSelect = func() {
 				uikit.ThemeModeSignal.Set("scheme")
 				uikit.ThemeSchemeSignal.Set(schemeName)
+				uikit.SyncThemeManager()
 				if p.cb.OnSelectTheme != nil {
 					p.cb.OnSelectTheme(schemeName)
 				}

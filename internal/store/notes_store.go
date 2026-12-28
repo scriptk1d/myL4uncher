@@ -23,6 +23,7 @@ type NoteTab struct {
 type NotesStore struct {
 	mu      sync.RWMutex
 	writeMu sync.Mutex
+	wg      sync.WaitGroup
 	path    string
 	tabs    []NoteTab
 }
@@ -64,7 +65,9 @@ func (s *NotesStore) persistAsync() {
 		return
 	}
 	path := s.path
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		s.mu.RLock()
@@ -131,4 +134,11 @@ func (s *NotesStore) DeleteTab(id string) []NoteTab {
 	s.mu.Unlock()
 	s.persistAsync()
 	return out
+}
+
+// Flush waits for any in-flight asynchronous note saves to complete.
+func (s *NotesStore) Flush() {
+	if s != nil {
+		s.wg.Wait()
+	}
 }

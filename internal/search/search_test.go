@@ -14,7 +14,7 @@ func TestPinyinAndFuzzyScoring(t *testing.T) {
 		t.Fatalf("expected full Pinyin 'weixin' to match WeChat strongly, got (%d, %v)", s, ok)
 	}
 
-	// Polyphone test: 乐 has both "le" and "yue" readings
+	// Polyphone test: character with multiple Pinyin readings ("le" and "yue")
 	music := NewTarget("music", "网易云音乐", "Music Player", nil, 0)
 	if _, ok := Score(music, "wyyyl"); !ok {
 		t.Fatalf("expected polyphone initials 'wyyyl' (le) to match")
@@ -39,6 +39,7 @@ func TestPinyinAndFuzzyScoring(t *testing.T) {
 func TestFrecencyTracker(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "frecency.json")
 	ft := NewFrecencyTracker(path)
+	t.Cleanup(ft.Flush)
 	if b := ft.Boost("app:code"); b != 0 {
 		t.Fatalf("expected initial boost 0, got %d", b)
 	}

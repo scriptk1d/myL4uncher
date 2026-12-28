@@ -45,6 +45,7 @@ type ClipEntry struct {
 type ClipboardStore struct {
 	mu           sync.RWMutex
 	writeMu      sync.Mutex
+	wg           sync.WaitGroup
 	baseDir      string
 	maxItems     int
 	items        []ClipEntry // Ordered newest first
@@ -327,7 +328,9 @@ func (s *ClipboardStore) persistAsyncLocked(evicted []ClipEntry) {
 			removeBlobs = append(removeBlobs, filepath.Join(baseDir, "blobs", ev.BlobName))
 		}
 	}
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		s.mu.RLock()
@@ -354,4 +357,11 @@ func firstNonEmptyLine(s string, limit int) string {
 		}
 	}
 	return "(whitespace)"
+}
+
+// Flush waits for any in-flight asynchronous clipboard index saves to complete.
+func (s *ClipboardStore) Flush() {
+	if s != nil {
+		s.wg.Wait()
+	}
 }

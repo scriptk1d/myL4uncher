@@ -5,11 +5,11 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/scriptk1d/nothing"
-	"github.com/scriptk1d/nothing/palette"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/palette"
 )
 
 // DetachedHost manages an independent resizable OS window hosting a live ToolSession.
@@ -93,36 +93,41 @@ func (d *DetachedHost) View() {
 		return entries
 	}, nil)
 
-	ui.Column().Style(uikit.RootFrameStyle(false)).Children(func() {
-		ui.Row().Style(
-			s.Direction(s.Horizontal),
-			s.Height(46),
-			s.Padding(0, 14),
-			s.Gap(10),
-			s.Align(s.Center),
-			s.Width(s.Fill),
-			s.Radius(0),
-		).MaterialFunc(uikit.HeaderBlurMaterial).Children(func() {
-			ui.Row().Style(uikit.ChipAccent).Children(func() {
-				if ic := d.Session.Icon(); ic != nil {
-					ui.Icon(ic).Style(s.Width(13), s.Height(13))
+	ui.Column().
+		Style(uikit.RootFrameStyle(false, true)).
+		Draw(func(painter *ui.Painter, box ui.Rect) {
+			uikit.DrawLiquidGlassBezel(painter, box, true)
+		}).
+		Children(func() {
+			ui.Row().Style(
+				s.Direction(s.Horizontal),
+				s.Height(46),
+				s.Padding(0, 14),
+				s.Gap(10),
+				s.Align(s.Center),
+				s.Width(s.Fill),
+				s.Radius(0),
+			).MaterialFunc(uikit.HeaderBlurMaterial).Children(func() {
+				ui.Row().Style(uikit.ChipAccent).Children(func() {
+					if ic := d.Session.Icon(); ic != nil {
+						ui.Icon(ic).Style(s.Width(13), s.Height(13))
+					}
+					ui.Text(d.Session.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+				})
+
+				uikit.SearchInput(d.SubInput, func() string { return d.SubPlaceholder.Get() }, nil)
+
+				if len(d.Session.Actions()) > 0 {
+					uikit.SecondaryButtonSM(i18n.TFunc("动作", "Actions"), func() { d.paletteCtrl.Open() })
 				}
-				ui.Text(d.Session.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+
+				uikit.IconButton(uikit.IconPin, i18n.T("窗口置顶", "Always on Top"), d.AlwaysOnTop.Get, d.toggleOnTop)
 			})
-
-			uikit.SearchInput(d.SubInput, func() string { return d.SubPlaceholder.Get() }, nil)
-
-			if len(d.Session.Actions()) > 0 {
-				uikit.SecondaryButtonSM(i18n.TFunc("动作", "Actions"), func() { d.paletteCtrl.Open() })
-			}
-
-			uikit.IconButton(uikit.IconPin, i18n.T("窗口置顶", "Always on Top"), d.AlwaysOnTop.Get, d.toggleOnTop)
+			ui.Divider()
+			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+				d.Session.Render()
+			})
 		})
-		ui.Divider()
-		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-			d.Session.Render()
-		})
-	})
 }
 
 func (d *DetachedHost) toggleOnTop() {

@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -1166,11 +1167,14 @@ type hashDigests struct {
 }
 
 type hashSession struct {
-	ctx      core.SessionContext
-	textSrc  *ui.Signal[string]
-	digests  *ui.Signal[hashDigests]
-	fileMode *ui.Signal[bool]
-	postMain func(func())
+	ctx         core.SessionContext
+	textSrc     *ui.Signal[string]
+	digests     *ui.Signal[hashDigests]
+	fileMode    *ui.Signal[bool]
+	mu          sync.Mutex
+	postMain    func(func())
+	pendingFile string
+	closed      bool
 }
 
 func newHashSession(ctx core.SessionContext) *hashSession {
@@ -1184,7 +1188,14 @@ func newHashSession(ctx core.SessionContext) *hashSession {
 		ctx.SubPlaceholder.Set(i18n.T("输入文本实时计算哈希，或点击下方按钮选择大文件…", "Type text in SubInput or pick a local file to compute checksums…"))
 	}
 	if len(ctx.Payload.Files) > 0 {
-		hs.hashFileAsync(ctx.Payload.Files[0], nil)
+		p := ctx.Payload.Files[0]
+		hs.fileMode.Set(true)
+		if st, err := os.Stat(p); err == nil && st.Size() <= 2<<20 {
+			hs.digests.Set(computeFileHashes(p))
+		} else {
+			hs.digests.Set(hashDigests{Target: "Computing checksum for " + filepath.Base(p) + "…"})
+			hs.pendingFile = p
+		}
 	} else {
 		seed := seedTextFromContext(ctx, "hash", "md5", "sha1", "sha256", "sha512")
 		if ctx.SubInput != nil && seed != "" && !strings.Contains(seed, "\n") {
@@ -1201,12 +1212,17 @@ func (hs *hashSession) hashFileAsync(path string, win *mygo.Window) {
 	hs.digests.Set(hashDigests{Target: "Computing checksum for " + filepath.Base(path) + "…"})
 	go func() {
 		d := computeFileHashes(path)
+		hs.mu.Lock()
+		closed := hs.closed
+		post := hs.postMain
+		hs.mu.Unlock()
+		if closed {
+			return
+		}
 		if win != nil {
 			win.Update(func() { hs.digests.Set(d) })
-		} else if hs.postMain != nil {
-			hs.postMain(func() { hs.digests.Set(d) })
-		} else {
-			hs.digests.Set(d)
+		} else if post != nil {
+			post(func() { hs.digests.Set(d) })
 		}
 	}()
 }
@@ -1262,7 +1278,11 @@ func (hs *hashSession) FeatureCode() string  { return "codec.hash" }
 func (hs *hashSession) Title() string        { return i18n.T("哈希校验", "Hash Generator") }
 func (hs *hashSession) Icon() *ui.SVG        { return uikit.IconCode }
 func (hs *hashSession) PreferredHeight() int { return 480 }
-func (hs *hashSession) Close()               {}
+func (hs *hashSession) Close() {
+	hs.mu.Lock()
+	hs.closed = true
+	hs.mu.Unlock()
+}
 func (hs *hashSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "pick-file", Title: i18n.T("选择本地文件计算哈希…", "Pick File to Hash…"), Run: hs.pickFileToHash},
@@ -1277,7 +1297,15 @@ func (hs *hashSession) Actions() []core.ActionItem {
 
 func (hs *hashSession) Render() {
 	c := ui.Current()
+	hs.mu.Lock()
 	hs.postMain = c.Post
+	pending := hs.pendingFile
+	hs.pendingFile = ""
+	hs.mu.Unlock()
+	if pending != "" {
+		win := mygo.CurrentWindow()
+		c.Post(func() { hs.hashFileAsync(pending, win) })
+	}
 
 	if hs.ctx.SubInput != nil {
 		subReady := false

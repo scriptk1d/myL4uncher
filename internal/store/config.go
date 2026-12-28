@@ -35,7 +35,7 @@ type Config struct {
 	ThemeScheme            string              `json:"theme_scheme"` // nothing/theme built-in scheme name (e.g. "Catppuccin Mocha")
 	UIZoomPct              int                 `json:"ui_zoom_pct"`  // 50 .. 250
 	GaussianBlur           bool                `json:"gaussian_blur"`
-	BlurStyle              string              `json:"blur_style"` // "frosted" | "liquid-glass"
+	BlurStyle              string              `json:"blur_style"`     // "frosted" | "liquid-glass"
 	WindowOpacity          float64             `json:"window_opacity"` // 0.10 .. 1.00
 	BlurChildWindows       bool                `json:"blur_child_windows"`
 	SilentStartup          bool                `json:"silent_startup"`

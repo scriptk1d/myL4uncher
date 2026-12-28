@@ -37,7 +37,9 @@ func (p *dirOnlyProvider) Manifest() core.ToolManifest {
 
 func (p *dirOnlyProvider) DynamicCandidates(string, core.Payload) []core.Candidate { return nil }
 func (p *dirOnlyProvider) OpenSession(core.SessionContext) core.ToolSession        { return nil }
-func (p *dirOnlyProvider) ExecuteInstant(string, string, core.Payload, core.HostContext) bool { return false }
+func (p *dirOnlyProvider) ExecuteInstant(string, string, core.Payload, core.HostContext) bool {
+	return false
+}
 
 func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 	dir := t.TempDir()

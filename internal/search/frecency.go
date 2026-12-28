@@ -25,6 +25,7 @@ type FrecencyEntry struct {
 type FrecencyTracker struct {
 	mu      sync.RWMutex
 	writeMu sync.Mutex
+	wg      sync.WaitGroup
 	path    string
 	entries map[string]FrecencyEntry
 }
@@ -64,7 +65,9 @@ func (f *FrecencyTracker) Record(id string) {
 	f.mu.Unlock()
 
 	if path != "" {
+		f.wg.Add(1)
 		go func() {
+			defer f.wg.Done()
 			f.writeMu.Lock()
 			defer f.writeMu.Unlock()
 			f.mu.RLock()
@@ -131,6 +134,13 @@ func (f *FrecencyTracker) RecentIDs(limit int) []string {
 		out[i] = p.id
 	}
 	return out
+}
+
+// Flush waits for any in-flight asynchronous persistence writes to complete.
+func (f *FrecencyTracker) Flush() {
+	if f != nil {
+		f.wg.Wait()
+	}
 }
 
 // Reset clears all recorded frecency history.

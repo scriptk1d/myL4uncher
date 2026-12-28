@@ -10,35 +10,35 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/scriptk1d/nothing/components"
-	"github.com/scriptk1d/nothing/theme"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/theme"
 )
 
 // SettingsHooks provides desktop integration callbacks to the visual Settings Center.
 type SettingsHooks struct {
-	ApplyTheme        func(mode string)
-	RepositionPanel   func()
-	PreviewMainPanel  func()
-	RebindMainHotkey  func(accel string) error
-	RebindSuperHotkey func(accel string) error
-	RebindToolHotkey  func(featureCode, accel string) error
-	ActiveMainHotkey  func() string
-	ActiveSuperHotkey func() string
+	ApplyTheme          func(mode string)
+	RepositionPanel     func()
+	PreviewMainPanel    func()
+	RebindMainHotkey    func(accel string) error
+	RebindSuperHotkey   func(accel string) error
+	RebindToolHotkey    func(featureCode, accel string) error
+	ActiveMainHotkey    func() string
+	ActiveSuperHotkey   func() string
 	PortalHotkeyNote    func() string
 	PortalHotkeyNoteSig *ui.Signal[string]
 	PauseHotkeys        func(paused bool)
 	ReloadApps          func()
 	AppCount            func() int
 	AppCountSig         *ui.Signal[int]
-	ResetFrecency     func() error
-	ClearClipHistory  func()
-	SetMaxClipItems   func(maxItems int)
-	SetOpenAtLogin    func(enabled bool) error
-	OpenDataDir       func()
+	ResetFrecency       func() error
+	ClearClipHistory    func()
+	SetMaxClipItems     func(maxItems int)
+	SetOpenAtLogin      func(enabled bool) error
+	OpenDataDir         func()
 }
 
 // SettingsController manages the visual Settings & Built-in Tool Management Center
@@ -89,6 +89,8 @@ type SettingsController struct {
 	bangsList  *ui.Signal[[]store.WebBang]
 
 	suppressLoginWatch bool
+	suppressPosWatch   bool
+	suppressBlurWatch  bool
 }
 
 var directHotkeyTargets = []struct {
@@ -118,12 +120,16 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 	cfg := cfgStore.Get()
 
 	mainAccel := cfg.MainShortcut
-	if mainAccel == "" && hooks.ActiveMainHotkey != nil {
-		mainAccel = hooks.ActiveMainHotkey()
+	if hooks.ActiveMainHotkey != nil {
+		if active := hooks.ActiveMainHotkey(); active != "" {
+			mainAccel = active
+		}
 	}
 	superAccel := cfg.SuperPanelShortcut
-	if superAccel == "" && hooks.ActiveSuperHotkey != nil {
-		superAccel = hooks.ActiveSuperHotkey()
+	if hooks.ActiveSuperHotkey != nil {
+		if active := hooks.ActiveSuperHotkey(); active != "" {
+			superAccel = active
+		}
 	}
 
 	mainParsed, _ := ui.ParseKeyShortcut(mainAccel)
@@ -169,7 +175,7 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		autoClip:       ui.NewSignal(strconv.Itoa(cfg.AutoAttachClipboardSec)),
 		maxClip:        ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
 		extraDirs:      ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
-		excludedApps:  ui.NewSignal(strings.Join(cfg.ExcludedAppPatterns, "\n")),
+		excludedApps:   ui.NewSignal(strings.Join(cfg.ExcludedAppPatterns, "\n")),
 		mainKey:        ui.NewSignal(mainParsed),
 		superKey:       ui.NewSignal(superParsed),
 		toolKeys:       tKeys,
@@ -185,14 +191,17 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 	return sc
 }
 
-// SyncPanelCoords updates the displayed custom X/Y coordinates when the user drags the main panel live.
+// SyncPanelCoords updates the displayed custom X/Y coordinates when the user drags the main panel live,
+// suppressing posMode watcher re-entry so OnMove cannot trigger a RepositionPanel feedback loop.
 func (sc *SettingsController) SyncPanelCoords(mode string, x, y int) {
 	if sc == nil {
 		return
 	}
+	sc.suppressPosWatch = true
 	sc.posMode.Set(mode)
 	sc.customX.Set(x)
 	sc.customY.Set(y)
+	sc.suppressPosWatch = false
 }
 
 // RefreshOpenAtLogin syncs the OS login item state without triggering a redundant SetOpenAtLogin call.
@@ -209,31 +218,26 @@ func (sc *SettingsController) View() {
 
 	sc.installWatchers(c)
 
-	ui.Row().Style(uikit.RootFrameStyle(false)).Children(func() {
+	ui.Row().Style(uikit.RootFrameStyle(false, true)).Children(func() {
 		// Left Navigation Rail built with `nothing/components` visual hierarchy
-		ui.Column().Style(
-			s.Width(218),
-			s.Height(s.Fill),
-			s.Padding(14, 10),
-			s.Gap(4),
-			s.Radius(0),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(0, 1, 0, 0),
-			s.BorderColor(s.Palette.Border),
-			s.NoShrink(true),
-		).Children(func() {
-			ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
-				ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
-				ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
-				uikit.StatusBadge("nothing", components.ToneAccent)
-			})
+		ui.Column().
+			Style(uikit.SidebarRailStyle()).
+			Draw(func(p *ui.Painter, box ui.Rect) {
+				uikit.DrawLiquidGlassBezel(p, box, true)
+			}).
+			Children(func() {
+				ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
+					ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
+					uikit.StatusBadge("nothing", components.ToneAccent)
+				})
 
-			sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
-			sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
-			sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
-			sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
-			sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
-		})
+				sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
+				sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
+				sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
+				sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
+				sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
+			})
 
 		ui.ScrollView().Style(s.Grow(1), s.Height(s.Fill), s.Padding(20, 24)).Children(func() {
 			ui.DynamicOn(sc.section.Get, func(sec string) {
@@ -316,6 +320,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 
 	watchChange(sc.themeMode.Get, func(mode, _ string) {
 		uikit.ThemeModeSignal.Set(mode)
+		uikit.SyncThemeManager()
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeMode = mode })
 		if sc.hooks.ApplyTheme != nil {
 			sc.hooks.ApplyTheme(mode)
@@ -327,6 +332,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 			return
 		}
 		uikit.ThemeSchemeSignal.Set(scheme)
+		uikit.SyncThemeManager()
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeScheme = scheme })
 	})
 
@@ -336,12 +342,18 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 	})
 
 	watchChange(sc.opacityPct.Get, func(pct, _ float64) {
+		if sc.suppressBlurWatch {
+			return
+		}
 		op := max(0.10, min(1.0, pct/100.0))
 		uikit.OpacitySignal.Set(op)
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.WindowOpacity = op })
 	})
 
 	watchChange(sc.gaussianBlur.Get, func(val, _ bool) {
+		if sc.suppressBlurWatch {
+			return
+		}
 		uikit.GaussianBlurSignal.Set(val)
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.GaussianBlur = val })
 	})
@@ -351,14 +363,18 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 			return
 		}
 		uikit.BlurStyleSignal.Set(style)
+		sc.suppressBlurWatch = true
 		if style == store.BlurStyleLiquidGlass {
 			if !sc.gaussianBlur.Peek() {
 				sc.gaussianBlur.Set(true)
+				uikit.GaussianBlurSignal.Set(true)
 			}
 			if sc.opacityPct.Peek() >= 99 {
 				sc.opacityPct.Set(62)
+				uikit.OpacitySignal.Set(0.62)
 			}
 		}
+		sc.suppressBlurWatch = false
 		_ = sc.cfgStore.Update(func(cfg *store.Config) {
 			cfg.BlurStyle = style
 			if style == store.BlurStyleLiquidGlass {
@@ -376,6 +392,9 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 	})
 
 	watchChange(sc.posMode.Get, func(mode, _ string) {
+		if sc.suppressPosWatch {
+			return
+		}
 		_ = sc.cfgStore.Update(func(cfg *store.Config) {
 			cfg.PanelPositionMode = mode
 			if mode != store.PositionCustom {
@@ -394,7 +413,9 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 			if cfg.PanelPositionMode == store.PositionCustom {
 				cfg.PanelPositionMode = store.PositionTopCenter
 				cfg.HasCustomPanelPos = false
+				sc.suppressPosWatch = true
 				sc.posMode.Set(store.PositionTopCenter)
+				sc.suppressPosWatch = false
 			}
 		})
 		if sc.hooks.RepositionPanel != nil {
@@ -459,13 +480,13 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 	ui.Text(i18n.TFunc("常规与外观", "General & Appearance")).Style(s.FontSize(18), s.FontWeight(s.Bold))
 
-	// 1. Language, `nothing` OKLab Theme, Opacity & Gaussian Blur Card
+	// 1. Language, `nothing` OKLab Theme, Opacity & Optical Liquid Glass Card
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
-			title, sub := "Language, nothing OKLab Theme & Gaussian Blur", "Powered by github.com/scriptk1d/nothing"
+			title, sub := "Language, nothing OKLab Theme & Optical Glass", "Powered by github.com/scriptk1d/nothing & MyGo Shaders"
 			if zh {
-				title, sub = "语言、nothing OKLab 主题与高斯模糊", "基于 github.com/scriptk1d/nothing 组件与配色引擎"
+				title, sub = "语言、nothing OKLab 主题与光学玻璃", "基于 github.com/scriptk1d/nothing 配色引擎与 MyGo 光学玻璃着色器"
 			}
 			uikit.SectionHeader(uikit.IconPalette, title, sub, nil)
 		})
@@ -497,7 +518,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			})
 		})
 
-		// `nothing/theme` Featured OKLab Scheme Chips + Full 400+ Select
+		// `nothing/theme` Featured OKLab Scheme Chips + Full Select
 		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text(i18n.TFunc("OKLab 配色方案 (nothing 主题库)", "OKLab Color Scheme (nothing)")).Style(s.Grow(1), s.MinWidth(160), s.FontSize(12.5))
 			featured := theme.Featured()
@@ -532,8 +553,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(i18n.TFunc("窗口背景不透明度（透明效果）", "Window Background Opacity")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Opacity", i18n.TFunc(
-					"拖动滑块实时调节主搜索框与悬浮面板的透光度 (10% - 100%)，配合桌面合成器高斯模糊呈现毛玻璃。",
-					"Drag slider to adjust background translucency (10% - 100%) in real time over desktop Gaussian blur.",
+					"拖动滑块实时调节窗口背景透光度 (10% - 100%)，弹出下拉菜单始终保持高对比不透明以确保清晰可读。",
+					"Adjust window backdrop translucency (10% - 100%) over desktop blur while dropdown menus remain crisp and opaque.",
 				))
 			})
 			ui.Slider(sc.opacityPct, 10, 100).Label("Window Opacity").Style(s.Width(180))
@@ -542,13 +563,13 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
 		})
 
-		// Gaussian Blur Switch (fixed: zero external .OnClick overwriting SwitchBase!)
+		// Gaussian Blur Switch
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(i18n.TFunc("启用背景高斯模糊 (Gaussian Blur)", "Enable Background Gaussian Blur")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Gaussian Blur", i18n.TFunc(
-					"通过桌面合成器（KDE KWin / Wayland / X11 / Windows Acrylic / macOS HUD）与 GPU 渲染器呈现毛玻璃模糊。",
-					"Apply OS compositor Gaussian blur behind translucent launcher surfaces.",
+					"通过桌面合成器（KDE KWin / Wayland / X11 / Windows Acrylic / macOS HUD）与 GPU 着色器呈现无灰雾纯净背景模糊。",
+					"Apply clean OS compositor Gaussian blur behind translucent launcher surfaces.",
 				))
 			})
 			uikit.ToggleSwitch(sc.gaussianBlur, "Gaussian Blur", "", nil)
@@ -559,8 +580,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(i18n.TFunc("玻璃质感风格", "Glass Material Style")).Style(s.FontSize(12.5))
 				uikit.InfoHelpPopover("Glass Style", i18n.TFunc(
-					"「标准毛玻璃」柔和均衡；「苹果液态玻璃」模拟 Apple Liquid Glass，采用高透亮折射、高光玻璃边框与自适应高对比度字体配色。",
-					"Frosted Glass offers balanced translucency; Apple Liquid Glass simulates crystal-clear refraction with specular glass rims and adaptive high-contrast text.",
+					"「标准毛玻璃」均匀柔和；「苹果液态玻璃」采用斯涅尔定律 (n=1.5) 曲面边缘透镜折射、菲涅尔斜向高光边框、微色散与 WCAG 自适应高对比度字体。",
+					"Frosted Glass diffuses uniformly; Apple Liquid Glass combines Snell's-law curved-bezel lens refraction, directional Fresnel specular rims, subtle dispersion, and adaptive high-contrast text.",
 				))
 			})
 			ui.Dynamic(func() {
@@ -575,6 +596,9 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			})
 		})
 
+		// Interactive Live Optical Glass Refraction Preview Stage (`plugins/glass.Glass` vs `glass.Blur`)
+		uikit.RenderLiquidGlassPreview(i18n.IsZH)
+
 		// Sync Child Windows Switch
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Text(i18n.TFunc("对设置中心与独立分离窗口同步启用透明模糊", "Apply Transparency & Blur to Settings / Detached Windows")).
@@ -583,7 +607,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		})
 	}, s.Gap(10))
 
-	// 2. Summon Position & Drag Memory Card (`现在不能调整唤起之后显示的位置`)
+	// 2. Summon Position & Drag Memory Card
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
@@ -879,7 +903,7 @@ func (sc *SettingsController) renderToolsPage(c *ui.Context) {
 					ui.Column().Style(
 						s.Padding(10, 12),
 						s.Radius(0),
-						s.Background(s.Palette.Background),
+						s.Background(s.Palette.Surface),
 						s.BorderWidth(1),
 						s.BorderColor(s.Palette.Border),
 						s.Gap(8),
@@ -915,7 +939,7 @@ func (sc *SettingsController) renderToolsPage(c *ui.Context) {
 									saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
 									c.Toast(i18n.T("已保存触发词", "Saved aliases"))
 								}).
-								Label("Aliases for " + fCopy.Code).
+								Label("Aliases for "+fCopy.Code).
 								Style(s.Grow(1), uikit.SquareControl)
 							uikit.SecondaryButtonSM(saveLbl, func() {
 								saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())

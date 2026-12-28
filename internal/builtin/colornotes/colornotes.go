@@ -259,7 +259,7 @@ func (cs *colorSession) Render() {
 					s.Align(s.Center),
 					s.Justify(s.Center),
 				).Children(func() {
-					ui.Text(hexStr + "   ·   " + rgbStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(14))
+					ui.Text(hexStr+"   ·   "+rgbStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(14))
 				})
 
 				uikit.RenderKVCard("HEX", hexStr, cpLbl, cs.copyColorValue)
@@ -1165,10 +1165,10 @@ func (ns *notesSession) Render() {
 			ui.DynamicOn(ns.viewMode.Get, func(mode int) {
 				switch mode {
 				case 0:
-					editor.View(ns.edState).Style(s.Width(s.Fill), s.Height(s.Fill))
+					editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
 				case 1:
 					ui.SplitPercent(ns.splitRatio,
-						func() { editor.View(ns.edState).Style(s.Width(s.Fill), s.Height(s.Fill)) },
+						func() { editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill)) },
 						func() {
 							ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 16)).Children(func() {
 								markdown.View(ns.mdText, nil)
