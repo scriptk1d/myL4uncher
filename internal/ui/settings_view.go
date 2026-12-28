@@ -42,7 +42,7 @@ type SettingsHooks struct {
 }
 
 // SettingsController manages the visual Settings & Built-in Tool Management Center
-// built on upstream `github.com/scriptk1d/nothing` components and official MyGo `plugins/glass`.
+// built on upstream `github.com/scriptk1d/nothing` components.
 type SettingsController struct {
 	cfgStore *store.ConfigStore
 	registry *core.Registry
@@ -55,10 +55,6 @@ type SettingsController struct {
 	themeMode     *ui.Signal[string]  // "system" | "light" | "dark" | "scheme"
 	themeScheme   *ui.Signal[string]  // nothing/theme built-in scheme name
 	zoomPct       *ui.Signal[string]  // "80" .. "150"
-	opacityPct    *ui.Signal[float64] // 10 .. 100
-	gaussianBlur  *ui.Signal[bool]
-	blurStyle     *ui.Signal[string] // "frosted" | "liquid-glass"
-	blurChildren  *ui.Signal[bool]
 	posMode       *ui.Signal[string]  // "top-center" | "center" | "cursor" | "custom"
 	posOffsetYPct *ui.Signal[float64] // 5 .. 75
 	customX       *ui.Signal[int]
@@ -90,7 +86,6 @@ type SettingsController struct {
 
 	suppressLoginWatch bool
 	suppressPosWatch   bool
-	suppressBlurWatch  bool
 }
 
 var directHotkeyTargets = []struct {
@@ -161,10 +156,6 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		themeMode:      ui.NewSignal(cfg.ThemeMode),
 		themeScheme:    ui.NewSignal(cfg.ThemeScheme),
 		zoomPct:        ui.NewSignal(strconv.Itoa(cfg.UIZoomPct)),
-		opacityPct:     ui.NewSignal(math.Round(cfg.WindowOpacity * 100)),
-		gaussianBlur:   ui.NewSignal(cfg.GaussianBlur),
-		blurStyle:      ui.NewSignal(cfg.BlurStyle),
-		blurChildren:   ui.NewSignal(cfg.BlurChildWindows),
 		posMode:        ui.NewSignal(cfg.PanelPositionMode),
 		posOffsetYPct:  ui.NewSignal(float64(cfg.PanelOffsetYPct)),
 		customX:        ui.NewSignal(cfg.PanelCustomX),
@@ -211,19 +202,15 @@ func (sc *SettingsController) RefreshOpenAtLogin() {
 	sc.suppressLoginWatch = false
 }
 
-// View renders the sharp-cornered, reactive two-column Settings & Tool Management window
-// modeled on MyGo's official `examples/vibrancy` and `examples/gallery/glass.go`.
+// View renders the solid opaque sharp-cornered two-column Settings & Tool Management window.
 func (sc *SettingsController) View() {
 	c := ui.Current()
-	uikit.ApplyRootSurface(c, false, true)
+	uikit.ApplyRootSurface(c, false)
 
 	sc.installWatchers(c)
 
 	ui.Row().
-		Style(uikit.RootFrameStyle(false, true)).
-		Draw(func(painter *ui.Painter, box ui.Rect) {
-			uikit.PaintNSGlassRim(painter, box, true)
-		}).
+		Style(uikit.RootFrameStyle(false)).
 		Children(func() {
 			// Left Navigation Rail
 			ui.Column().
@@ -330,21 +317,17 @@ func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en s
 		OnClick(func() { sc.section.Set(key) }).
 		Style(s.Dynamic(func() s.Attr {
 			active := sc.section.Get() == key
-			liquid := active && uikit.IsLiquidGlassActive(true)
 			bg := s.Transparent
 			fg := s.Palette.TextMuted
 			border := s.Transparent
 			weight := s.Regular
-			if liquid {
-				fg = s.Palette.AccentText
-				weight = s.Semibold
-			} else if active {
+			if active {
 				bg = s.Palette.SurfaceHover
 				fg = s.Palette.Accent
 				border = s.Palette.Accent
 				weight = s.Semibold
 			}
-			attrs := []s.Attr{
+			return s.Of(
 				s.Direction(s.Horizontal),
 				s.Width(s.Fill),
 				s.Height(34),
@@ -357,19 +340,10 @@ func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en s
 				s.BorderColor(border),
 				s.TextColor(fg),
 				s.FontWeight(weight),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 				s.Cursor(s.CursorPointer),
-			}
-			if !liquid {
-				attrs = append(attrs, s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)))
-			}
-			return s.Of(attrs...)
+			)
 		})).
-		MaterialFunc(func() ui.Material {
-			if sc.section.Get() == key {
-				return uikit.SelectedRowMaterial(true)
-			}
-			return nil
-		}).
 		Children(func() {
 			if icon != nil {
 				ui.Icon(icon).Style(s.Width(14), s.Height(14), s.Shrink(0))
@@ -416,56 +390,6 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 	watchChange(sc.zoomPct.Get, func(raw, _ string) {
 		pct := uikit.ZoomCtrl.Set(components.ParseZoomPct(raw))
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UIZoomPct = pct })
-	})
-
-	watchChange(sc.opacityPct.Get, func(pct, _ float64) {
-		if sc.suppressBlurWatch {
-			return
-		}
-		op := max(0.10, min(1.0, pct/100.0))
-		uikit.OpacitySignal.Set(op)
-		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.WindowOpacity = op })
-	})
-
-	watchChange(sc.gaussianBlur.Get, func(val, _ bool) {
-		if sc.suppressBlurWatch {
-			return
-		}
-		uikit.GaussianBlurSignal.Set(val)
-		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.GaussianBlur = val })
-	})
-
-	watchChange(sc.blurStyle.Get, func(style, _ string) {
-		if style == "" {
-			return
-		}
-		uikit.BlurStyleSignal.Set(style)
-		sc.suppressBlurWatch = true
-		if style == store.BlurStyleLiquidGlass {
-			if !sc.gaussianBlur.Peek() {
-				sc.gaussianBlur.Set(true)
-				uikit.GaussianBlurSignal.Set(true)
-			}
-			if sc.opacityPct.Peek() >= 99 {
-				sc.opacityPct.Set(72)
-				uikit.OpacitySignal.Set(0.72)
-			}
-		}
-		sc.suppressBlurWatch = false
-		_ = sc.cfgStore.Update(func(cfg *store.Config) {
-			cfg.BlurStyle = style
-			if style == store.BlurStyleLiquidGlass {
-				cfg.GaussianBlur = true
-				if cfg.WindowOpacity >= 0.99 {
-					cfg.WindowOpacity = 0.72
-				}
-			}
-		})
-	})
-
-	watchChange(sc.blurChildren.Get, func(val, _ bool) {
-		uikit.BlurChildWindowsSignal.Set(val)
-		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.BlurChildWindows = val })
 	})
 
 	watchChange(sc.posMode.Get, func(mode, _ string) {
@@ -555,13 +479,13 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 }
 
 func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
-	// 1. Language, `nothing` OKLab Theme, Opacity & Official MyGo `plugins/glass` Card
+	// 1. Language, `nothing` OKLab Theme & UI Zoom Card
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
-			title, sub := "Language, nothing OKLab Theme & Official MyGo Glass", "Powered by github.com/scriptk1d/nothing & github.com/egoist/mygo/plugins/glass"
+			title, sub := "Language, nothing OKLab Theme & UI Zoom", "Powered by github.com/scriptk1d/nothing OKLab color palette engine"
 			if zh {
-				title, sub = "语言、nothing OKLab 主题与 MyGo 官方液态玻璃", "基于 github.com/scriptk1d/nothing 配色引擎与 MyGo 官方 plugins/glass"
+				title, sub = "语言、nothing OKLab 主题与界面缩放", "基于 github.com/scriptk1d/nothing OKLab 配色引擎"
 			}
 			uikit.SectionHeader(uikit.IconPalette, title, sub, nil)
 		})
@@ -619,66 +543,6 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 				p, _ := strconv.Atoi(v)
 				return components.FormatZoomMultiplier(p)
 			}).Label("UI Zoom").Style(s.Width(160), uikit.SquareControl)
-		})
-
-		ui.Divider()
-
-		// Live Window Opacity Slider
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text(i18n.TFunc("窗口背景不透明度（透明效果）", "Window Background Opacity")).Style(s.FontSize(12.5))
-				uikit.InfoHelpPopover("Opacity", i18n.TFunc(
-					"拖动滑块实时调节窗口背景透光度 (10% - 100%)，弹出下拉菜单始终保持高对比不透明以确保清晰可读。",
-					"Adjust window backdrop translucency (10% - 100%) while dropdown menus remain crisp and opaque.",
-				))
-			})
-			ui.Slider(sc.opacityPct, 10, 100).Label("Window Opacity").Style(s.Width(180))
-			ui.Text(func() string {
-				return fmt.Sprintf("%.0f%%", sc.opacityPct.Get())
-			}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
-		})
-
-		// Gaussian Blur / Vibrancy Switch
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text(i18n.TFunc("启用背景毛玻璃与材质 (Vibrancy & Blur)", "Enable Vibrancy & Glass Blur")).Style(s.FontSize(12.5))
-				uikit.InfoHelpPopover("Gaussian Blur", i18n.TFunc(
-					"直接使用 MyGo 官方窗口 Vibrancy (VibrancyGlass / VibrancyHUD) 与 plugins/glass 原生着色器渲染。",
-					"Uses MyGo's official window Vibrancy (VibrancyGlass / VibrancyHUD) and plugins/glass native shaders.",
-				))
-			})
-			uikit.ToggleSwitch(sc.gaussianBlur, "Gaussian Blur", "", nil)
-		})
-
-		// Glass Material Selector (Frosted Blur vs Official MyGo Liquid Glass)
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text(i18n.TFunc("玻璃材质风格 (MyGo plugins/glass)", "Glass Material Style (MyGo plugins/glass)")).Style(s.FontSize(12.5))
-				uikit.InfoHelpPopover("Glass Style", i18n.TFunc(
-					"直接使用 MyGo 官方 plugins/glass.Glass (macOS 26/27 NSGlassEffectView 同款着色器) 或 plugins/glass.ScrollEdge / Blur。",
-					"Directly uses MyGo's official plugins/glass.Glass shader or plugins/glass.ScrollEdge / Blur.",
-				))
-			})
-			ui.Dynamic(func() {
-				zh := i18n.IsZH()
-				cur := sc.blurStyle.Get()
-				lblFrosted, lblLiquid := "Frosted Blur", "Liquid Glass"
-				if zh {
-					lblFrosted, lblLiquid = "标准毛玻璃", "官方液态玻璃"
-				}
-				uikit.ChipButton(lblFrosted, lblFrosted, cur != store.BlurStyleLiquidGlass, func() { sc.blurStyle.Set(store.BlurStyleFrosted) })
-				uikit.ChipButton(lblLiquid, lblLiquid, cur == store.BlurStyleLiquidGlass, func() { sc.blurStyle.Set(store.BlurStyleLiquidGlass) })
-			})
-		})
-
-		// Official MyGo `plugins/glass` Interactive Preview Stage
-		uikit.RenderLiquidGlassPreview(i18n.IsZH)
-
-		// Sync Child Windows Switch
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Text(i18n.TFunc("对设置中心与独立分离窗口同步启用透明模糊", "Apply Transparency & Glass to Settings / Detached Windows")).
-				Style(s.Grow(1), s.FontSize(12.5))
-			uikit.ToggleSwitch(sc.blurChildren, "Blur Child Windows", "", nil)
 		})
 	}, s.Gap(10))
 

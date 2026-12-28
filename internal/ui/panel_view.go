@@ -418,12 +418,12 @@ var (
 	)
 )
 
-// View renders the Main Floating Panel modeled on MyGo's official `examples/launcher` and `plugins/glass`.
+// View renders the solid opaque sharp-cornered Main Floating Panel modeled on MyGo's official `examples/launcher`.
 func (p *PanelController) View() {
 	c := ui.Current()
 	p.toastFn = c.Toast
 
-	uikit.ApplyRootSurface(c, true, false)
+	uikit.ApplyRootSurface(c, p.FixedCanvas)
 
 	p.candidates = ui.NewMemoFunc(func() []core.Candidate {
 		_ = i18n.LangSignal.Get()
@@ -482,7 +482,7 @@ func (p *PanelController) View() {
 	p.mountActionPalette()
 
 	// Top-anchored layout container: on Linux (Wayland/X11), the OS window keeps a constant
-	// fixed canvas height (`PanelCanvasHeight`) while this outer box clips the visible glass card
+	// fixed canvas height (`PanelCanvasHeight`) while this outer box clips the visible opaque card
 	// to `VisibleHeight` at Y=0, preventing Wayland compositors from recentering the window on type.
 	ui.Column().
 		Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.Start), s.Background(s.Transparent)).
@@ -514,10 +514,7 @@ func (p *PanelController) View() {
 							}
 							return false
 						}).
-						Style(uikit.RootFrameStyle(true, false)).
-						Draw(func(painter *ui.Painter, box ui.Rect) {
-							uikit.PaintNSGlassRim(painter, box, false)
-						}).
+						Style(uikit.RootFrameStyle(true)).
 						Children(func() {
 							p.renderOmniBar()
 
@@ -764,16 +761,10 @@ func (p *PanelController) renderCandidateSection() {
 			ui.Row().
 				Style(s.Dynamic(func() s.Attr {
 					if r.Selected() {
-						return uikit.SelectedRowStyle(candRowBase, false)
+						return uikit.SelectedRowStyle(candRowBase)
 					}
 					return candRowBase
 				})).
-				MaterialFunc(func() ui.Material {
-					if r.Selected() {
-						return uikit.SelectedRowMaterial(false)
-					}
-					return nil
-				}).
 				Children(func() {
 					p.renderCandidateIcon(cand)
 					ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {

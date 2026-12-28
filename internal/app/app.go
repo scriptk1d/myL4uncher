@@ -41,7 +41,7 @@ var (
 )
 
 // Application coordinates stores, built-in providers, global shortcuts, system tray,
-// non-blocking clipboard observation, official MyGo Vibrancy, and all four native UI surfaces.
+// non-blocking clipboard observation, and all four solid opaque native UI surfaces.
 type Application struct {
 	dataDir   string
 	cfgStore  *store.ConfigStore
@@ -63,10 +63,6 @@ type Application struct {
 	lastTraySignature string
 	lastLang          string
 	lastZoomPct       int
-	lastWindowOpacity float64
-	lastGaussianBlur  bool
-	lastBlurStyle     string
-	lastBlurChildren  bool
 	lastPanelLogicalH int
 	lastPanelRegionW  int
 	lastPanelRegionH  int
@@ -107,10 +103,6 @@ func New() *Application {
 
 	// Sync reactive global appearance, `nothing` OKLab theme, and language signals before any view mounts.
 	i18n.Set(cfg.Language)
-	uikit.OpacitySignal.Set(cfg.WindowOpacity)
-	uikit.GaussianBlurSignal.Set(cfg.GaussianBlur)
-	uikit.BlurStyleSignal.Set(cfg.BlurStyle)
-	uikit.BlurChildWindowsSignal.Set(cfg.BlurChildWindows)
 	uikit.ThemeModeSignal.Set(cfg.ThemeMode)
 	uikit.ThemeSchemeSignal.Set(cfg.ThemeScheme)
 	uikit.SyncThemeManager()
@@ -131,10 +123,6 @@ func New() *Application {
 		activeToolKeys:    map[string]string{},
 		lastLang:          cfg.Language,
 		lastZoomPct:       cfg.UIZoomPct,
-		lastWindowOpacity: cfg.WindowOpacity,
-		lastGaussianBlur:  cfg.GaussianBlur,
-		lastBlurStyle:     cfg.BlurStyle,
-		lastBlurChildren:  cfg.BlurChildWindows,
 		lastPanelLogicalH: launcherui.PanelCompactHeight,
 		appCountSig:       ui.NewSignal(0),
 		portalNoteSig:     ui.NewSignal(""),
@@ -216,8 +204,6 @@ func (a *Application) Ready() {
 		},
 	})
 
-	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
-
 	a.fixedPanelCanvas = platformfx.UseFixedPanelCanvas()
 	a.panelCtrl.FixedCanvas = a.fixedPanelCanvas
 	initPanelW, initPanelH := a.scaledPanelSize(launcherui.PanelCompactHeight)
@@ -225,17 +211,17 @@ func (a *Application) Ready() {
 		initPanelW, initPanelH = a.scaledPanelSize(launcherui.PanelCanvasHeight)
 	}
 
-	// Official MyGo launcher panel setup (`examples/launcher/main.go`), with 0px sharp corners.
-	// On Linux (Wayland/X11), `panelWin` keeps a fixed transparent canvas height (`PanelCanvasHeight`)
-	// and clips input + compositor blur to the active top region so Wayland never recenters the input box.
+	// Official MyGo launcher panel setup (`examples/launcher/main.go`), with 0px sharp corners
+	// and a 100% solid opaque card surface. On Wayland (`fixedPanelCanvas`), only the outer
+	// unexpanded canvas region below `VisibleHeight` is transparent + input-clipped so KWin
+	// never recenters the input bar vertically on resize.
 	a.panelWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:         "myL4uncher",
 		Panel:         true,
 		Hidden:        true,
 		Frameless:     true,
-		Transparent:   true,
+		Transparent:   a.fixedPanelCanvas,
 		DisableShadow: true,
-		Vibrancy:      vibrancy,
 		CornerRadius:  0,
 		Width:         initPanelW,
 		Height:        initPanelH,
@@ -244,10 +230,6 @@ func (a *Application) Ready() {
 		Content:       ui.View(a.panelCtrl.View),
 	})
 	a.syncMainPanelGeometry(launcherui.PanelCompactHeight)
-	platformfx.AttachBlurLifecycle(a.panelWin, func() (bool, string) {
-		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.WindowOpacity < 0.999, c.BlurStyle
-	})
 	a.panelWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
 			e.PreventDefault()
@@ -367,19 +349,14 @@ func (a *Application) Ready() {
 		Panel:         true,
 		Hidden:        true,
 		Frameless:     true,
-		Transparent:   true,
+		Transparent:   false,
 		DisableShadow: true,
-		Vibrancy:      vibrancy,
 		CornerRadius:  0,
 		Width:         a.scaleDIP(launcherui.SuperPanelWidth),
 		Height:        a.scaleDIP(launcherui.SuperPanelHeight),
 		DisableResize: true,
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.superCtrl.View),
-	})
-	platformfx.AttachBlurLifecycle(a.superWin, func() (bool, string) {
-		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.WindowOpacity < 0.999, c.BlurStyle
 	})
 	a.superWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
@@ -479,51 +456,25 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		prevZoom = 100
 	}
 	zoomChanged := updated.UIZoomPct != prevZoom
-	osBlurChanged := updated.GaussianBlur != a.lastGaussianBlur ||
-		updated.BlurChildWindows != a.lastBlurChildren ||
-		updated.BlurStyle != a.lastBlurStyle ||
-		(updated.WindowOpacity >= 0.999) != (a.lastWindowOpacity >= 0.999)
 	langChanged := updated.Language != a.lastLang
 
 	signalsDiffer := i18n.LangSignal.Peek() != updated.Language ||
-		uikit.OpacitySignal.Peek() != updated.WindowOpacity ||
-		uikit.GaussianBlurSignal.Peek() != updated.GaussianBlur ||
-		uikit.BlurStyleSignal.Peek() != updated.BlurStyle ||
-		uikit.BlurChildWindowsSignal.Peek() != updated.BlurChildWindows ||
 		uikit.ThemeModeSignal.Peek() != updated.ThemeMode ||
 		uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme ||
 		uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct
 
 	a.lastZoomPct = updated.UIZoomPct
-	a.lastWindowOpacity = updated.WindowOpacity
-	a.lastGaussianBlur = updated.GaussianBlur
-	a.lastBlurStyle = updated.BlurStyle
-	a.lastBlurChildren = updated.BlurChildWindows
 	if langChanged {
 		a.lastLang = updated.Language
 	}
 
-	// Avoid redundant main-queue `target.Update` storms when SettingsController already mutated
-	// shared reactive signals synchronously on the main thread (such as during rapid slider drags).
-	if !signalsDiffer && !zoomChanged && !osBlurChanged && !langChanged {
+	if !signalsDiffer && !zoomChanged && !langChanged {
 		return
 	}
 
 	a.broadcastUIUpdate(func() {
 		if i18n.LangSignal.Peek() != updated.Language {
 			i18n.Set(updated.Language)
-		}
-		if uikit.OpacitySignal.Peek() != updated.WindowOpacity {
-			uikit.OpacitySignal.Set(updated.WindowOpacity)
-		}
-		if uikit.GaussianBlurSignal.Peek() != updated.GaussianBlur {
-			uikit.GaussianBlurSignal.Set(updated.GaussianBlur)
-		}
-		if uikit.BlurStyleSignal.Peek() != updated.BlurStyle {
-			uikit.BlurStyleSignal.Set(updated.BlurStyle)
-		}
-		if uikit.BlurChildWindowsSignal.Peek() != updated.BlurChildWindows {
-			uikit.BlurChildWindowsSignal.Set(updated.BlurChildWindows)
 		}
 		if uikit.ThemeModeSignal.Peek() != updated.ThemeMode {
 			uikit.ThemeModeSignal.Set(updated.ThemeMode)
@@ -562,21 +513,6 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 					nh := max(a.scaleDIP(480), int(math.Round(float64(curH)*ratio)))
 					nw, nh = a.clampToWorkArea(nw, nh)
 					a.settingsWin.SetSize(nw, nh)
-				}
-			}
-		}
-
-		if osBlurChanged {
-			mainBlur := updated.GaussianBlur && updated.WindowOpacity < 0.999
-			platformfx.ApplyWindowBlur(a.panelWin, mainBlur, updated.BlurStyle)
-			platformfx.ApplyWindowBlur(a.superWin, mainBlur, updated.BlurStyle)
-			childBlur := mainBlur && updated.BlurChildWindows
-			if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
-				platformfx.ApplyWindowBlur(a.settingsWin, childBlur, updated.BlurStyle)
-			}
-			for _, dw := range a.detachedWins {
-				if dw != nil && !dw.IsDestroyed() {
-					platformfx.ApplyWindowBlur(dw, childBlur, updated.BlurStyle)
 				}
 			}
 		}
@@ -668,8 +604,6 @@ func (a *Application) syncMainPanelGeometry(heightDIP int) {
 		}
 		a.lastPanelRegionW, a.lastPanelRegionH = targetW, targetH
 		a.panelWin.SetInputRegion([]mygo.Rectangle{{X: 0, Y: 0, Width: targetW, Height: targetH}})
-		cfg := a.cfgStore.Get()
-		platformfx.SetWindowBlurRegion(a.panelWin, cfg.GaussianBlur && cfg.WindowOpacity < 0.999, cfg.BlurStyle, targetW, targetH)
 		return
 	}
 	b := a.panelWin.Bounds()
@@ -680,8 +614,6 @@ func (a *Application) syncMainPanelGeometry(heightDIP int) {
 	if b.Width != targetW || b.Height != targetH || b.X != topX || b.Y != topY {
 		a.isPositioningMain.Store(true)
 		a.panelWin.SetBounds(mygo.Rectangle{X: topX, Y: topY, Width: targetW, Height: targetH})
-		cfg := a.cfgStore.Get()
-		platformfx.ApplyWindowBlur(a.panelWin, cfg.GaussianBlur && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
 		time.AfterFunc(80*time.Millisecond, func() {
 			a.isPositioningMain.Store(false)
 		})
@@ -833,8 +765,6 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 	if a.panelWin != nil && a.panelWin.IsVisible() && !a.panelCtrl.Pinned.Peek() {
 		a.panelWin.Hide()
 	}
-	cfg := a.cfgStore.Get()
-	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
 
 	var win *mygo.Window
 	closeWin := func() {
@@ -859,8 +789,7 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		Title:        "myL4uncher — " + sess.Title(),
 		StateKey:     "detached:" + sess.FeatureCode(),
 		Hidden:       true,
-		Transparent:  true,
-		Vibrancy:     vibrancy,
+		Transparent:  false,
 		CornerRadius: 0,
 		Width:        a.scaleDIP(860),
 		Height:       a.scaleDIP(max(500, sess.PreferredHeight()+70)),
@@ -870,10 +799,6 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		Content:      ui.View(host.View),
 	})
 	a.detachedWins = append(a.detachedWins, win)
-	platformfx.AttachBlurLifecycle(win, func() (bool, string) {
-		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.BlurChildWindows && c.WindowOpacity < 0.999, c.BlurStyle
-	})
 	win.OnClosed(func() {
 		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *mygo.Window) bool { return w == win })
 		sess.Close()
@@ -897,9 +822,6 @@ func (a *Application) OpenSettings() {
 		a.settingsWin.Focus()
 		return
 	}
-
-	cfg := a.cfgStore.Get()
-	vibrancy := platformfx.VibrancyForStyle(cfg.GaussianBlur && cfg.BlurChildWindows && cfg.WindowOpacity < 0.999, cfg.BlurStyle)
 
 	ctrl := launcherui.NewSettingsController(a.cfgStore, a.registry, launcherui.SettingsHooks{
 		ApplyTheme: applyThemeMode,
@@ -942,8 +864,7 @@ func (a *Application) OpenSettings() {
 		Title:        "myL4uncher Settings",
 		StateKey:     "settings",
 		Hidden:       true,
-		Transparent:  true,
-		Vibrancy:     vibrancy,
+		Transparent:  false,
 		CornerRadius: 0,
 		Width:        setW,
 		Height:       setH,
@@ -951,10 +872,6 @@ func (a *Application) OpenSettings() {
 		MinHeight:    setMinH,
 		Page:         components.BuildWindowPageOptions(false),
 		Content:      ui.View(ctrl.View),
-	})
-	platformfx.AttachBlurLifecycle(a.settingsWin, func() (bool, string) {
-		c := a.cfgStore.Get()
-		return c.GaussianBlur && c.BlurChildWindows && c.WindowOpacity < 0.999, c.BlurStyle
 	})
 	a.settingsWin.OnClosed(func() {
 		a.settingsWin = nil

@@ -1,11 +1,6 @@
 package ui
 
 import (
-	"image"
-	"image/color"
-	"image/png"
-	"math"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -19,7 +14,6 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
-	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
 func buildTestRegistry(t *testing.T) (*store.ConfigStore, *store.ClipboardStore, *core.Registry) {
@@ -246,17 +240,9 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 		setTester.Advance(0)
 	}
 
-	// Click Gaussian Blur switch (starts true -> false -> true)
-	if !cfgStore.Get().GaussianBlur {
-		t.Fatalf("expected initial GaussianBlur=true")
-	}
-	mustClick("Gaussian Blur")
-	if cfgStore.Get().GaussianBlur {
-		t.Fatalf("clicking 'Gaussian Blur' switch failed to toggle GaussianBlur to false!")
-	}
-	mustClick("Gaussian Blur")
-	if !cfgStore.Get().GaussianBlur {
-		t.Fatalf("second click on 'Gaussian Blur' switch failed to toggle GaussianBlur back to true!")
+	// Verify transparency and blur controls are completely removed
+	if setTester.HasText("Window Background Opacity") || setTester.HasText("Enable Vibrancy & Glass Blur") {
+		t.Fatalf("expected transparency/blur controls to be removed from Settings")
 	}
 
 	// Click Silent Startup switch (starts false -> true)
@@ -278,13 +264,11 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 			store.PositionCenter, cfgStore.Get().PanelPositionMode, repositionCalls)
 	}
 
-	// Click `nothing/theme` preset chip ("Tokyo Night") & adjust opacity to 25%
+	// Click `nothing/theme` preset chip ("Tokyo Night")
 	mustClick("Tokyo Night")
-	sc.opacityPct.Set(25)
 	setTester.Advance(0)
-	if cfgStore.Get().ThemeScheme != "Tokyo Night" || uikit.OpacitySignal.Peek() != 0.25 {
-		t.Fatalf("expected Tokyo Night scheme & 0.25 opacity, got scheme=%q opacity=%v",
-			cfgStore.Get().ThemeScheme, uikit.OpacitySignal.Peek())
+	if cfgStore.Get().ThemeScheme != "Tokyo Night" {
+		t.Fatalf("expected Tokyo Night scheme, got scheme=%q", cfgStore.Get().ThemeScheme)
 	}
 
 	// Switch across all 5 sidebar pages & click a built-in tool's Enable switch on "tools" page
@@ -296,7 +280,7 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 		{"Built-in Tools", "Built-in Tools & Custom Keyword Aliases"},
 		{"Web Search Bangs", "Add Custom Web Bang"},
 		{"Index & About", "Keyboard Shortcuts Cheat Sheet:"},
-		{"General & Appearance", "Window Background Opacity"},
+		{"General & Appearance", "Interface Zoom Scale"},
 	}
 	for _, pg := range pages {
 		mustClick(pg.navLabel)
@@ -432,7 +416,7 @@ func TestPanelQuickJumpWrapAroundAndSuperPanelDetach(t *testing.T) {
 	assertZeroUntracked(t, "SuperPanelDetach", spTester)
 }
 
-func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
+func TestDropdownOpaqueAndMultiWindowSolidThemeStress(t *testing.T) {
 	cfgStore, _, reg := buildTestRegistry(t)
 
 	var repositionCalls int
@@ -442,7 +426,6 @@ func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
 		RepositionPanel: func() { repositionCalls++ },
 	})
 
-	// Mount all three windows simultaneously in the same shared reactive graph, just like runtime!
 	panelTT := ui.NewTester(panel.View, PanelWidth, 340)
 	spTT := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
 	setTT := ui.NewTester(sc.View, 980, 760)
@@ -459,7 +442,7 @@ func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
 		spTT.Advance(0)
 	}
 
-	// 1. Verify SyncPanelCoords does NOT trigger RepositionPanel feedback loop!
+	// 1. Verify SyncPanelCoords does NOT trigger RepositionPanel feedback loop.
 	beforeRepo := repositionCalls
 	for i := range 40 {
 		sc.SyncPanelCoords(store.PositionCustom, 320+i, 140+i)
@@ -469,19 +452,13 @@ func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
 		t.Fatalf("SyncPanelCoords triggered RepositionPanel feedback loop: got %d extra calls", repositionCalls-beforeRepo)
 	}
 
-	// 2. Reproduce user's exact failing state (image_26c0a7.jpg):
-	//    zh-CN, Dracula, 150% UI Zoom, 10% Window Opacity, Liquid Glass, and OPEN "Color Scheme" dropdown!
+	// 2. Verify Settings, Super Panel, and open Select dropdowns are 100% solid opaque (Alpha == 255).
 	sc.langMode.Set("zh-CN")
 	sc.themeMode.Set("scheme")
 	sc.themeScheme.Set("Dracula")
-	sc.blurStyle.Set(store.BlurStyleLiquidGlass)
-	sc.gaussianBlur.Set(true)
-	sc.blurChildren.Set(true)
-	sc.opacityPct.Set(10)
 	sc.zoomPct.Set("150")
 	advanceAll()
 
-	// Resize Settings tester to 150% scaled viewport just like app.go does on 150% UI Zoom.
 	setTT.Resize(1360, 980)
 	advanceAll()
 
@@ -495,72 +472,31 @@ func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
 	advanceAll()
 
 	rawOpenImg := setTT.Image()
-	// Sample a pixel inside the open dropdown popup menu below the trigger button (in 2x device pixels)
-	// and verify its alpha is near-opaque (>= 245) while a backdrop pixel on the far top-right margin
-	// is genuinely translucent (< 140) at 10% window opacity!
 	popupSampleX := int((trigRect.X + trigRect.W*0.5) * 2)
 	popupSampleY := int((trigRect.Y + trigRect.H + 36) * 2)
-	if popupSampleX <= 0 || popupSampleX >= rawOpenImg.Bounds().Dx() || popupSampleY <= 0 || popupSampleY >= rawOpenImg.Bounds().Dy() {
-		t.Fatalf("invalid popup sample coords (%d, %d) in %v", popupSampleX, popupSampleY, rawOpenImg.Bounds())
+	if popupPix := rawOpenImg.RGBAAt(popupSampleX, popupSampleY); popupPix.A != 255 {
+		t.Fatalf("expected open Select dropdown popup to be 100%% opaque (alpha == 255), got RGBA=%+v", popupPix)
 	}
-	popupPix := rawOpenImg.RGBAAt(popupSampleX, popupSampleY)
-	if popupPix.A < 245 {
-		t.Fatalf("expected open Select dropdown popup to be opaque (alpha >= 245) at 10%% window opacity, got RGBA=%+v", popupPix)
-	}
-	backdropPix := rawOpenImg.RGBAAt(rawOpenImg.Bounds().Dx()-16, rawOpenImg.Bounds().Dy()-16)
-	if backdropPix.A > 140 {
-		t.Fatalf("expected Settings root window backdrop at 10%% opacity to remain translucent (alpha <= 140), got RGBA=%+v", backdropPix)
+	if backdropPix := rawOpenImg.RGBAAt(rawOpenImg.Bounds().Dx()-16, rawOpenImg.Bounds().Dy()-16); backdropPix.A != 255 {
+		t.Fatalf("expected Settings root window backdrop to be 100%% opaque (alpha == 255), got RGBA=%+v", backdropPix)
 	}
 
-	saveVerifyCompositeIfRequested(t, "1_dropdown_open_dracula_10pct_150zoom.png", rawOpenImg, true)
-
-	// Choose an option from the open dropdown ("Dracula") to close it cleanly.
 	setTT.Key(0, ui.KeyEscape)
 	advanceAll()
 
-	// 3. Render Settings & Main Panel in Dark Liquid Glass (100% zoom, 2x Retina) and Light Liquid Glass!
-	sc.zoomPct.Set("100")
-	setTT.Resize(960, 760)
-	sc.opacityPct.Set(42)
-	sc.themeMode.Set("scheme")
-	sc.themeScheme.Set("Dracula")
-	sc.blurStyle.Set(store.BlurStyleLiquidGlass)
-	panel.Attached.Set(core.InspectText("checksum target"))
-	sp.LoadContext(core.InspectText(`{"glass":"liquid"}`))
-	advanceAll()
+	if spPix := spTT.Image().RGBAAt(180, 200); spPix.A != 255 {
+		t.Fatalf("expected Super Panel to be 100%% opaque (alpha == 255), got RGBA=%+v", spPix)
+	}
 
-	saveVerifyCompositeIfRequested(t, "2_settings_liquid_glass_dark.png", setTT.Image(), true)
-	saveVerifyCompositeIfRequested(t, "3_main_panel_liquid_glass_dark.png", panelTT.Image(), true)
-
-	// Switch to Light Liquid Glass ("Catppuccin Latte") matching image_26b99e.jpg!
-	sc.themeScheme.Set("Catppuccin Latte")
-	sc.opacityPct.Set(48)
-	advanceAll()
-
-	saveVerifyCompositeIfRequested(t, "4_settings_liquid_glass_light.png", setTT.Image(), false)
-	saveVerifyCompositeIfRequested(t, "5_main_panel_liquid_glass_light.png", panelTT.Image(), false)
-
-	// 4. Multi-window rapid settings adjustment stress loop: sweep sliders, blur styles, themes, and zoom!
+	// 3. Multi-window rapid theme and zoom stress loop.
 	schemes := []string{"Catppuccin Mocha", "Dracula", "Tokyo Night", "Nord", "Catppuccin Latte"}
 	zooms := []string{"100", "125", "150", "90", "100"}
-	for i := range 60 {
-		sc.opacityPct.Set(float64(10 + (i*17)%91))
-		if i%3 == 0 {
-			if sc.blurStyle.Peek() == store.BlurStyleLiquidGlass {
-				sc.blurStyle.Set(store.BlurStyleFrosted)
-			} else {
-				sc.blurStyle.Set(store.BlurStyleLiquidGlass)
-			}
-		}
-		if i%4 == 0 {
+	for i := range 40 {
+		if i%2 == 0 {
 			sc.themeScheme.Set(schemes[i%len(schemes)])
 		}
-		if i%5 == 0 {
+		if i%3 == 0 {
 			sc.zoomPct.Set(zooms[i%len(zooms)])
-		}
-		if i%7 == 0 {
-			sc.gaussianBlur.Set(i%14 != 0)
-			sc.blurChildren.Set(i%21 != 0)
 		}
 		advanceAll()
 	}
@@ -573,60 +509,6 @@ func TestDropdownOpaqueLiquidGlassAndMultiWindowStress(t *testing.T) {
 	}
 	if ow := panelTT.OwnedWrites(); len(ow) > 0 {
 		t.Fatalf("MainPanel had unowned reactive scope writes: %v", ow)
-	}
-}
-
-func saveVerifyCompositeIfRequested(t *testing.T, name string, fg *image.RGBA, darkDesktop bool) {
-	t.Helper()
-	dir := os.Getenv("MYL4_SAVE_VERIFY_PNGS")
-	if dir == "" || fg == nil {
-		return
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	b := fg.Bounds()
-	w, h := b.Dx(), b.Dy()
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-
-	// Paint a realistic smooth multi-tone blurred desktop wallpaper behind the translucent window
-	// so per-pixel alpha translucency, opaque dropdown menus, Fresnel glass rims, and font contrast
-	// can be visually inspected accurately.
-	for y := 0; y < h; y++ {
-		fy := float64(y) / float64(max(1, h))
-		for x := 0; x < w; x++ {
-			fx := float64(x) / float64(max(1, w))
-			wave1 := 0.5 + 0.5*math.Sin((fx*2.6+fy*1.9)*math.Pi)
-			wave2 := 0.5 + 0.5*math.Cos((fx*1.8-fy*2.4)*math.Pi)
-			var br, bg, bb float64
-			if darkDesktop {
-				// Deep indigo/teal/violet blurred KDE desktop + subtle warm aurora ribbon
-				br = 18 + 38*wave1 + 48*math.Pow(wave2, 3)
-				bg = 24 + 54*(1-wave1)*0.8 + 26*wave2
-				bb = 44 + 78*wave2 + 32*wave1
-			} else {
-				// Soft airy sky/lavender/peach blurred light desktop matching image_26b99e.jpg
-				br = 224 + 26*wave1
-				bg = 231 + 20*wave2
-				bb = 244 + 11*(1-wave1)
-			}
-			// Premultiplied source-over composite: out = fg + bg * (1 - fg.A)
-			p := fg.RGBAAt(x, y)
-			invA := 1.0 - float64(p.A)/255.0
-			cr := min(255, max(0, int(math.Round(float64(p.R)+br*invA))))
-			cg := min(255, max(0, int(math.Round(float64(p.G)+bg*invA))))
-			cb := min(255, max(0, int(math.Round(float64(p.B)+bb*invA))))
-			out.SetNRGBA(x, y, color.NRGBA{R: uint8(cr), G: uint8(cg), B: uint8(cb), A: 255})
-		}
-	}
-
-	f, err := os.Create(filepath.Join(dir, name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if err := png.Encode(f, out); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -727,15 +609,16 @@ func TestSummonedPanelZeroTextZeroRightIconsAndOfficialGlass(t *testing.T) {
 		}
 	}
 
-	// 3. Typing a query in Liquid Glass mode renders official plugins/glass SelectedRowMaterial with zero untracked reads.
-	uikit.GaussianBlurSignal.Set(true)
-	uikit.BlurStyleSignal.Set(store.BlurStyleLiquidGlass)
+	// 3. Typing a query renders solid opaque candidate rows with zero untracked reads.
 	panel.Query.Set("json")
 	tt.Advance(0)
 	if !tt.HasText("JSON Formatter & Inspector") {
 		t.Fatalf("expected JSON candidate when typing 'json', got %v", tt.Texts())
 	}
-	assertZeroUntracked(t, "SummonedPanelOfficialGlass", tt)
+	if pix := tt.Image().RGBAAt(20, 20); pix.A != 255 {
+		t.Fatalf("expected summoned bar to be 100%% opaque (alpha == 255), got RGBA=%+v", pix)
+	}
+	assertZeroUntracked(t, "SummonedPanelSolidOpaque", tt)
 }
 
 func TestPanelOmniBarTopYNeverJumpsAcrossResultHeights(t *testing.T) {
@@ -787,6 +670,15 @@ func TestPanelOmniBarTopYNeverJumpsAcrossResultHeights(t *testing.T) {
 		visH := panel.VisibleHeight.Peek()
 		if visH < tc.minH || visH > tc.maxH {
 			t.Fatalf("%s (%q): VisibleHeight=%d outside [%d, %d]", tc.desc, tc.q, visH, tc.minH, tc.maxH)
+		}
+		img := tt.Image()
+		if inside := img.RGBAAt(PanelWidth/2, visH/2); inside.A != 255 {
+			t.Fatalf("%s (%q): expected active card pixel at Y=%d to be 100%% opaque, got RGBA=%+v", tc.desc, tc.q, visH/2, inside)
+		}
+		if visH+4 < PanelCanvasHeight {
+			if outside := img.RGBAAt(PanelWidth/2, visH+4); outside.A != 0 {
+				t.Fatalf("%s (%q): expected canvas pixel below VisibleHeight=%d (Y=%d) to be completely empty (alpha == 0), got RGBA=%+v", tc.desc, tc.q, visH, visH+4, outside)
+			}
 		}
 	}
 	if len(resizedHeights) == 0 {

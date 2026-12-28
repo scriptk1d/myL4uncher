@@ -57,7 +57,7 @@ func NewDetachedHost(
 // View renders the sharp-cornered detached tool window header bar and tool body.
 func (d *DetachedHost) View() {
 	c := ui.Current()
-	uikit.ApplyRootSurface(c, false, true)
+	uikit.ApplyRootSurface(c, false)
 	if d.SetToast != nil {
 		d.SetToast(c.Toast)
 	}
@@ -94,10 +94,7 @@ func (d *DetachedHost) View() {
 	}, nil)
 
 	ui.Column().
-		Style(uikit.RootFrameStyle(false, true)).
-		Draw(func(painter *ui.Painter, box ui.Rect) {
-			uikit.PaintNSGlassRim(painter, box, true)
-		}).
+		Style(uikit.RootFrameStyle(false)).
 		Children(func() {
 			ui.Row().Style(
 				s.Direction(s.Horizontal),

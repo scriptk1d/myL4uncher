@@ -73,10 +73,10 @@ var spRowBase = s.Of(
 	s.Width(s.Fill),
 )
 
-// View renders the zero-radius translucent Super Panel UI using official MyGo `plugins/glass`.
+// View renders the solid opaque zero-radius Super Panel UI.
 func (sp *SuperPanelController) View() {
 	c := ui.Current()
-	uikit.ApplyRootSurface(c, true, false)
+	uikit.ApplyRootSurface(c, false)
 
 	hideNow := func() {
 		if sp.OnHide != nil {
@@ -109,10 +109,7 @@ func (sp *SuperPanelController) View() {
 			}
 			return false
 		}).
-		Style(uikit.RootFrameStyle(true, false)).
-		Draw(func(painter *ui.Painter, box ui.Rect) {
-			uikit.PaintNSGlassRim(painter, box, false)
-		}).
+		Style(uikit.RootFrameStyle(true)).
 		Children(func() {
 			ui.Row().
 				DragWindow().
@@ -145,16 +142,10 @@ func (sp *SuperPanelController) View() {
 						ui.Row().
 							Style(s.Dynamic(func() s.Attr {
 								if r.Selected() {
-									return uikit.SelectedRowStyle(spRowBase, false)
+									return uikit.SelectedRowStyle(spRowBase)
 								}
 								return spRowBase
 							})).
-							MaterialFunc(func() ui.Material {
-								if r.Selected() {
-									return uikit.SelectedRowMaterial(false)
-								}
-								return nil
-							}).
 							Children(func() {
 								if cand.Icon != nil {
 									ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15))
