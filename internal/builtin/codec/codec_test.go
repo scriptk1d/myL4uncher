@@ -98,3 +98,22 @@ func TestHashAndBase64SessionsPreserveInitialPayloadOnMount(t *testing.T) {
 	}
 	bs.Close()
 }
+
+func TestParseFlexibleTimePrecisions(t *testing.T) {
+	sec, ok := parseFlexibleTime("1735312784")
+	if !ok || sec.Unix() != 1735312784 {
+		t.Fatalf("10-digit seconds failed: %v, %v", sec, ok)
+	}
+	ms, ok := parseFlexibleTime("1735312784123")
+	if !ok || ms.UnixMilli() != 1735312784123 {
+		t.Fatalf("13-digit millis failed: %v, %v", ms, ok)
+	}
+	us, ok := parseFlexibleTime("1735312784123456")
+	if !ok || us.UnixMicro() != 1735312784123456 {
+		t.Fatalf("16-digit micros failed: %v, %v", us, ok)
+	}
+	ns, ok := parseFlexibleTime("1735312784123456789")
+	if !ok || ns.UnixNano() != 1735312784123456789 {
+		t.Fatalf("19-digit nanos failed: %v, %v", ns, ok)
+	}
+}

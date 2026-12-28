@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"net/url"
@@ -65,10 +66,10 @@ func (p Payload) HasTag(k PayloadKind) bool {
 var (
 	reUUID      = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	reHexColor  = regexp.MustCompile(`(?i)^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$`)
-	reFuncColor = regexp.MustCompile(`(?i)^(rgb|rgba|hsl|hsla)\(\s*[\d.%\s,/]+\)$`)
-	reEpoch     = regexp.MustCompile(`^\d{10}(\d{3})?$`)
+	reFuncColor = regexp.MustCompile(`(?i)^(rgb|rgba|hsl|hsla|oklch)\(\s*[\d.%\s,/deg]+\)$`)
+	reEpoch     = regexp.MustCompile(`^\d{10}(\d{3}|\d{6}|\d{9})?$`)
 	reDomainURL = regexp.MustCompile(`(?i)^(https?://|mailto:)[^\s]+$|^[a-z0-9-]+(\.[a-z0-9-]+)+(/[^\s]*)?$`)
-	reMathHint  = regexp.MustCompile(`(?i)^(=|0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+(\.\d+)?\s*(kb|mb|gb|tb|kib|mib|gib|tib|b|ms|s|min|h|km|m|cm|mm|mi|ft|in|kg|g|lb|c|f)\s+(to|in)\s+[a-z]+|[0-9+\-*/%^().,\s&|<>~]+|(sin|cos|tan|sqrt|log|ln|abs|pow|ceil|floor|round)\s*\()`)
+	reMathHint  = regexp.MustCompile(`(?i)^(=|0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+(\.\d+)?\s*(kb|mb|gb|tb|kib|mib|gib|tib|b|ms|s|min|h|km|m|cm|mm|mi|ft|in|kg|g|lb|c|f)\s+(to|in)\s+[a-z]+|[0-9+\-*/%^().,\s&|<>~]+|(sin|cos|tan|sqrt|cbrt|hypot|deg|rad|exp|log|log2|log10|ln|abs|pow|min|max|ceil|floor|round)\s*\()`)
 )
 
 // InspectText classifies raw text into a multi-tagged semantic Payload.
@@ -266,6 +267,9 @@ func looksLikeURL(s string) bool {
 	commonTLDs := map[string]bool{
 		"com": true, "org": true, "net": true, "io": true, "dev": true, "run": true,
 		"app": true, "ai": true, "cn": true, "edu": true, "gov": true, "me": true, "co": true,
+		"gg": true, "sh": true, "rs": true, "to": true, "tv": true, "xyz": true, "tech": true,
+		"cloud": true, "uk": true, "de": true, "jp": true, "sg": true, "hk": true, "tw": true,
+		"cc": true, "info": true, "biz": true, "site": true, "so": true,
 	}
 	return commonTLDs[strings.ToLower(tld)]
 }
@@ -297,8 +301,13 @@ func looksLikeTimestamp(s string) bool {
 		if err != nil {
 			return false
 		}
-		if len(s) == 13 {
-			v /= 1000
+		switch len(s) {
+		case 13:
+			v /= 1_000
+		case 16:
+			v /= 1_000_000
+		case 19:
+			v /= 1_000_000_000
 		}
 		// Valid Unix seconds roughly between 1971-01-01 and 2150-01-01.
 		return v >= 31536000 && v <= 5680281600

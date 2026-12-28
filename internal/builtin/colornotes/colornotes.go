@@ -377,7 +377,68 @@ func parseCSSColor(raw string) (s.Color, bool) {
 			}
 		}
 	}
+	if strings.HasPrefix(lower, "oklch(") && strings.HasSuffix(lower, ")") {
+		body := strings.TrimSpace(lower[6 : len(lower)-1])
+		alpha := float32(1.0)
+		hasAlpha := false
+		if slash := strings.IndexByte(body, '/'); slash >= 0 {
+			a, err := parseAlpha(body[slash+1:])
+			if err != nil {
+				return s.Color{}, false
+			}
+			alpha = a
+			hasAlpha = true
+			body = strings.TrimSpace(body[:slash])
+		}
+		fields := strings.Fields(strings.ReplaceAll(body, ",", " "))
+		if len(fields) == 3 {
+			lRaw := fields[0]
+			isPct := strings.HasSuffix(lRaw, "%")
+			lVal, e1 := strconv.ParseFloat(strings.TrimSuffix(lRaw, "%"), 64)
+			if isPct {
+				lVal /= 100.0
+			}
+			cVal, e2 := strconv.ParseFloat(fields[1], 64)
+			hVal, e3 := strconv.ParseFloat(strings.TrimSuffix(fields[2], "deg"), 64)
+			if e1 == nil && e2 == nil && e3 == nil {
+				r8, g8, b8 := oklchToRGB(lVal, cVal, hVal)
+				if hasAlpha {
+					return s.RGBA(r8, g8, b8, alpha), true
+				}
+				return s.RGB(r8, g8, b8), true
+			}
+		}
+	}
 	return s.Color{}, false
+}
+
+func oklchToRGB(l, c, hDeg float64) (uint8, uint8, uint8) {
+	hRad := hDeg * math.Pi / 180.0
+	a := c * math.Cos(hRad)
+	b := c * math.Sin(hRad)
+
+	l_ := l + 0.3963377774*a + 0.2158037573*b
+	m_ := l - 0.1055613458*a - 0.0638541728*b
+	s_ := l - 0.0894841775*a - 1.2914855480*b
+
+	ll := l_ * l_ * l_
+	mm := m_ * m_ * m_
+	ss := s_ * s_ * s_
+
+	rLin := +4.0767416621*ll - 3.3077115913*mm + 0.2309699292*ss
+	gLin := -1.2684380046*ll + 2.6097574011*mm - 0.3413193965*ss
+	bLin := -0.0041960863*ll - 0.7034186147*mm + 1.7076147010*ss
+
+	toSRGB := func(v float64) uint8 {
+		v = max(0, min(1, v))
+		if v <= 0.0031308 {
+			v = 12.92 * v
+		} else {
+			v = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+		}
+		return uint8(clampInt(int(math.Round(v*255.0)), 0, 255))
+	}
+	return toSRGB(rLin), toSRGB(gLin), toSRGB(bLin)
 }
 
 func parseAlpha(raw string) (float32, error) {
@@ -791,14 +852,18 @@ func (is *imageInfoSession) Render() {
 		ui.Divider()
 		ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(12)).Children(func() {
 			ui.Dynamic(func() {
+				zh := i18n.IsZH()
 				cur := is.info.Get()
 				if cur.Err != "" {
 					ui.Text("Image decode error: " + cur.Err).Style(s.TextColor(s.Palette.Danger))
 					return
 				}
 				if cur.Width == 0 || cur.Height == 0 {
-					ui.Text(i18n.T("暂无图片。请先截图后唤起，或点击上方「选择图片…」/「从剪贴板读取」。", "No image loaded. Copy an image or click Pick Image / Paste Clipboard above.")).
-						Style(s.TextColor(s.Palette.TextMuted))
+					emptyMsg := "No image loaded. Copy an image or click Pick Image / Paste Clipboard above."
+					if zh {
+						emptyMsg = "暂无图片。请先截图后唤起，或点击上方「选择图片…」/「从剪贴板读取」。"
+					}
+					ui.Text(emptyMsg).Style(s.TextColor(s.Palette.TextMuted))
 					return
 				}
 
@@ -814,9 +879,11 @@ func (is *imageInfoSession) Render() {
 				}
 
 				if len(cur.Palette) > 0 {
-					ui.Text(i18n.T("主色板提取 (点击复制或进入取色器)", "Dominant Color Palette")).Style(uikit.SectionHeading)
-					cpLbl := i18n.T("复制", "Copy")
-					openLbl := i18n.T("取色器", "Inspect")
+					palHdr, cpLbl, openLbl := "Dominant Color Palette", "Copy", "Inspect"
+					if zh {
+						palHdr, cpLbl, openLbl = "主色板提取 (点击复制或进入取色器)", "复制", "取色器"
+					}
+					ui.Text(palHdr).Style(uikit.SectionHeading)
 					for _, sw := range cur.Palette {
 						swCopy := sw
 						col := s.RGB(swCopy.R, swCopy.G, swCopy.B)
@@ -998,6 +1065,7 @@ func (ns *notesSession) Close()               {}
 func (ns *notesSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "new-tab", Title: i18n.T("新建便签标签页", "New Scratchpad Note"), Shortcut: "CmdOrCtrl+N", Run: ns.createNewTab},
+		{ID: "duplicate-tab", Title: i18n.T("复制当前便签为新标签", "Duplicate Current Note Tab"), Run: ns.duplicateCurrentTab},
 		{ID: "export", Title: i18n.T("导出当前便签到文件…", "Export Note to File…"), Run: ns.exportToFile},
 		{ID: "import", Title: i18n.T("从文件导入便签…", "Import File into New Tab…"), Run: ns.importFromFile},
 		{ID: "copy-note", Title: i18n.T("复制当前便签全文", "Copy Current Note"), Run: func() {
@@ -1021,6 +1089,21 @@ func (ns *notesSession) createNewTab() {
 	}
 }
 
+func (ns *notesSession) duplicateCurrentTab() {
+	list := ns.tabs.Peek()
+	idx := ns.activeIdx.Peek()
+	title := ""
+	if idx >= 0 && idx < len(list) && list[idx].Title != "" {
+		title = list[idx].Title + " (Copy)"
+	}
+	created := ns.store.CreateTab(title, ns.buf.String())
+	updated := ns.store.Tabs()
+	ns.tabs.Set(updated)
+	if nextIdx := slices.IndexFunc(updated, func(t store.NoteTab) bool { return t.ID == created.ID }); nextIdx >= 0 {
+		ns.selectTab(nextIdx)
+	}
+}
+
 func (ns *notesSession) Render() {
 	if ns.ctx.SubInput != nil {
 		ui.Watch(ns.ctx.SubInput.Get, func(_, _ string) {
@@ -1037,6 +1120,7 @@ func (ns *notesSession) Render() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4), s.Grow(1), s.Overflow(s.ScrollX)).Children(func() {
 				// Reactive tab list updates whenever tabs or activeIdx change!
 				ui.Dynamic(func() {
+					zh := i18n.IsZH()
 					list := ns.tabs.Get()
 					curIdx := ns.activeIdx.Get()
 					for i, tab := range list {
@@ -1048,7 +1132,11 @@ func (ns *notesSession) Render() {
 							ui.Button(tCopy.Title).Style(uikit.SquareControl).OnClick(func() { ns.selectTab(idxCopy) })
 						}
 					}
-					ui.Button(i18n.T("+ 新建", "+ New")).Style(uikit.SquareControl).Label("New Scratchpad Tab").OnClick(ns.createNewTab)
+					newLbl := "+ New"
+					if zh {
+						newLbl = "+ 新建"
+					}
+					ui.Button(newLbl).Style(uikit.SquareControl).Label("New Scratchpad Tab").OnClick(ns.createNewTab)
 				})
 			})
 
@@ -1093,6 +1181,22 @@ func (ns *notesSession) Render() {
 					})
 				}
 			})
+		})
+		ui.Divider()
+		ui.Row().Style(s.Direction(s.Horizontal), s.Height(26), s.Padding(0, 12), s.Gap(12), s.Align(s.Center)).Children(func() {
+			ui.Text(func() string {
+				txt := ns.mdText.Get()
+				lines := 0
+				if txt != "" {
+					lines = strings.Count(txt, "\n") + 1
+				}
+				words := len(strings.Fields(txt))
+				chars := len([]rune(txt))
+				if i18n.IsZH() {
+					return fmt.Sprintf("%d 行  ·  %d 词  ·  %d 字符", lines, words, chars)
+				}
+				return fmt.Sprintf("%d lines  ·  %d words  ·  %d chars", lines, words, chars)
+			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Font("monospace"))
 		})
 	})
 }

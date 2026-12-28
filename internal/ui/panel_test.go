@@ -377,3 +377,46 @@ func TestSettingsReactiveSignalsAndDetachedToastHook(t *testing.T) {
 	assertZeroUntracked(t, "DetachedHostToast", dTester)
 	sess.Close()
 }
+
+func TestPanelQuickJumpWrapAroundAndSuperPanelDetach(t *testing.T) {
+	_, _, reg := buildTestRegistry(t)
+	panel := NewPanelController(reg, PanelCallbacks{})
+	tt := ui.NewTester(panel.View, 720, 560)
+
+	panel.UnfoldEmpty.Set(true)
+	tt.Advance(0)
+	list := panel.candidates.Peek()
+	if len(list) < 2 {
+		t.Fatalf("expected at least 2 unfolded candidates, got %d", len(list))
+	}
+	// Wrap around Up from index 0 -> last item
+	tt.Key(0, ui.KeyUp)
+	tt.Advance(0)
+	if panel.ChosenID.Peek() != list[len(list)-1].ID {
+		t.Fatalf("expected Up at index 0 to wrap to last item %q, got %q", list[len(list)-1].ID, panel.ChosenID.Peek())
+	}
+	// Wrap around Down from last item -> index 0
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(0)
+	if panel.ChosenID.Peek() != list[0].ID {
+		t.Fatalf("expected Down at last item to wrap to index 0 %q, got %q", list[0].ID, panel.ChosenID.Peek())
+	}
+	assertZeroUntracked(t, "PanelWrapAround", tt)
+
+	// SuperPanel Cmd+D detaches highlighted inline tool
+	var detachedCode string
+	sp := NewSuperPanelController(reg, nil, func() core.HostContext {
+		return core.HostContext{
+			OpenDetached: func(code string, _ core.Payload) {
+				detachedCode = code
+			},
+		}
+	}, nil)
+	sp.LoadContext(core.InspectText(`{"k":1}`))
+	spTester := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
+	spTester.Key(ui.Cmd, ui.KeyD)
+	if detachedCode != "codec.json" {
+		t.Fatalf("expected Cmd+D in SuperPanel to detach 'codec.json', got %q", detachedCode)
+	}
+	assertZeroUntracked(t, "SuperPanelDetach", spTester)
+}

@@ -148,3 +148,24 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 		t.Fatalf("expected toggle-super-panel secondary action on codec.json")
 	}
 }
+
+func TestContextInspectorExtendedClassifications(t *testing.T) {
+	cases := []struct {
+		in   string
+		want core.PayloadKind
+	}{
+		{"1735312784123456", core.PayloadTimestamp},
+		{"1735312784123456789", core.PayloadTimestamp},
+		{"oklch(62.8% 0.258 29.2)", core.PayloadColor},
+		{"hypot(3, 4)", core.PayloadMath},
+		{"cbrt(27)", core.PayloadMath},
+		{"bun.sh/docs", core.PayloadURL},
+		{"discord.gg/golang", core.PayloadURL},
+	}
+	for _, tc := range cases {
+		got := core.InspectText(tc.in)
+		if !got.HasTag(tc.want) {
+			t.Errorf("InspectText(%q) primary=%q tags=%v, want tag %q", tc.in, got.Primary, got.Tags, tc.want)
+		}
+	}
+}

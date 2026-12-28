@@ -460,8 +460,12 @@ func (p *PanelController) View() {
 
 	ui.Column().
 		OnKey(func(ev ui.KeyEvent) bool {
-			// Pressing Alt+Space (or the user's configured summon shortcut) while the panel is open closes it immediately!
-			if MatchesAccelerator(ev.Mods, ev.Key, p.ShortcutHint.Peek()) || MatchesAccelerator(ev.Mods, ev.Key, "Alt+Space") {
+			// Pressing the active summon shortcut while the panel is open closes it immediately.
+			hint := p.ShortcutHint.Peek()
+			if hint == "" {
+				hint = "Alt+Space"
+			}
+			if MatchesAccelerator(ev.Mods, ev.Key, hint) {
 				p.hide()
 				return true
 			}
@@ -491,11 +495,11 @@ func (p *PanelController) View() {
 func (p *PanelController) registerShortcuts() {
 	// Bind the active summon shortcut inside the window too so pressing Alt+Space again always hides the panel!
 	ui.DynamicOn(p.ShortcutHint.Get, func(acc string) {
+		if acc == "" {
+			acc = "Alt+Space"
+		}
 		if ks, err := ui.ParseKeyShortcut(acc); err == nil && ks.Key != 0 {
 			ui.Shortcut(ks.Mods, ks.Key, p.hide)
-		}
-		if !strings.EqualFold(acc, "Alt+Space") {
-			ui.Shortcut(ui.Alt, ui.KeySpace, p.hide)
 		}
 	})
 
@@ -515,6 +519,24 @@ func (p *PanelController) registerShortcuts() {
 			p.moveChoice(-1)
 		}
 	})
+	ui.Shortcut(0, ui.KeyPageDown, func() {
+		if p.ActiveSession.Peek() == nil {
+			p.moveChoice(5)
+		}
+	})
+	ui.Shortcut(0, ui.KeyPageUp, func() {
+		if p.ActiveSession.Peek() == nil {
+			p.moveChoice(-5)
+		}
+	})
+	for idx, k := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
+		iCopy := idx
+		ui.Shortcut(ui.Cmd, k, func() {
+			if p.ActiveSession.Peek() == nil {
+				p.activateIndex(iCopy)
+			}
+		})
+	}
 	ui.Shortcut(0, ui.KeyTab, func() {
 		if p.ActiveSession.Peek() != nil {
 			return
@@ -590,7 +612,11 @@ func (p *PanelController) handleEscape() {
 }
 
 func (p *PanelController) interceptSummonTextKey(tk ui.TextKey) bool {
-	if MatchesAccelerator(tk.Mods, tk.Key, p.ShortcutHint.Peek()) || MatchesAccelerator(tk.Mods, tk.Key, "Alt+Space") {
+	hint := p.ShortcutHint.Peek()
+	if hint == "" {
+		hint = "Alt+Space"
+	}
+	if MatchesAccelerator(tk.Mods, tk.Key, hint) {
 		p.hide()
 		return true
 	}
@@ -724,6 +750,13 @@ func (p *PanelController) renderCandidateSection() {
 						return uikit.BadgePill
 					}))
 				}
+				ui.Text(func() string {
+					idx := r.Index()
+					if idx >= 0 && idx < 9 {
+						return strconv.Itoa(idx + 1)
+					}
+					return ""
+				}).Style(s.Font("monospace"), s.FontSize(10.5), s.Opacity(0.55), s.Width(14), s.NoShrink(true))
 			})
 		}).Select(p.ChosenID).
 			RowHeight(PanelRowHeight).
@@ -909,11 +942,29 @@ func (p *PanelController) moveChoice(delta int) {
 		return
 	}
 	idx := slices.IndexFunc(list, func(c core.Candidate) bool { return c.ID == p.ChosenID.Peek() })
-	idx = max(0, min(idx+delta, len(list)-1))
+	if idx < 0 {
+		idx = 0
+	} else if delta == 1 || delta == -1 {
+		idx = (idx + delta + len(list)) % len(list)
+	} else {
+		idx = max(0, min(idx+delta, len(list)-1))
+	}
 	p.ChosenID.Set(list[idx].ID)
 	if p.listEl != nil {
 		p.listEl.ScrollTo(idx, 0)
 	}
+}
+
+func (p *PanelController) activateIndex(idx int) {
+	if p.candidates == nil {
+		return
+	}
+	list := p.candidates.Peek()
+	if idx < 0 || idx >= len(list) {
+		return
+	}
+	p.ChosenID.Set(list[idx].ID)
+	p.activateSelected()
 }
 
 func (p *PanelController) activateSelected() {

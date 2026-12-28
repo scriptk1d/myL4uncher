@@ -103,3 +103,14 @@ func TestExtractDominantColorsAndImageInfoSession(t *testing.T) {
 	}
 	sess.Close()
 }
+
+func TestParseOKLCHColor(t *testing.T) {
+	col, ok := parseCSSColor("oklch(100% 0 0)")
+	if !ok || col.R != 255 || col.G != 255 || col.B != 255 {
+		t.Fatalf("expected white for oklch(100%% 0 0), got (%d,%d,%d) ok=%v", col.R, col.G, col.B, ok)
+	}
+	colRed, ok := parseCSSColor("oklch(62.8% 0.258 29.2deg / 0.5)")
+	if !ok || colRed.R < 240 || colRed.G > 25 || colRed.B > 25 {
+		t.Fatalf("expected near-red for oklch(62.8%% 0.258 29.2deg), got (%d,%d,%d) ok=%v", colRed.R, colRed.G, colRed.B, ok)
+	}
+}

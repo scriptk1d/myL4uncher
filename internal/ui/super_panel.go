@@ -99,6 +99,7 @@ func (sp *SuperPanelController) View() {
 	ui.Shortcut(0, ui.KeyDown, func() { sp.move(1) })
 	ui.Shortcut(0, ui.KeyUp, func() { sp.move(-1) })
 	ui.Shortcut(0, ui.KeyEnter, sp.activateSelected)
+	ui.Shortcut(ui.Cmd, ui.KeyD, sp.detachSelected)
 
 	numKeys := []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
 	for idx, k := range numKeys {
@@ -128,13 +129,22 @@ func (sp *SuperPanelController) View() {
 						if !pay.IsEmpty() {
 							return pay.Label
 						}
-						return i18n.T("超级面板 · 快捷动作", "Super Panel · Quick Actions")
+						if i18n.IsZH() {
+							return "超级面板 · 快捷动作"
+						}
+						return "Super Panel · Quick Actions"
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true), s.Grow(1))
 					uikit.IconButton(uikit.IconClose, i18n.T("关闭", "Close"), nil, hideNow)
 				})
 			ui.Divider()
 
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+				ui.Show(func() bool { return len(sp.Items.Get()) == 0 }, func() {
+					ui.Box().Style(s.Padding(16, 16)).Children(func() {
+						ui.Text(i18n.TFunc("暂无匹配的超级面板动作，可在设置中固定常用工具", "No matching Super Panel actions — pin tools in Settings")).
+							Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
+				}, func() {
 				sp.listEl = ui.List(sp.Items, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
 					ui.Row().Style(s.Dynamic(func() s.Attr {
 						if r.Selected() {
@@ -163,11 +173,12 @@ func (sp *SuperPanelController) View() {
 					RowStyle(s.Of(s.Padding(0), s.Radius(0), s.Background(s.Transparent))).
 					OnActivate(func(core.Candidate) { sp.activateSelected() }).
 					Style(s.Grow(1), s.Width(s.Fill), s.Padding(6), s.Background(s.Transparent))
+				})
 			})
 
 			ui.Divider()
 			ui.Row().Style(s.Direction(s.Horizontal), s.Height(28), s.Padding(0, 12), s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.TFunc("1-9 / ↵ 立即执行   ·   Esc 关闭", "1-9 / ↵ Run Action   ·   Esc Close")).
+				ui.Text(i18n.TFunc("1-9 / ↵ 执行  ·  Ctrl+D 独立窗口  ·  Esc 关闭", "1-9 / ↵ Run  ·  Cmd/Ctrl+D Detach  ·  Esc Close")).
 					Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 			})
 		})
@@ -179,11 +190,36 @@ func (sp *SuperPanelController) move(delta int) {
 		return
 	}
 	idx := slices.IndexFunc(list, func(c core.Candidate) bool { return c.ID == sp.ChosenID.Peek() })
-	idx = max(0, min(idx+delta, len(list)-1))
+	if idx < 0 {
+		idx = 0
+	} else {
+		idx = (idx + delta + len(list)) % len(list)
+	}
 	sp.ChosenID.Set(list[idx].ID)
 	if sp.listEl != nil {
 		sp.listEl.ScrollTo(idx, 0)
 	}
+}
+
+func (sp *SuperPanelController) detachSelected() {
+	list := sp.Items.Peek()
+	idx := slices.IndexFunc(list, func(c core.Candidate) bool { return c.ID == sp.ChosenID.Peek() })
+	if idx < 0 {
+		return
+	}
+	cand := list[idx]
+	if cand.FeatureCode == "" || sp.MakeHostCtx == nil {
+		return
+	}
+	host := sp.MakeHostCtx()
+	if host.OpenDetached == nil {
+		return
+	}
+	if sp.OnHide != nil {
+		sp.OnHide()
+	}
+	sp.registry.RecordUse(cand.ID)
+	host.OpenDetached(cand.FeatureCode, sp.Payload.Peek())
 }
 
 func (sp *SuperPanelController) activateIndex(idx int) {

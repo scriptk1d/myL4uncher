@@ -1354,10 +1354,13 @@ func parseFlexibleTime(raw string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	if iv, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		digits := len(strings.TrimPrefix(trimmed, "-"))
 		switch {
-		case len(trimmed) >= 16:
+		case digits >= 18:
 			return time.Unix(0, iv), true
-		case len(trimmed) >= 13:
+		case digits >= 15:
+			return time.UnixMicro(iv), true
+		case digits >= 12:
 			return time.UnixMilli(iv), true
 		default:
 			return time.Unix(iv, 0), true
@@ -1431,11 +1434,15 @@ func (ts *timeSession) Render() {
 		})
 
 		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
+			cpLbl := "Copy"
+			if i18n.IsZH() {
+				cpLbl = "复制"
+			}
 			t := ts.cur.Get()
 			cp := func(v string) { copyToast(ts.ctx, v, i18n.T("已复制 ", "Copied ")+v) }
 			uikit.RenderKVCard("Unix Seconds", strconv.FormatInt(t.Unix(), 10), cpLbl, cp)
 			uikit.RenderKVCard("Unix Millis", strconv.FormatInt(t.UnixMilli(), 10), cpLbl, cp)
+			uikit.RenderKVCard("Unix Micros", strconv.FormatInt(t.UnixMicro(), 10), cpLbl, cp)
 			uikit.RenderKVCard("Unix Nanos", strconv.FormatInt(t.UnixNano(), 10), cpLbl, cp)
 			uikit.RenderKVCard("Local Time", t.Local().Format("2006-01-02 15:04:05 MST"), cpLbl, cp)
 			uikit.RenderKVCard("UTC Time", t.UTC().Format("2006-01-02 15:04:05 UTC"), cpLbl, cp)
