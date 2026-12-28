@@ -28,6 +28,7 @@ var (
 	PageFill = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Radius(0))
 
 	SquareControl = s.Radius(0)
+	SquareInput   = s.Radius(0)
 
 	ToolbarRow = s.Of(
 		s.Direction(s.Horizontal),
@@ -649,4 +650,26 @@ func FormatShortcut(accel string) string {
 		).Replace(accel)
 	}
 	return strings.ReplaceAll(accel, "CmdOrCtrl+", "Ctrl+")
+}
+
+// VDivider renders a crisp 1px full-height vertical divider line.
+func VDivider() ui.Element {
+	return ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(s.Palette.Border), s.NoShrink(true))
+}
+
+// WatchChange fires fn whenever sig transitions after initial mount without firing on the first evaluation.
+func WatchChange[T comparable](sig *ui.Signal[T], fn func(T)) {
+	if sig == nil || fn == nil {
+		return
+	}
+	ready := false
+	ui.Watch(sig.Get, func(cur, prev T) {
+		if !ready {
+			ready = true
+			return
+		}
+		if cur != prev {
+			fn(cur)
+		}
+	})
 }

@@ -1,7 +1,6 @@
 package apps
 
 import (
-	"bufio"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +19,7 @@ import (
 
 type indexedApp struct {
 	app    mygo.InstalledApp
+	meta   DesktopEntryMeta
 	nameZH string
 	where  string
 	target search.Target
@@ -87,11 +87,11 @@ func (p *Provider) RefreshAsync() {
 			}
 			seen[key] = true
 
-			var nameZH string
-			var extraTokens []string
+			var meta DesktopEntryMeta
 			if runtime.GOOS == "linux" && strings.HasSuffix(strings.ToLower(a.Path), ".desktop") {
-				nameZH, extraTokens = parseDesktopEntryAliases(a.Path)
+				meta = parseDesktopEntryFile(a.Path)
 			}
+			nameZH := meta.NameZH
 
 			if matchesExcludedPattern(a, nameZH, excluded) {
 				continue
@@ -106,13 +106,14 @@ func (p *Provider) RefreshAsync() {
 			if idShort := cleanDesktopID(a.ID); idShort != "" && !strings.EqualFold(idShort, a.Name) {
 				aliases = append(aliases, idShort)
 			}
-			aliases = append(aliases, extraTokens...)
+			aliases = append(aliases, meta.ExtraTokens...)
 			if nameZH != "" && !strings.EqualFold(nameZH, a.Name) {
 				aliases = append(aliases, a.Name, nameZH)
 			}
 
 			list = append(list, indexedApp{
 				app:    a,
+				meta:   meta,
 				nameZH: nameZH,
 				where:  loc,
 				target: search.NewTarget("app:"+key, a.Name, loc, aliases, 15),
@@ -164,56 +165,6 @@ func matchesExcludedPattern(a mygo.InstalledApp, nameZH string, patterns []strin
 		}
 	}
 	return false
-}
-
-// parseDesktopEntryAliases extracts localized Chinese names and search keywords from a freedesktop .desktop file.
-func parseDesktopEntryAliases(path string) (string, []string) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", nil
-	}
-	defer f.Close()
-
-	var nameZH string
-	var tokens []string
-	inEntry := false
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			inEntry = line == "[Desktop Entry]"
-			if !inEntry && nameZH != "" {
-				break
-			}
-			continue
-		}
-		if !inEntry {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || v == "" {
-			continue
-		}
-		switch k {
-		case "Name[zh_CN]", "Name[zh_TW]", "Name[zh]":
-			if nameZH == "" {
-				nameZH = v
-			}
-			tokens = append(tokens, v)
-		case "GenericName", "GenericName[zh_CN]":
-			tokens = append(tokens, v)
-		case "Keywords", "Keywords[zh_CN]":
-			for _, kw := range strings.Split(v, ";") {
-				if kw = strings.TrimSpace(kw); kw != "" {
-					tokens = append(tokens, kw)
-				}
-			}
-		}
-	}
-	return nameZH, tokens
 }
 
 func (p *Provider) scanExtraDirs() []mygo.InstalledApp {
@@ -376,6 +327,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 			continue
 		}
 		appCopy := item.app
+		metaCopy := item.meta
 		displayTitle := appCopy.Name
 		if zh && item.nameZH != "" {
 			displayTitle = item.nameZH
@@ -396,12 +348,14 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 				if host.HideLauncher != nil {
 					host.HideLauncher()
 				}
-				_ = mygo.Shell.LaunchApp(appCopy)
+				go func() {
+					_ = ActivateOrLaunchAppWithMeta(appCopy, metaCopy)
+				}()
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
-				openLbl, revLbl, cpLbl := "Open Application", "Reveal in File Manager", "Copy Application Path"
+				openLbl, newInstLbl, revLbl, cpLbl := "Switch to or Open Application", "Open New Instance", "Reveal in File Manager", "Copy Application Path"
 				if i18n.PeekZH() {
-					openLbl, revLbl, cpLbl = "启动应用程序", "在文件管理器中显示", "复制应用路径"
+					openLbl, newInstLbl, revLbl, cpLbl = "切换或启动应用程序", "启动新实例", "在文件管理器中显示", "复制应用路径"
 				}
 				actions := []core.ActionItem{
 					{
@@ -411,7 +365,21 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 							if host.HideLauncher != nil {
 								host.HideLauncher()
 							}
-							_ = mygo.Shell.LaunchApp(appCopy)
+							go func() {
+								_ = ActivateOrLaunchAppWithMeta(appCopy, metaCopy)
+							}()
+						},
+					},
+					{
+						ID:    "launch-new",
+						Title: newInstLbl,
+						Run: func() {
+							if host.HideLauncher != nil {
+								host.HideLauncher()
+							}
+							go func() {
+								_ = LaunchNewAppInstance(appCopy)
+							}()
 						},
 					},
 				}

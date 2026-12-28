@@ -246,5 +246,9 @@ func (sp *SuperPanelController) activateCandidate(cand core.Candidate) {
 	}
 	if cand.Activate != nil && sp.MakeHostCtx != nil {
 		cand.Activate(sp.MakeHostCtx())
+		return
+	}
+	if cand.FeatureCode != "" && sp.OpenInLauncher != nil {
+		sp.OpenInLauncher(cand.FeatureCode, sp.Payload.Peek())
 	}
 }

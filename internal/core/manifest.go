@@ -118,11 +118,14 @@ type ActionItem struct {
 
 // SessionContext supplies host callbacks and reactive bindings to an active ToolSession.
 type SessionContext struct {
-	FeatureCode    string
-	Query          string
-	Payload        Payload
-	SubInput       *ui.Signal[string]
-	SubPlaceholder *ui.Signal[string]
+	FeatureCode       string
+	Query             string
+	Payload           Payload
+	SubInput          *ui.Signal[string]
+	SubPlaceholder    *ui.Signal[string]
+	AlwaysOnTop       *ui.Signal[bool]
+	ToggleAlwaysOnTop func()
+	OpenSettings      func()
 	RequestHide    func()
 	RequestExit    func()
 	DetachWindow   func()
@@ -141,6 +144,12 @@ type ToolSession interface {
 	Actions() []ActionItem
 	Render()
 	Close()
+}
+
+// SizedToolSession is an optional extension allowing wide workbenches to specify their initial window width.
+type SizedToolSession interface {
+	ToolSession
+	PreferredWidth() int
 }
 
 // HostContext allows instant features and dynamic candidates to interact with the desktop shell.

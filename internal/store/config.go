@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -56,6 +57,10 @@ type Config struct {
 	ExtraAppDirs           []string            `json:"extra_app_dirs"`
 	ExcludedAppPatterns    []string            `json:"excluded_app_patterns"`
 	WebBangs               []WebBang           `json:"web_bangs"`
+	NotesDir               string              `json:"notes_dir"`
+	OSSSync                OSSSyncConfig       `json:"oss_sync"`
+	KeePassLastDBPath      string              `json:"keepass_last_db_path"`
+	KeePassLastKeyFile     string              `json:"keepass_last_key_file"`
 }
 
 // DefaultWebBangs returns the built-in default web search bangs.
@@ -75,7 +80,7 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:          3,
+		ConfigVersion:          4,
 		Language:               "zh-CN",
 		ThemeMode:              "system",
 		ThemeScheme:            "Catppuccin Mocha",
@@ -84,11 +89,11 @@ func DefaultConfig() Config {
 		BlurStyle:              BlurStyleFrosted,
 		WindowOpacity:          1.0,
 		BlurChildWindows:       false,
-		SilentStartup:          false, // Show collapsed 56px single-line search bar on startup by default
+		SilentStartup:          false,
 		HideOnBlur:             true,
 		PanelPositionMode:      PositionTopCenter,
 		PanelOffsetYPct:        22,
-		AutoAttachClipboardSec: 0, // Keep summoned search bar completely clean without auto-attached text
+		AutoAttachClipboardSec: 0,
 		ClipboardMaxItems:      200,
 		MainShortcut:           "Alt+Space",
 		SuperPanelShortcut:     "Alt+Shift+C",
@@ -97,11 +102,12 @@ func DefaultConfig() Config {
 		DisabledFeatures:       map[string]bool{},
 		PinnedSuperPanel: map[string]bool{
 			"clipboard.history":  true,
-			"codec.json":         true,
-			"codec.diff":         true,
-			"codec.hash":         true,
-			"codec.base64":       true,
-			"codec.time":         true,
+			"crypto.workbench":   true,
+			"crypto.json":        true,
+			"crypto.diff":        true,
+			"keepass.vault":      true,
+			"fileshare.http":     true,
+			"nettopo.local":      true,
 			"notes.scratchpad":   true,
 			"color.convert":      true,
 			"navigator.web_open": true,
@@ -109,6 +115,7 @@ func DefaultConfig() Config {
 		ExtraAppDirs:        nil,
 		ExcludedAppPatterns: nil,
 		WebBangs:            DefaultWebBangs(),
+		OSSSync:             DefaultOSSSyncConfig(),
 	}
 }
 
@@ -138,7 +145,7 @@ func NewConfigStore(filePath string) *ConfigStore {
 			loaded := DefaultConfig()
 			loaded.ConfigVersion = 0
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 3
+				migrated := loaded.ConfigVersion < 4
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -157,15 +164,21 @@ func normalizeConfig(c *Config) {
 		if c.MainShortcut == "" {
 			c.MainShortcut = "Alt+Space"
 		}
-		if c.GaussianBlur && c.WindowOpacity >= 0.99 {
-			c.WindowOpacity = 0.78
-		}
 	}
 	if c.ConfigVersion < 3 {
 		if c.AutoAttachClipboardSec == 5 {
 			c.AutoAttachClipboardSec = 0
 		}
-		c.ConfigVersion = 3
+	}
+	if c.ConfigVersion < 4 {
+		if c.PinnedSuperPanel != nil {
+			for _, k := range []string{"crypto.workbench", "keepass.vault", "fileshare.http", "nettopo.local"} {
+				if _, exists := c.PinnedSuperPanel[k]; !exists {
+					c.PinnedSuperPanel[k] = true
+				}
+			}
+		}
+		c.ConfigVersion = 4
 	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"
@@ -191,13 +204,7 @@ func normalizeConfig(c *Config) {
 		c.BlurStyle = BlurStyleLiquidGlass
 	}
 	if c.WindowOpacity < 0.10 || c.WindowOpacity > 1.0 {
-		if c.WindowOpacity <= 0 {
-			c.WindowOpacity = 0.82
-		} else if c.WindowOpacity < 0.10 {
-			c.WindowOpacity = 0.10
-		} else {
-			c.WindowOpacity = 1.0
-		}
+		c.WindowOpacity = 1.0
 	}
 	switch c.PanelPositionMode {
 	case PositionTopCenter, PositionCenter, PositionCursor, PositionCustom:
@@ -230,6 +237,17 @@ func normalizeConfig(c *Config) {
 	}
 	if c.ClipboardMaxItems <= 0 {
 		c.ClipboardMaxItems = 200
+	}
+	switch c.OSSSync.Provider {
+	case OSSProviderAliyun, OSSProviderAWSS3, OSSProviderTencentCOS, OSSProviderCloudflare, OSSProviderMinIO:
+	default:
+		c.OSSSync.Provider = OSSProviderAliyun
+	}
+	if strings.TrimSpace(c.OSSSync.Prefix) == "" {
+		c.OSSSync.Prefix = "myl4uncher/notes/"
+	}
+	if c.OSSSync.SyncIntervalMin <= 0 {
+		c.OSSSync.SyncIntervalMin = 15
 	}
 }
 
@@ -268,8 +286,7 @@ func (s *ConfigStore) Flush() error {
 	return err
 }
 
-// Update mutates the config atomically in memory, schedules coalesced async disk persistence
-// (never blocking the UI thread on fsync), and notifies listeners.
+// Update mutates the config atomically in memory, schedules coalesced async disk persistence, and notifies listeners.
 func (s *ConfigStore) Update(fn func(*Config)) error {
 	s.mu.Lock()
 	next := cloneConfig(s.cfg)

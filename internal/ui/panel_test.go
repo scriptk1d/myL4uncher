@@ -9,7 +9,10 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/builtin/clipboard"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/codec"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/colornotes"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/fileshare"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/keepass"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/navigator"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/nettopo"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
@@ -32,7 +35,10 @@ func buildTestRegistry(t *testing.T) (*store.ConfigStore, *store.ClipboardStore,
 	reg.Register(clipboard.NewProvider(clipStore))
 	reg.Register(codec.NewProvider())
 	reg.Register(navigator.NewProvider(cfgStore))
-	reg.Register(colornotes.NewProvider(noteStore))
+	reg.Register(colornotes.NewProvider(noteStore, cfgStore))
+	reg.Register(keepass.NewProvider(cfgStore))
+	reg.Register(fileshare.NewProvider())
+	reg.Register(nettopo.NewProvider())
 	t.Cleanup(func() {
 		_ = cfgStore.Flush()
 		frecency.Flush()
@@ -169,20 +175,10 @@ func TestAllBuiltinInlineSessionsRenderWithZeroUntrackedReads(t *testing.T) {
 		payload core.Payload
 	}{
 		{"calc.pad", core.InspectText("(16 + 32) * 2")},
-		{"codec.json", core.InspectText(`{"framework":"mygo","native":true}`)},
-		{"codec.diff", core.InspectText("line 1\nline 2")},
-		{"codec.base64", core.InspectText("SGVsbG8gd29ybGQ=")},
-		{"codec.url", core.InspectText("https://mygo.run/search?q=launcher&lang=go")},
-		{"codec.jwt", core.InspectText("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEifQ.sig")},
-		{"codec.hash", core.InspectText("checksum target")},
-		{"codec.time", core.InspectText("1735312784")},
-		{"codec.uuid", core.Payload{}},
-		{"codec.regex", core.InspectText("contact dev@myl4uncher.app")},
 		{"navigator.files", core.Payload{}},
 		{"clipboard.history", core.Payload{}},
 		{"color.convert", core.InspectText("#4F7CFF")},
 		{"color.image_info", core.Payload{}},
-		{"notes.scratchpad", core.InspectText("## Idea\nPure Go launcher")},
 	}
 
 	for _, f := range features {
@@ -216,13 +212,13 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 	sp.LoadContext(core.InspectText(`{"hello":"world"}`))
 
 	spTester := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
-	if !spTester.HasText("JSON Formatter & Inspector") {
+	if !spTester.HasText("Crypto Workbench · JSON Formatter & Query") {
 		t.Fatalf("expected Super Panel to surface JSON Formatter for JSON payload, got %v", spTester.Texts())
 	}
 	assertZeroUntracked(t, "SuperPanel", spTester)
 	spTester.Key(0, ui.Key1)
-	if openedFeature != "codec.json" {
-		t.Fatalf("expected pressing '1' in Super Panel to open 'codec.json', got %q", openedFeature)
+	if openedFeature != "crypto.json" {
+		t.Fatalf("expected pressing '1' in Super Panel to open 'crypto.json', got %q", openedFeature)
 	}
 
 	// 2. Settings Center: actually CLICK switches and chips to prove every control toggles ConfigStore!
@@ -290,17 +286,17 @@ func TestSettingsToggleSwitchesPositionModesAndNothingThemes(t *testing.T) {
 		assertZeroUntracked(t, "Settings:"+pg.navLabel, setTester)
 	}
 
-	// Navigate to Built-in Tools and click "Enable codec.json" switch
+	// Navigate to Built-in Tools and click "Enable crypto.json" switch
 	mustClick("Built-in Tools")
 	sc.toolFilter.Set("JSON Formatter")
 	setTester.Advance(0)
-	mustClick("Enable codec.json")
-	if !cfgStore.Get().DisabledFeatures["codec.json"] {
-		t.Fatalf("clicking 'Enable codec.json' switch failed to disable codec.json in ConfigStore!")
+	mustClick("Enable crypto.json")
+	if !cfgStore.Get().DisabledFeatures["crypto.json"] {
+		t.Fatalf("clicking 'Enable crypto.json' switch failed to disable codec.json in ConfigStore!")
 	}
-	mustClick("Enable codec.json")
-	if cfgStore.Get().DisabledFeatures["codec.json"] {
-		t.Fatalf("clicking 'Enable codec.json' switch again failed to re-enable codec.json!")
+	mustClick("Enable crypto.json")
+	if cfgStore.Get().DisabledFeatures["crypto.json"] {
+		t.Fatalf("clicking 'Enable crypto.json' switch again failed to re-enable codec.json!")
 	}
 
 	// Switch to Simplified Chinese via language chip
@@ -353,12 +349,12 @@ func TestSettingsReactiveSignalsAndDetachedToastHook(t *testing.T) {
 	assertZeroUntracked(t, "SettingsReactive", tt)
 
 	// Verify DetachedHost wires SetToast callback on View mount.
-	_, _, prov, ok := reg.LookupFeature("codec.json")
+	_, _, prov, ok := reg.LookupFeature("crypto.json")
 	if !ok {
-		t.Fatal("codec.json not found")
+		t.Fatal("crypto.json not found")
 	}
 	sess := prov.OpenSession(core.SessionContext{
-		FeatureCode:    "codec.json",
+		FeatureCode:    "crypto.json",
 		SubInput:       ui.NewSignal(""),
 		SubPlaceholder: ui.NewSignal(""),
 	})
@@ -410,8 +406,8 @@ func TestPanelQuickJumpWrapAroundAndSuperPanelDetach(t *testing.T) {
 	sp.LoadContext(core.InspectText(`{"k":1}`))
 	spTester := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
 	spTester.Key(ui.Cmd, ui.KeyD)
-	if detachedCode != "codec.json" {
-		t.Fatalf("expected Cmd+D in SuperPanel to detach 'codec.json', got %q", detachedCode)
+	if detachedCode != "crypto.json" {
+		t.Fatalf("expected Cmd+D in SuperPanel to detach 'crypto.json', got %q", detachedCode)
 	}
 	assertZeroUntracked(t, "SuperPanelDetach", spTester)
 }
@@ -560,19 +556,20 @@ func TestLiveGUIFindings_QueryResetAutoFocusAndScratchpadEscape(t *testing.T) {
 		t.Fatalf("expected second Escape to exit calc.pad")
 	}
 
-	// 3. Scratchpad stores persistent note tab title in SubInput; single Escape must exit without wiping the note title.
-	if !panel.MountFeature("notes.scratchpad", core.Payload{}) {
-		t.Fatalf("failed to mount notes.scratchpad")
+	// 3. Mounting ModeWindow workbenches routes directly to OnOpenDetached so resizable windows open cleanly.
+	var openedDetached []string
+	wPanel := NewPanelController(reg, PanelCallbacks{
+		OnOpenDetached: func(code string, _ core.Payload) {
+			openedDetached = append(openedDetached, code)
+		},
+	})
+	for _, wCode := range []string{"notes.scratchpad", "crypto.workbench", "keepass.vault", "fileshare.http", "nettopo.local"} {
+		if !wPanel.MountFeature(wCode, core.Payload{}) {
+			t.Fatalf("expected MountFeature(%q) to succeed", wCode)
+		}
 	}
-	tt.Advance(0)
-	origTitle := panel.SubInput.Peek()
-	if origTitle == "" {
-		t.Fatalf("expected non-empty initial scratchpad tab title")
-	}
-	tt.Key(0, ui.KeyEscape)
-	tt.Advance(0)
-	if panel.ActiveSession.Peek() != nil {
-		t.Fatalf("expected single Escape to exit notes.scratchpad without clearing tab title")
+	if len(openedDetached) != 5 {
+		t.Fatalf("expected all 5 ModeWindow workbenches to route via OnOpenDetached, got %v", openedDetached)
 	}
 }
 
@@ -612,7 +609,7 @@ func TestSummonedPanelZeroTextZeroRightIconsAndOfficialGlass(t *testing.T) {
 	// 3. Typing a query renders solid opaque candidate rows with zero untracked reads.
 	panel.Query.Set("json")
 	tt.Advance(0)
-	if !tt.HasText("JSON Formatter & Inspector") {
+	if !tt.HasText("Crypto Workbench · JSON Formatter & Query") {
 		t.Fatalf("expected JSON candidate when typing 'json', got %v", tt.Texts())
 	}
 	if pix := tt.Image().RGBAAt(20, 20); pix.A != 255 {
@@ -684,4 +681,79 @@ func TestPanelOmniBarTopYNeverJumpsAcrossResultHeights(t *testing.T) {
 	if len(resizedHeights) == 0 {
 		t.Fatal("expected OnResizeHeight notifications")
 	}
+}
+
+
+func TestAllDetachedWorkbenchesAndOSSSettingsZeroUntracked(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+
+	windowFeatures := []struct {
+		code    string
+		payload core.Payload
+	}{
+		{"notes.scratchpad", core.InspectText("## Notes\nFolder tree markdown")},
+		{"crypto.workbench", core.InspectText("SGVsbG8gd29ybGQ=")},
+		{"crypto.json", core.InspectText(`{"framework":"mygo","ok":true}`)},
+		{"crypto.diff", core.InspectText("alpha\nbeta")},
+		{"keepass.vault", core.Payload{}},
+		{"fileshare.http", core.Payload{}},
+		{"nettopo.local", core.Payload{}},
+	}
+
+	for _, wf := range windowFeatures {
+		t.Run(wf.code, func(t *testing.T) {
+			_, _, prov, ok := reg.LookupFeature(wf.code)
+			if !ok {
+				t.Fatalf("LookupFeature(%q) not found", wf.code)
+			}
+			subSig := ui.NewSignal("")
+			subPh := ui.NewSignal("")
+			onTop := ui.NewSignal(false)
+			sess := prov.OpenSession(core.SessionContext{
+				FeatureCode:       wf.code,
+				Payload:           wf.payload,
+				SubInput:          subSig,
+				SubPlaceholder:    subPh,
+				AlwaysOnTop:       onTop,
+				ToggleAlwaysOnTop: func() { onTop.Set(!onTop.Peek()) },
+			})
+			if sess == nil {
+				t.Fatalf("OpenSession(%q) returned nil", wf.code)
+			}
+			defer sess.Close()
+
+			var appliedOnTop bool
+			host := NewDetachedHostWithOnTop(sess, subSig, subPh, onTop, func(v bool) {
+				appliedOnTop = v
+			}, nil)
+			dt := ui.NewTester(host.View, 1180, 720)
+			defer dt.Close()
+			dt.Advance(0)
+			assertZeroUntracked(t, "Detached:"+wf.code, dt)
+
+			host.ToggleAlwaysOnTop()
+			dt.Advance(0)
+			if !onTop.Peek() || !appliedOnTop {
+				t.Fatalf("expected ToggleAlwaysOnTop to pin %q window on top", wf.code)
+			}
+			assertZeroUntracked(t, "DetachedPinned:"+wf.code, dt)
+		})
+	}
+
+	// Verify Settings "Notes & OSS Sync" tab renders and persists OSS config with zero untracked reads.
+	var updatedNotesDir string
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		SetNotesDir: func(d string) error {
+			updatedNotesDir = d
+			return nil
+		},
+	})
+	st := ui.NewTester(sc.View, 980, 820)
+	defer st.Close()
+	if err := st.Click("Notes & OSS Sync"); err != nil {
+		t.Fatalf("Click('Notes & OSS Sync') failed: %v", err)
+	}
+	st.Advance(0)
+	assertZeroUntracked(t, "Settings:NotesAndOSS", st)
+	_ = updatedNotesDir
 }

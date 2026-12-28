@@ -1,11 +1,38 @@
 {
   "name": "myL4uncher",
-  "identifier": "app.myl4uncher.desktop",
-  "entry": "./cmd/myl4uncher",
-  "out": "build",
+  "slug": "myl4uncher",
+  "identifier": "io.github.scriptk1d.myl4uncher",
+  "version": "0.2.0",
+  "publisher": "scriptk1d",
+  "copyright": "Copyright (c) 2026 scriptk1d. All rights reserved.",
+  "license": "MIT",
+  "out": "dist",
+  "linux": {
+    "maintainer": "scriptk1d <https://github.com/scriptk1d>",
+    "comment": "Pure-Go Desktop Productivity Launcher, Crypto Workbench, KeePass Vault, HTTP File Share, Network Topology & Encrypted Markdown Notes",
+    "categories": [
+      "Utility",
+      "Development",
+      "System",
+      "Network"
+    ],
+    "webview": false,
+    "command": "myl4uncher",
+    "formats": [
+      "deb",
+      "rpm",
+      "pkgbuild"
+    ]
+  },
+  "windows": {
+    "displayName": "myL4uncher",
+    "installDirName": "myL4uncher",
+    "icon": "assets/icon.ico"
+  },
   "macos": {
-    "infoPlist": {
-      "LSUIElement": true
-    }
-  }
+    "minimumSystemVersion": "13.0",
+    "dmgTitle": "myL4uncher",
+    "icon": "assets/icon.icns"
+  },
+  "icon": "assets/icon.png"
 }

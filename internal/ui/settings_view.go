@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/myL4uncher/internal/appicon"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
@@ -39,6 +40,7 @@ type SettingsHooks struct {
 	SetMaxClipItems     func(maxItems int)
 	SetOpenAtLogin      func(enabled bool) error
 	OpenDataDir         func()
+	SetNotesDir         func(dir string) error
 }
 
 // SettingsController manages the visual Settings & Built-in Tool Management Center
@@ -83,6 +85,7 @@ type SettingsController struct {
 	bangName   *ui.Signal[string]
 	bangURL    *ui.Signal[string]
 	bangsList  *ui.Signal[[]store.WebBang]
+	oss        ossSettingsState
 
 	suppressLoginWatch bool
 	suppressPosWatch   bool
@@ -94,20 +97,17 @@ var directHotkeyTargets = []struct {
 	LabelEN string
 }{
 	{"clipboard.history", "剪贴板历史管理器", "Clipboard History"},
-	{"notes.scratchpad", "多标签随手记便签", "Quick Scratchpad"},
-	{"codec.json", "JSON 格式化工作台", "JSON Workbench"},
-	{"codec.diff", "文本与代码 Diff 对比", "Text & Code Diff"},
+	{"notes.scratchpad", "树形便签与加密 Markdown 笔记", "Markdown Notes & Scratchpad"},
+	{"crypto.workbench", "密码学与编码工作台 (Crypto Workbench)", "Crypto & Encoding Workbench"},
+	{"keepass.vault", "KeePass 密码库管理器 (.kdbx)", "KeePass Vault Manager"},
+	{"fileshare.http", "HTTP 局域网文件共享服务", "HTTP Local File Share"},
+	{"nettopo.local", "本地网络信息与拓扑图", "Local Network Topology"},
+	{"crypto.json", "JSON 格式化与路径查询", "JSON Formatter & Query"},
+	{"crypto.diff", "文本与代码 Diff 对比", "Text & Code Diff"},
 	{"calc.pad", "智能计算与进制转换", "Calculator Workbench"},
-	{"codec.time", "Unix 时间戳转换器", "Timestamp Converter"},
-	{"codec.hash", "文件与文本哈希校验", "Hash & Checksum"},
 	{"color.convert", "取色与颜色转换器", "Color Picker & Converter"},
 	{"color.image_info", "图片分析与主色板提取", "Image Inspector & Palette"},
 	{"navigator.files", "本地文件快速浏览", "Quick File Navigator"},
-	{"codec.base64", "Base64 编解码", "Base64 Encode / Decode"},
-	{"codec.url", "URL 编解码与参数解析", "URL Encode & Query Parser"},
-	{"codec.jwt", "JWT 令牌解码器", "JWT Token Decoder"},
-	{"codec.uuid", "UUID / NanoID / 随机密码", "UUID & Token Generator"},
-	{"codec.regex", "正则表达式实时测试", "Regex Live Tester"},
 }
 
 // NewSettingsController initializes reactive signals from ConfigStore.
@@ -178,6 +178,7 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		bangName:       ui.NewSignal(""),
 		bangURL:        ui.NewSignal(""),
 		bangsList:      ui.NewSignalFunc(slices.Clone(cfg.WebBangs), nil),
+		oss:            newOSSSettingsState(cfg),
 	}
 	return sc
 }
@@ -217,7 +218,11 @@ func (sc *SettingsController) View() {
 				Style(uikit.SidebarRailStyle()).
 				Children(func() {
 					ui.Row().Style(s.Padding(4, 8, 10, 8), s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
+						if bmp := appicon.Bitmap64(); bmp != nil {
+							ui.Image(bmp).Style(s.Width(20), s.Height(20), s.Radius(0))
+						} else {
+							ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
+						}
 						ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
 						uikit.StatusBadge("nothing", components.ToneAccent)
 					})
@@ -226,6 +231,7 @@ func (sc *SettingsController) View() {
 					sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
 					sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
 					sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
+					sc.renderNavButton("oss", uikit.IconCloud, "便签与 OSS 同步", "Notes & OSS Sync")
 					sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
 				})
 
@@ -262,6 +268,11 @@ func (sc *SettingsController) View() {
 									return "网页快搜 (Web Search Bangs)"
 								}
 								return "Web Search Bangs"
+							case "oss":
+								if zh {
+									return "便签存储与 OSS 对象存储同步"
+								}
+								return "Markdown Notes Storage & OSS Cloud Sync"
 							case "data":
 								if zh {
 									return "索引、存储管理与关于"
@@ -299,6 +310,8 @@ func (sc *SettingsController) View() {
 									sc.renderToolsPage(c)
 								case "bangs":
 									sc.renderBangsPage(c)
+								case "oss":
+									sc.renderOSSSyncPage(c)
 								case "data":
 									sc.renderDataAndAboutPage(c)
 								default:
@@ -1035,7 +1048,12 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 	}, s.Gap(10))
 
 	uikit.Card(func() {
-		uikit.SectionHeader(uikit.IconBolt, "myL4uncher", "Powered by MyGo + github.com/scriptk1d/nothing", nil)
+		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(12), s.Align(s.Center)).Children(func() {
+			if bmp := appicon.Bitmap64(); bmp != nil {
+				ui.Image(bmp).Style(s.Width(40), s.Height(40), s.Radius(0))
+			}
+			uikit.SectionHeader(uikit.IconBolt, "myL4uncher", "Powered by MyGo + github.com/scriptk1d/nothing", nil)
+		})
 		ui.Text(i18n.TFunc(
 			"100% 纯 Go + MyGo 原生 GPU 渲染 (mygo/ui, CGO_ENABLED=0) + scriptk1d/nothing 组件体系的跨平台生产力启动器，零 WebView 依赖。",
 			"Cross-platform native GPU productivity launcher built in 100% pure Go on MyGo (mygo/ui, CGO_ENABLED=0) and scriptk1d/nothing.",

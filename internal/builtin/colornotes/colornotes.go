@@ -18,8 +18,6 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
-	"github.com/egoist/mygo/ui/markdown"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
@@ -30,11 +28,16 @@ import (
 // and Multi-Tab Quick Scratchpad Notes.
 type Provider struct {
 	notesStore *store.NotesStore
+	cfgStore   *store.ConfigStore
 }
 
-// NewProvider creates the color, image inspector, and scratchpad built-in provider.
-func NewProvider(notesStore *store.NotesStore) *Provider {
-	return &Provider{notesStore: notesStore}
+// NewProvider creates the color, image inspector, and tree-structured Markdown notes provider.
+func NewProvider(notesStore *store.NotesStore, cfgStores ...*store.ConfigStore) *Provider {
+	var cs *store.ConfigStore
+	if len(cfgStores) > 0 {
+		cs = cfgStores[0]
+	}
+	return &Provider{notesStore: notesStore, cfgStore: cs}
 }
 
 // Manifest declares color conversion, image palette inspection, and scratchpad features.
@@ -79,12 +82,12 @@ func (p *Provider) Manifest() core.ToolManifest {
 			},
 			{
 				Code:       "notes.scratchpad",
-				Title:      "Quick Scratchpad & Snippets",
-				TitleZH:    "随手记多标签便签 (Scratchpad)",
-				Subtitle:   "Multi-tab persistent notes with live Markdown preview (detachable as sticky window)",
-				SubtitleZH: "自动保存的多标签代码/Markdown 随手记，支持分栏预览与 Ctrl+D 置顶便签化",
-				Keywords:   []string{"note", "notes", "pad", "scratchpad", "memo", "随手记", "便签", "笔记"},
-				Mode:       core.ModeInlineView,
+				Title:      "Markdown Notes & Encrypted Scratchpad",
+				TitleZH:    "树形便签与加密 Markdown 笔记",
+				Subtitle:   "Resizable, pinnable folder-tree native Markdown & AES-256-GCM encrypted notes window",
+				SubtitleZH: "支持左侧分类目录树、原生 .md 文件落盘、单篇加密存储、自由缩放与常显示的便签窗口",
+				Keywords:   []string{"note", "notes", "pad", "scratchpad", "memo", "markdown", "随手记", "便签", "笔记", "加密笔记"},
+				Mode:       core.ModeWindow,
 				SuperPanel: true,
 				Triggers: []core.TriggerRule{
 					{Kind: core.TriggerKeyword, Keyword: "note"},
@@ -148,7 +151,7 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	case "color.image_info":
 		return newImageInfoSession(ctx)
 	default:
-		return newNotesSession(p.notesStore, ctx)
+		return newNotesSession(p.notesStore, p.cfgStore, ctx)
 	}
 }
 
@@ -915,288 +918,3 @@ func (is *imageInfoSession) Render() {
 	})
 }
 
-// --- 3. Multi-Tab Quick Scratchpad ---
-
-type notesSession struct {
-	store      *store.NotesStore
-	ctx        core.SessionContext
-	tabs       *ui.Signal[[]store.NoteTab]
-	activeIdx  *ui.Signal[int]
-	viewMode   *ui.Signal[int] // 0: Edit, 1: Split, 2: Preview
-	splitRatio *ui.Signal[float32]
-	buf        *editor.Buffer
-	edState    *editor.State
-	mdText     *ui.Signal[string]
-	switching  bool
-}
-
-func newNotesSession(notesStore *store.NotesStore, ctx core.SessionContext) *notesSession {
-	tabs := notesStore.Tabs()
-	active := 0
-	if !ctx.Payload.IsEmpty() && strings.TrimSpace(ctx.Payload.Text) != "" && ctx.Payload.Text != ctx.Query {
-		_ = notesStore.CreateTab("", ctx.Payload.Text)
-		tabs = notesStore.Tabs()
-		active = max(0, len(tabs)-1)
-	}
-	initialContent := ""
-	initialTitle := "Scratchpad"
-	if len(tabs) > 0 {
-		initialContent = tabs[active].Content
-		initialTitle = tabs[active].Title
-	}
-	buf := editor.NewBuffer(initialContent)
-	buf.SetLanguage(editor.LanguageFor("note.md"))
-
-	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set(i18n.T("修改当前便签标签名称…", "Rename active scratchpad tab…"))
-	}
-	if ctx.SubInput != nil {
-		ctx.SubInput.Set(initialTitle)
-	}
-
-	ns := &notesSession{
-		store:      notesStore,
-		ctx:        ctx,
-		tabs:       ui.NewSignalFunc(tabs, nil),
-		activeIdx:  ui.NewSignal(active),
-		viewMode:   ui.NewSignal(1),
-		splitRatio: ui.NewSignal[float32](52),
-		buf:        buf,
-		edState:    &editor.State{Buffer: buf, Theme: &editor.Theme{Transparent: true}},
-		mdText:     ui.NewSignal(initialContent),
-	}
-	buf.OnEdit(func(_, _ editor.Snapshot, _ []editor.Change) {
-		if ns.switching {
-			return
-		}
-		text := ns.buf.String()
-		ns.mdText.Set(text)
-		ns.saveCurrent(text)
-	})
-	return ns
-}
-
-func (ns *notesSession) saveCurrent(content string) {
-	list := ns.tabs.Peek()
-	idx := ns.activeIdx.Peek()
-	if idx < 0 || idx >= len(list) {
-		return
-	}
-	cur := list[idx]
-	cur.Content = content
-	if ns.ctx.SubInput != nil && strings.TrimSpace(ns.ctx.SubInput.Peek()) != "" {
-		cur.Title = strings.TrimSpace(ns.ctx.SubInput.Peek())
-	}
-	list[idx] = cur
-	ns.tabs.Set(slices.Clone(list))
-	ns.store.SaveTab(cur)
-}
-
-func (ns *notesSession) selectTab(idx int) {
-	list := ns.tabs.Peek()
-	if idx < 0 || idx >= len(list) {
-		return
-	}
-	ns.switching = true
-	ns.activeIdx.Set(idx)
-	ns.buf.Reset(list[idx].Content)
-	ns.mdText.Set(list[idx].Content)
-	if ns.ctx.SubInput != nil {
-		ns.ctx.SubInput.Set(list[idx].Title)
-	}
-	ns.switching = false
-}
-
-func (ns *notesSession) exportToFile() {
-	win := mygo.CurrentWindow()
-	title := "scratchpad.md"
-	list := ns.tabs.Peek()
-	idx := ns.activeIdx.Peek()
-	if idx >= 0 && idx < len(list) && list[idx].Title != "" {
-		title = list[idx].Title + ".md"
-	}
-	content := ns.buf.String()
-	go func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent:      win,
-			DefaultPath: title,
-		})
-		if err != nil || path == "" {
-			return
-		}
-		_ = store.WriteFileAtomic(path, []byte(content))
-		if win != nil && ns.ctx.Toast != nil {
-			win.Update(func() { ns.ctx.Toast(i18n.T("已导出至 ", "Exported to ") + path) })
-		}
-	}()
-}
-
-func (ns *notesSession) importFromFile() {
-	win := mygo.CurrentWindow()
-	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Import Markdown / Text File"})
-		if err != nil || len(paths) == 0 {
-			return
-		}
-		data, err := os.ReadFile(paths[0])
-		if err != nil {
-			return
-		}
-		if win != nil {
-			win.Update(func() {
-				created := ns.store.CreateTab("", string(data))
-				updated := ns.store.Tabs()
-				ns.tabs.Set(updated)
-				if i := slices.IndexFunc(updated, func(t store.NoteTab) bool { return t.ID == created.ID }); i >= 0 {
-					ns.selectTab(i)
-				}
-			})
-		}
-	}()
-}
-
-func (ns *notesSession) ManifestID() string   { return "color_notes" }
-func (ns *notesSession) FeatureCode() string  { return "notes.scratchpad" }
-func (ns *notesSession) Title() string        { return i18n.T("随手记", "Scratchpad") }
-func (ns *notesSession) Icon() *ui.SVG        { return uikit.IconNote }
-func (ns *notesSession) PreferredHeight() int { return 540 }
-func (ns *notesSession) Close()               {}
-
-func (ns *notesSession) Actions() []core.ActionItem {
-	return []core.ActionItem{
-		{ID: "new-tab", Title: i18n.T("新建便签标签页", "New Scratchpad Note"), Shortcut: "CmdOrCtrl+N", Run: ns.createNewTab},
-		{ID: "duplicate-tab", Title: i18n.T("复制当前便签为新标签", "Duplicate Current Note Tab"), Run: ns.duplicateCurrentTab},
-		{ID: "export", Title: i18n.T("导出当前便签到文件…", "Export Note to File…"), Run: ns.exportToFile},
-		{ID: "import", Title: i18n.T("从文件导入便签…", "Import File into New Tab…"), Run: ns.importFromFile},
-		{ID: "copy-note", Title: i18n.T("复制当前便签全文", "Copy Current Note"), Run: func() {
-			if ns.ctx.CopyText != nil {
-				ns.ctx.CopyText(ns.buf.String())
-			}
-			if ns.ctx.Toast != nil {
-				ns.ctx.Toast(i18n.T("已复制便签内容", "Copied scratchpad note"))
-			}
-		}},
-	}
-}
-
-func (ns *notesSession) createNewTab() {
-	created := ns.store.CreateTab("", "")
-	updated := ns.store.Tabs()
-	ns.tabs.Set(updated)
-	idx := slices.IndexFunc(updated, func(t store.NoteTab) bool { return t.ID == created.ID })
-	if idx >= 0 {
-		ns.selectTab(idx)
-	}
-}
-
-func (ns *notesSession) duplicateCurrentTab() {
-	list := ns.tabs.Peek()
-	idx := ns.activeIdx.Peek()
-	title := ""
-	if idx >= 0 && idx < len(list) && list[idx].Title != "" {
-		title = list[idx].Title + " (Copy)"
-	}
-	created := ns.store.CreateTab(title, ns.buf.String())
-	updated := ns.store.Tabs()
-	ns.tabs.Set(updated)
-	if nextIdx := slices.IndexFunc(updated, func(t store.NoteTab) bool { return t.ID == created.ID }); nextIdx >= 0 {
-		ns.selectTab(nextIdx)
-	}
-}
-
-func (ns *notesSession) Render() {
-	if ns.ctx.SubInput != nil {
-		ui.Watch(ns.ctx.SubInput.Get, func(_, _ string) {
-			if ns.switching {
-				return
-			}
-			ns.saveCurrent(ns.buf.String())
-		})
-	}
-	ui.Shortcut(ui.Cmd, ui.KeyN, ns.createNewTab)
-
-	ui.Column().Style(uikit.PageFill).Children(func() {
-		ui.Row().Style(uikit.ToolbarRow).Children(func() {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4), s.Grow(1), s.Overflow(s.ScrollX)).Children(func() {
-				// Reactive tab list updates whenever tabs or activeIdx change!
-				ui.Dynamic(func() {
-					zh := i18n.IsZH()
-					list := ns.tabs.Get()
-					curIdx := ns.activeIdx.Get()
-					for i, tab := range list {
-						idxCopy := i
-						tCopy := tab
-						if idxCopy == curIdx {
-							ui.PrimaryButton(tCopy.Title).Style(uikit.SquareControl).OnClick(func() { ns.selectTab(idxCopy) })
-						} else {
-							ui.Button(tCopy.Title).Style(uikit.SquareControl).OnClick(func() { ns.selectTab(idxCopy) })
-						}
-					}
-					newLbl := "+ New"
-					if zh {
-						newLbl = "+ 新建"
-					}
-					ui.Button(newLbl).Style(uikit.SquareControl).Label("New Scratchpad Tab").OnClick(ns.createNewTab)
-				})
-			})
-
-			ui.DynamicOn(i18n.LangSignal.Get, func(lang string) {
-				if lang == "en-US" {
-					ui.Segmented(ns.viewMode, "Edit", "Split", "Preview").Label("Note view mode").Style(uikit.SquareControl)
-				} else {
-					ui.Segmented(ns.viewMode, "编辑", "分栏", "预览").Label("Note view mode").Style(uikit.SquareControl)
-				}
-			})
-
-			ui.Button(i18n.TFunc("导出…", "Export…")).Style(uikit.SquareControl).OnClick(ns.exportToFile)
-			ui.Button(i18n.TFunc("删除", "Delete")).Style(uikit.SquareControl).OnClick(func() {
-				list := ns.tabs.Peek()
-				idx := ns.activeIdx.Peek()
-				if idx >= 0 && idx < len(list) {
-					remaining := ns.store.DeleteTab(list[idx].ID)
-					ns.tabs.Set(remaining)
-					ns.selectTab(min(idx, len(remaining)-1))
-				}
-			})
-		})
-		ui.Divider()
-		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-			// DynamicOn remounts editor/split/markdown cleanly whenever viewMode changes!
-			ui.DynamicOn(ns.viewMode.Get, func(mode int) {
-				switch mode {
-				case 0:
-					editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
-				case 1:
-					ui.SplitPercent(ns.splitRatio,
-						func() { editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill)) },
-						func() {
-							ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 16)).Children(func() {
-								markdown.View(ns.mdText, nil)
-							})
-						},
-					).Style(s.Width(s.Fill), s.Height(s.Fill))
-				default:
-					ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(14, 18)).Children(func() {
-						markdown.View(ns.mdText, nil)
-					})
-				}
-			})
-		})
-		ui.Divider()
-		ui.Row().Style(s.Direction(s.Horizontal), s.Height(26), s.Padding(0, 12), s.Gap(12), s.Align(s.Center)).Children(func() {
-			ui.Text(func() string {
-				txt := ns.mdText.Get()
-				lines := 0
-				if txt != "" {
-					lines = strings.Count(txt, "\n") + 1
-				}
-				words := len(strings.Fields(txt))
-				chars := len([]rune(txt))
-				if i18n.IsZH() {
-					return fmt.Sprintf("%d 行  ·  %d 词  ·  %d 字符", lines, words, chars)
-				}
-				return fmt.Sprintf("%d lines  ·  %d words  ·  %d chars", lines, words, chars)
-			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Font("monospace"))
-		})
-	})
-}

@@ -155,6 +155,11 @@ func (p *PanelController) MountFeature(featureCode string, payload core.Payload)
 			p.cb.OnOpenSettings()
 			return true
 		}
+		if p.cb.OnOpenDetached != nil {
+			p.hide()
+			p.cb.OnOpenDetached(feat.Code, payload)
+			return true
+		}
 	}
 	p.SubInput = ui.NewSignal("")
 	p.SubPlaceholder = ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
@@ -252,6 +257,7 @@ func (p *PanelController) makeSessionContext(featureCode, query string, payload 
 		Payload:        payload,
 		SubInput:       p.SubInput,
 		SubPlaceholder: p.SubPlaceholder,
+		OpenSettings:   func() { if p.cb.OnOpenSettings != nil { p.cb.OnOpenSettings() } },
 		RequestHide:    p.hide,
 		RequestExit:    p.ExitSession,
 		DetachWindow:   p.DetachActive,

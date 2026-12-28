@@ -7,6 +7,9 @@ import (
 
 	"github.com/scriptk1d/myL4uncher/internal/builtin/codec"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/colornotes"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/fileshare"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/keepass"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/nettopo"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
@@ -55,9 +58,12 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 	})
 	reg.Register(&dirOnlyProvider{dirFlag: true})
 	reg.Register(codec.NewProvider())
-	reg.Register(colornotes.NewProvider(noteStore))
+	reg.Register(colornotes.NewProvider(noteStore, cfgStore))
+	reg.Register(keepass.NewProvider(cfgStore))
+	reg.Register(fileshare.NewProvider())
+	reg.Register(nettopo.NewProvider())
 
-	// 1. Directory trigger matches a directory, not a regular file.
+	// 1. Directory trigger matches both test.dir_feature and fileshare.http, not a regular file.
 	subDir := filepath.Join(dir, "folder")
 	if err := os.Mkdir(subDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -66,36 +72,54 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 	if err := os.WriteFile(regFile, []byte("hi"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	kdbxFile := filepath.Join(dir, "vault.kdbx")
+	if err := os.WriteFile(kdbxFile, []byte("kdbx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	dirCands := reg.Search("", core.InspectFiles([]string{subDir}), 20)
-	foundDir := false
+	var foundDir, foundShare bool
 	for _, c := range dirCands {
 		if c.FeatureCode == "test.dir_feature" {
 			foundDir = true
 		}
+		if c.FeatureCode == "fileshare.http" {
+			foundShare = true
+		}
 	}
-	if !foundDir {
-		t.Fatalf("expected test.dir_feature to match directory payload")
+	if !foundDir || !foundShare {
+		t.Fatalf("expected test.dir_feature and fileshare.http to match directory payload (dir=%v share=%v)", foundDir, foundShare)
 	}
 
 	fileCands := reg.Search("", core.InspectFiles([]string{regFile}), 20)
 	for _, c := range fileCands {
-		if c.FeatureCode == "test.dir_feature" {
-			t.Fatalf("did not expect test.dir_feature (Directory=true) to match regular file")
+		if c.FeatureCode == "test.dir_feature" || c.FeatureCode == "fileshare.http" {
+			t.Fatalf("did not expect directory-only trigger to match regular file: %s", c.FeatureCode)
 		}
 	}
 
-	// 2. codec.url triggers on URL payload & SuperPanelCandidates includes it.
+	kdbxCands := reg.Search("", core.InspectFiles([]string{kdbxFile}), 20)
+	foundKP := false
+	for _, c := range kdbxCands {
+		if c.FeatureCode == "keepass.vault" {
+			foundKP = true
+		}
+	}
+	if !foundKP {
+		t.Fatalf("expected keepass.vault to match .kdbx file payload")
+	}
+
+	// 2. Unified crypto.workbench triggers on URL payload in SuperPanelCandidates.
 	urlPayload := core.InspectText("https://example.com/search?q=golang")
 	spCands := reg.SuperPanelCandidates(urlPayload, 12)
 	foundURL := false
 	for _, c := range spCands {
-		if c.FeatureCode == "codec.url" {
+		if c.FeatureCode == "crypto.workbench" {
 			foundURL = true
 		}
 	}
 	if !foundURL {
-		t.Fatalf("expected codec.url in SuperPanelCandidates for URL payload")
+		t.Fatalf("expected crypto.workbench in SuperPanelCandidates for URL payload")
 	}
 
 	// 3. color.image_info triggers on image payload.
@@ -111,17 +135,17 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 		t.Fatalf("expected color.image_info to match PayloadImage")
 	}
 
-	// 4. Secondary actions: toggle-super-panel and open-detached.
+	// 4. ModeWindow activation on crypto.json + toggle-super-panel, and open-detached on inline color.convert.
 	jsonCands := reg.Search("json", core.Payload{}, 20)
 	var jsonCand *core.Candidate
 	for i := range jsonCands {
-		if jsonCands[i].FeatureCode == "codec.json" {
+		if jsonCands[i].FeatureCode == "crypto.json" {
 			jsonCand = &jsonCands[i]
 			break
 		}
 	}
 	if jsonCand == nil {
-		t.Fatalf("expected codec.json candidate for query 'json'")
+		t.Fatalf("expected crypto.json candidate for query 'json'")
 	}
 
 	var detachedCode string
@@ -132,16 +156,18 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 		},
 	}
 
+	jsonCand.Activate(host)
+	if detachedCode != "crypto.json" {
+		t.Fatalf("expected activating ModeWindow crypto.json to call host.OpenDetached('crypto.json'), got %q", detachedCode)
+	}
+
 	var toggled bool
 	if jsonCand.SecondaryActions != nil {
 		for _, act := range jsonCand.SecondaryActions(host) {
-			if act.ID == "open-detached" {
-				act.Run()
-			}
 			if act.ID == "toggle-super-panel" {
-				before := cfgStore.Get().PinnedSuperPanel["codec.json"]
+				before := cfgStore.Get().PinnedSuperPanel["crypto.json"]
 				act.Run()
-				after := cfgStore.Get().PinnedSuperPanel["codec.json"]
+				after := cfgStore.Get().PinnedSuperPanel["crypto.json"]
 				if after == before {
 					t.Fatalf("expected toggle-super-panel to flip PinnedSuperPanel")
 				}
@@ -149,11 +175,22 @@ func TestRegistryDirectoryTriggerAndSuperPanelPinAndDetached(t *testing.T) {
 			}
 		}
 	}
-	if detachedCode != "codec.json" {
-		t.Fatalf("expected open-detached to call host.OpenDetached('codec.json'), got %q", detachedCode)
-	}
 	if !toggled {
-		t.Fatalf("expected toggle-super-panel secondary action on codec.json")
+		t.Fatalf("expected toggle-super-panel secondary action on crypto.json")
+	}
+
+	colorCands := reg.Search("color", core.Payload{}, 20)
+	for _, c := range colorCands {
+		if c.FeatureCode == "color.convert" && c.SecondaryActions != nil {
+			for _, act := range c.SecondaryActions(host) {
+				if act.ID == "open-detached" {
+					act.Run()
+				}
+			}
+		}
+	}
+	if detachedCode != "color.convert" {
+		t.Fatalf("expected open-detached on inline color.convert to call host.OpenDetached('color.convert'), got %q", detachedCode)
 	}
 }
 

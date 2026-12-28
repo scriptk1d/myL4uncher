@@ -19,12 +19,16 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/myL4uncher/internal/appicon"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/apps"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/calc"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/clipboard"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/codec"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/colornotes"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/fileshare"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/keepass"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/navigator"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/nettopo"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/platformfx"
@@ -110,7 +114,11 @@ func New() *Application {
 
 	frecency := search.NewFrecencyTracker(filepath.Join(dataDir, "frecency.json"))
 	clipStore := store.NewClipboardStore(filepath.Join(dataDir, "clipboard"), cfg.ClipboardMaxItems)
-	noteStore := store.NewNotesStore(filepath.Join(dataDir, "notes.json"))
+	notesInitPath := filepath.Join(dataDir, "notes.json")
+	if strings.TrimSpace(cfg.NotesDir) != "" {
+		notesInitPath = cfg.NotesDir
+	}
+	noteStore := store.NewNotesStore(notesInitPath)
 	registry := core.NewRegistry(cfgStore, frecency)
 
 	a := &Application{
@@ -144,7 +152,10 @@ func New() *Application {
 	registry.Register(clipboard.NewProvider(clipStore))
 	registry.Register(codec.NewProvider())
 	registry.Register(navigator.NewProvider(cfgStore))
-	registry.Register(colornotes.NewProvider(noteStore))
+	registry.Register(colornotes.NewProvider(noteStore, cfgStore))
+	registry.Register(keepass.NewProvider(cfgStore))
+	registry.Register(fileshare.NewProvider())
+	registry.Register(nettopo.NewProvider())
 
 	applyThemeMode(cfg.ThemeMode)
 	return a
@@ -157,6 +168,7 @@ func (a *Application) ApplyEarlyTheme() {
 
 // Ready is invoked inside mygo.App.WhenReady on the main thread.
 func (a *Application) Ready() {
+	appicon.BootstrapAppIcon()
 	cfg := a.cfgStore.Get()
 
 	uikit.SystemDarkSignal.Set(mygo.Theme.IsDark())
@@ -229,6 +241,7 @@ func (a *Application) Ready() {
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.panelCtrl.View),
 	})
+	appicon.ApplyWindowIcon(a.panelWin)
 	a.syncMainPanelGeometry(launcherui.PanelCompactHeight)
 	a.panelWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
@@ -358,6 +371,7 @@ func (a *Application) Ready() {
 		Page:          components.BuildWindowPageOptions(false),
 		Content:       ui.View(a.superCtrl.View),
 	})
+	appicon.ApplyWindowIcon(a.superWin)
 	a.superWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
 			e.PreventDefault()
@@ -569,24 +583,30 @@ func (a *Application) ShowMain() {
 	a.panelCtrl.FocusInput()
 }
 
-// ShowMainWithFeature summons the Main Floating Panel directly mounted to featureCode.
+// ShowMainWithFeature opens featureCode in a standalone window when ModeWindow, or mounts it inline in the Main Panel.
 func (a *Application) ShowMainWithFeature(featureCode string, payload core.Payload) {
-	if a.panelWin == nil {
-		return
-	}
 	if a.superWin != nil && a.superWin.IsVisible() {
 		a.superWin.Hide()
+	}
+	if featureCode == "settings.open" {
+		a.OpenSettings()
+		return
+	}
+	if feat, _, _, ok := a.registry.LookupFeature(featureCode); ok && feat.Mode == core.ModeWindow {
+		a.OpenFeatureDetached(featureCode, payload)
+		return
+	}
+	if a.panelWin == nil {
+		return
 	}
 	if featureCode == "clipboard.history" {
 		a.syncPendingClipboard()
 	}
 	if a.panelCtrl.MountFeature(featureCode, payload) {
-		if featureCode != "settings.open" {
-			a.positionMainPanel()
-			a.panelWin.Show()
-			a.panelWin.Focus()
-			a.panelCtrl.FocusInput()
-		}
+		a.positionMainPanel()
+		a.panelWin.Show()
+		a.panelWin.Focus()
+		a.panelCtrl.FocusInput()
 	}
 }
 
@@ -718,6 +738,8 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 	}
 	subSig := ui.NewSignal("")
 	subPh := ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
+	onTopSig := ui.NewSignal(false)
+	var toggleOnTopFn func()
 	var toastFn func(string)
 	var closeWin func()
 	sess := prov.OpenSession(core.SessionContext{
@@ -726,6 +748,13 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 		Payload:        payload,
 		SubInput:       subSig,
 		SubPlaceholder: subPh,
+		AlwaysOnTop:    onTopSig,
+		ToggleAlwaysOnTop: func() {
+			if toggleOnTopFn != nil {
+				toggleOnTopFn()
+			}
+		},
+		OpenSettings:   a.OpenSettings,
 		CopyText:       a.safeCopyText,
 		Toast: func(msg string) {
 			if toastFn != nil && msg != "" {
@@ -749,16 +778,23 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 	if sess == nil {
 		return
 	}
-	closeWin = a.openDetachedWindowWithToast(sess, subSig, subPh, func(fn func(string)) {
+	closeWin = a.openDetachedWindowFull(sess, subSig, subPh, onTopSig, &toggleOnTopFn, func(fn func(string)) {
 		toastFn = fn
 	})
 }
 
 func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signal[string], subPh *ui.Signal[string]) {
-	_ = a.openDetachedWindowWithToast(sess, subSig, subPh, nil)
+	_ = a.openDetachedWindowFull(sess, subSig, subPh, nil, nil, nil)
 }
 
-func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig *ui.Signal[string], subPh *ui.Signal[string], setToast func(func(string))) func() {
+func (a *Application) openDetachedWindowFull(
+	sess core.ToolSession,
+	subSig *ui.Signal[string],
+	subPh *ui.Signal[string],
+	onTopSig *ui.Signal[bool],
+	toggleOut *func(),
+	setToast func(func(string)),
+) func() {
 	if sess == nil {
 		return nil
 	}
@@ -766,38 +802,52 @@ func (a *Application) openDetachedWindowWithToast(sess core.ToolSession, subSig 
 		a.panelWin.Hide()
 	}
 
+	winTitle := "myL4uncher — " + sess.Title()
 	var win *mygo.Window
 	closeWin := func() {
 		if win != nil {
 			win.Close()
 		}
 	}
-	host := launcherui.NewDetachedHost(
+	host := launcherui.NewDetachedHostWithOnTop(
 		sess,
 		subSig,
 		subPh,
+		onTopSig,
 		func(onTop bool) {
 			if win != nil {
 				win.SetAlwaysOnTop(onTop)
 			}
+			platformfx.SetWaylandWindowKeepAbove(winTitle, onTop)
 		},
 		closeWin,
 	)
 	host.SetToast = setToast
+	if toggleOut != nil {
+		*toggleOut = host.ToggleAlwaysOnTop
+	}
+
+	prefW := 880
+	if sized, ok := sess.(core.SizedToolSession); ok && sized.PreferredWidth() > 0 {
+		prefW = sized.PreferredWidth()
+	}
+	detW, detH := a.clampToWorkArea(a.scaleDIP(prefW), a.scaleDIP(max(520, sess.PreferredHeight()+70)))
+	minW, minH := a.clampToWorkArea(min(detW, a.scaleDIP(540)), min(detH, a.scaleDIP(380)))
 
 	win = mygo.NewWindow(mygo.WindowOptions{
-		Title:        "myL4uncher — " + sess.Title(),
+		Title:        winTitle,
 		StateKey:     "detached:" + sess.FeatureCode(),
 		Hidden:       true,
 		Transparent:  false,
 		CornerRadius: 0,
-		Width:        a.scaleDIP(860),
-		Height:       a.scaleDIP(max(500, sess.PreferredHeight()+70)),
-		MinWidth:     520,
-		MinHeight:    360,
+		Width:        detW,
+		Height:       detH,
+		MinWidth:     minW,
+		MinHeight:    minH,
 		Page:         components.BuildWindowPageOptions(false),
 		Content:      ui.View(host.View),
 	})
+	appicon.ApplyWindowIcon(win)
 	a.detachedWins = append(a.detachedWins, win)
 	win.OnClosed(func() {
 		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *mygo.Window) bool { return w == win })
@@ -853,6 +903,7 @@ func (a *Application) OpenSettings() {
 		SetMaxClipItems:     a.clipStore.SetMaxItems,
 		SetOpenAtLogin:      mygo.App.SetOpenAtLogin,
 		OpenDataDir:         func() { _ = mygo.Shell.OpenPath(a.dataDir) },
+		SetNotesDir:         a.noteStore.SetRootDir,
 	})
 	a.appCountSig.Set(a.appsProv.Count())
 	ctrl.RefreshOpenAtLogin()
@@ -873,6 +924,7 @@ func (a *Application) OpenSettings() {
 		Page:         components.BuildWindowPageOptions(false),
 		Content:      ui.View(ctrl.View),
 	})
+	appicon.ApplyWindowIcon(a.settingsWin)
 	a.settingsWin.OnClosed(func() {
 		a.settingsWin = nil
 		a.settingsCtrl = nil
@@ -1267,11 +1319,11 @@ func (a *Application) buildTrayMenu() *mygo.Menu {
 	a.hkMu.Unlock()
 
 	zh := i18n.PeekZH()
-	labelToggle, labelSuper, labelClip, labelPad, labelJSON, labelSet, labelLogin :=
-		"Toggle myL4uncher", "Open Super Panel", "Clipboard History", "Quick Scratchpad", "JSON Workbench", "Settings…", "Start at Login"
+	labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelSet, labelLogin :=
+		"Toggle myL4uncher", "Open Super Panel", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Settings…", "Start at Login"
 	if zh {
-		labelToggle, labelSuper, labelClip, labelPad, labelJSON, labelSet, labelLogin =
-			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "随手记便签", "JSON 格式化工具", "设置中心…", "开机自动启动"
+		labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelSet, labelLogin =
+			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "设置中心…", "开机自动启动"
 	}
 
 	return mygo.NewMenu([]*mygo.MenuItem{
@@ -1280,7 +1332,10 @@ func (a *Application) buildTrayMenu() *mygo.Menu {
 		mygo.Separator(),
 		{Label: labelClip, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("clipboard.history", core.Payload{}) }},
 		{Label: labelPad, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("notes.scratchpad", core.Payload{}) }},
-		{Label: labelJSON, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("codec.json", core.Payload{}) }},
+		{Label: labelCrypto, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("crypto.workbench", core.Payload{}) }},
+		{Label: labelKP, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("keepass.vault", core.Payload{}) }},
+		{Label: labelShare, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
+		{Label: labelTopo, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("nettopo.local", core.Payload{}) }},
 		mygo.Separator(),
 		{Label: labelSet, Accelerator: "CmdOrCtrl+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.OpenSettings() }},
 		{
@@ -1374,6 +1429,11 @@ func resolveDataDir() string {
 }
 
 func buildTrayIconPNG() []byte {
+	if runtime.GOOS != "darwin" {
+		if png32 := appicon.PNG32(); len(png32) > 0 {
+			return png32
+		}
+	}
 	const sz = 32
 	img := image.NewNRGBA(image.Rect(0, 0, sz, sz))
 
