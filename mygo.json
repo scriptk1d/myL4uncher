@@ -6,6 +6,7 @@
   "publisher": "scriptk1d",
   "copyright": "Copyright (c) 2026 scriptk1d. All rights reserved.",
   "license": "MIT",
+  "main": "./cmd/myl4uncher",
   "out": "dist",
   "linux": {
     "maintainer": "scriptk1d <https://github.com/scriptk1d>",

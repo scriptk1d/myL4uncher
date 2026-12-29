@@ -1,0 +1,389 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (leave empty to auto-read AppVersion from internal/app/version.go)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Version, Vet & Unit Test Gate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve release tag & semantic version
+        id: meta
+        env:
+          GH_EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          SRC_VER="$(sed -n 's/^var AppVersion = "\(.*\)"/\1/p' internal/app/version.go | head -n1)"
+          [ -n "$SRC_VER" ] || SRC_VER="0.2.0"
+          if [ "$GH_EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_TAG="$INPUT_TAG"
+            [ -n "$RAW_TAG" ] || RAW_TAG="v${SRC_VER}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$RAW_TAG" in
+            v*) TAG="$RAW_TAG" ;;
+            *)  TAG="v$RAW_TAG" ;;
+          esac
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "Invalid semantic release tag: ${TAG}"
+            exit 1
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Building myL4uncher ${TAG} (version=${VER})"
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run core data & KDBX cryptography race detector suite (-race)
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -timeout 300s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/...
+
+      - name: Run zero-CGO multi-OS vet, headless UI tests & compile gate
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          go test -count=1 -timeout 300s ./...
+          go build -o /dev/null ./cmd/myl4uncher
+
+  build-linux:
+    name: Package Linux (${{ matrix.arch }} - deb / rpm / tar.gz)
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Linux packages via MyGo packager (linux/${{ matrix.arch }})
+        env:
+          CGO_ENABLED: "0"
+          PREP_VERSION: ${{ needs.prepare.outputs.version }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          sed -i "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" internal/app/version.go
+          go tool mygo build \
+            -platform "linux/${MATRIX_ARCH}" \
+            -version "${PREP_VERSION}" \
+            -o dist
+
+          mkdir -p release-assets
+          cp "dist/linux-${MATRIX_ARCH}"/*.deb release-assets/
+          cp "dist/linux-${MATRIX_ARCH}"/*.rpm release-assets/
+          cp "dist/linux-${MATRIX_ARCH}"/*.tar.gz release-assets/
+          cp "dist/linux-${MATRIX_ARCH}/PKGBUILD" "release-assets/PKGBUILD-linux-${MATRIX_ARCH}"
+          ls -lh release-assets/
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-flatpak:
+    name: Package Linux Flatpak Bundle (x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Flatpak, flatpak-builder, and GNOME 51 SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream desktop-file-utils
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.gnome.Platform//51 \
+            org.gnome.Sdk//51 \
+            org.freedesktop.Sdk.Extension.golang//26.08
+
+      - name: Validate Flatpak metadata and build single-file .flatpak bundle
+        env:
+          PREP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          sed -i "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" internal/app/version.go
+          desktop-file-validate packaging/flatpak/io.github.scriptk1d.myl4uncher.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.github.scriptk1d.myl4uncher.metainfo.xml
+          go run ./scripts/gen_flatpak_sources.go -out packaging/flatpak/go-modules.json
+          flatpak-builder --user --force-clean --disable-rofiles-fuse \
+            --repo=flatpak-repo \
+            flatpak-build-dir \
+            packaging/flatpak/io.github.scriptk1d.myl4uncher.local.yml
+          mkdir -p release-assets
+          flatpak build-bundle flatpak-repo \
+            "release-assets/myl4uncher-${PREP_VERSION}-linux-x86_64.flatpak" \
+            io.github.scriptk1d.myl4uncher
+          ls -lh release-assets/
+
+      - name: Upload Flatpak release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-flatpak-x86_64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-standalone-multiarch:
+    name: Standalone Zero-CGO Binaries (5 Targets on Single Warm Runner)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cross-compile all 5 standalone portable archives
+        env:
+          CGO_ENABLED: "0"
+          PREP_VERSION: ${{ needs.prepare.outputs.version }}
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p release-assets
+          for SPEC in \
+            "linux amd64 '' tar.gz ''" \
+            "linux arm64 '' tar.gz ''" \
+            "linux loong64 '' tar.gz ''" \
+            "windows amd64 .exe zip -H=windowsgui" \
+            "windows arm64 .exe zip -H=windowsgui"; do
+            read -r GOOS_T GOARCH_T EXT ARCHIVE EXTRA_LD <<< "$SPEC"
+            EXT="${EXT//\'/}"
+            EXTRA_LD="${EXTRA_LD//\'/}"
+            STAGE="stage/myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}"
+            mkdir -p "$STAGE"
+            echo "=== Building standalone ${GOOS_T}/${GOARCH_T} ==="
+            LD_FLAGS="-s -w -X github.com/scriptk1d/myL4uncher/internal/app.AppVersion=${PREP_VERSION}"
+            if [ -n "$EXTRA_LD" ]; then
+              LD_FLAGS="${LD_FLAGS} ${EXTRA_LD}"
+            fi
+            GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build \
+              -trimpath \
+              -tags mygo_noinspector \
+              -ldflags="${LD_FLAGS}" \
+              -o "${STAGE}/myl4uncher${EXT}" \
+              ./cmd/myl4uncher
+            cp LICENSE README.md "$STAGE/"
+            if [ "$ARCHIVE" = "zip" ]; then
+              (cd stage && zip -r "../release-assets/myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}-standalone.zip" "myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}")
+            else
+              tar -C stage -czf "release-assets/myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}-standalone.tar.gz" "myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}"
+            fi
+          done
+          ls -lh release-assets/
+
+      - name: Upload standalone multi-arch archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-standalone-multiarch
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Package Windows (amd64 + arm64 on Single Runner)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Windows installers & portable archives (amd64 + arm64)
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          PREP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ver = $env:PREP_VERSION
+          (Get-Content internal/app/version.go) -replace '^var AppVersion = ".*"', "var AppVersion = `"$ver`"" | Set-Content internal/app/version.go
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          foreach ($arch in @("amd64", "arm64")) {
+            Write-Host "=== Building windows/$arch ==="
+            go tool mygo build -platform "windows/$arch" -version "$ver" -o dist
+
+            $outDir = "dist/windows-$arch"
+            Get-ChildItem -Path $outDir -Filter "*setup*.exe" | ForEach-Object {
+              Copy-Item $_.FullName -Destination "release-assets/$($_.Name)"
+            }
+
+            $stageDir = "portable-stage/myl4uncher-$ver-windows-$arch"
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+            Get-ChildItem -Path $outDir | Where-Object { $_.Name -notlike "*setup*.exe" } | ForEach-Object {
+              Copy-Item $_.FullName -Destination $stageDir -Recurse -Force
+            }
+            Copy-Item LICENSE, README.md -Destination $stageDir -Force
+            Compress-Archive -Path "$stageDir/*" -DestinationPath "release-assets/myl4uncher-$ver-windows-$arch-portable.zip" -Force
+          }
+          Get-ChildItem release-assets
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-all
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Package macOS (arm64 / amd64 / universal)
+    needs: prepare
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build macOS .app bundles & .dmg disk images (arm64 / amd64 / universal)
+        env:
+          CGO_ENABLED: "0"
+          PREP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          sed -i '' "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" internal/app/version.go
+          mkdir -p release-assets
+
+          for ARCH in arm64 amd64 universal; do
+            echo "=== Building darwin/${ARCH} ==="
+            go tool mygo build \
+              -platform "darwin/${ARCH}" \
+              -version "${PREP_VERSION}" \
+              -sign "-" \
+              -skip-notarize \
+              -o dist
+
+            OUT_DIR="dist/darwin-${ARCH}"
+            for dmg in "${OUT_DIR}"/*.dmg; do
+              [ -e "$dmg" ] || continue
+              base="$(basename "$dmg")"
+              if [ "$ARCH" = "universal" ] && [[ "$base" != *universal* ]]; then
+                cp "$dmg" "release-assets/myl4uncher-${PREP_VERSION}-macos-universal.dmg"
+              else
+                cp "$dmg" "release-assets/$base"
+              fi
+            done
+
+            for app_dir in "${OUT_DIR}"/*.app; do
+              [ -d "$app_dir" ] || continue
+              ditto -c -k --sequesterRsrc --keepParent \
+                "$app_dir" \
+                "release-assets/myl4uncher-${PREP_VERSION}-macos-${ARCH}.app.zip"
+            done
+          done
+          ls -lh release-assets/
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-all
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate Checksums & Publish GitHub Release
+    needs: [prepare, build-linux, build-flatpak, build-standalone-multiarch, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: all-release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: all-release-assets
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract concise version highlights for Release body
+        env:
+          PREP_VERSION: ${{ needs.prepare.outputs.version }}
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if [ -f docs/RELEASE_HIGHLIGHTS.md ]; then
+            awk -v ver="## v${PREP_VERSION}" '
+              (index($0, ver " ") == 1 || $0 == ver) { found=1; next }
+              found && /^## v[0-9]/ { exit }
+              found && /^---[[:space:]]*$/ { next }
+              found { print }
+            ' docs/RELEASE_HIGHLIGHTS.md | sed '/./,$!d' > RELEASE_BODY.md
+          fi
+
+          if [ ! -s RELEASE_BODY.md ]; then
+            echo "- Release ${PREP_TAG} multi-platform native packages (deb, rpm, PKGBUILD, Flatpak, Windows NSIS & portable, macOS DMG & universal .app) and SHA-256 checksums." > RELEASE_BODY.md
+          fi
+          cat RELEASE_BODY.md
+
+      - name: Create or Update GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "myL4uncher ${{ needs.prepare.outputs.tag }}"
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          make_latest: ${{ !contains(needs.prepare.outputs.tag, '-') }}
+          files: all-release-assets/*
+          body_path: RELEASE_BODY.md

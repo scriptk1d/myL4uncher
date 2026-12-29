@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.scriptk1d.myl4uncher</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>myL4uncher</name>
+  <summary>Pure-Go desktop productivity launcher and developer workbench</summary>
+
+  <developer id="io.github.scriptk1d">
+    <name>scriptk1d</name>
+  </developer>
+
+  <launchable type="desktop-id">io.github.scriptk1d.myl4uncher.desktop</launchable>
+
+  <description>
+    <p>
+      myL4uncher is a pure-Go, zero-CGO native GPU desktop launcher and developer
+      efficiency suite built on MyGo and the nothing OKLab component system, with
+      zero WebView runtime dependencies.
+    </p>
+    <ul>
+      <li>Instant application, filesystem, web bang, and Mandarin Pinyin launcher with frecency ranking</li>
+      <li>83-operation Crypto and Encoding Workbench with JSON Studio, Diff Viewer, JWT Inspector, and Multi-Hash</li>
+      <li>Standard KDBX 3.1, 4.0, and 4.1 KeePass Vault Manager with Argon2id/Argon2d, keyfiles, and live TOTP</li>
+      <li>Folder-tree Markdown Notes with per-note AES-256-GCM encryption and S3/OSS cloud sync</li>
+      <li>Multi-NIC HTTP Local File Share with PIN protection and interactive Local Network Topology analyzer</li>
+    </ul>
+  </description>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#4f7cff</color>
+    <color type="primary" scheme_preference="dark">#1e2436</color>
+  </branding>
+
+  <url type="homepage">https://github.com/scriptk1d/myL4uncher</url>
+  <url type="bugtracker">https://github.com/scriptk1d/myL4uncher/issues</url>
+  <url type="vcs-browser">https://github.com/scriptk1d/myL4uncher</url>
+
+  <content_rating type="oars-1.1"/>
+
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <display_length compare="ge">768</display_length>
+  </recommends>
+
+  <releases>
+    <release version="0.2.0" date="2026-12-29">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.2.0</url>
+      <description>
+        <p>Solid opaque sharp-cornered nothing OKLab workbench, standard high-iteration KDBX compatibility, global custom menus, and cross-platform live panel positioning.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=myL4uncher
+GenericName=Desktop Productivity Launcher & Developer Workbench
+Comment=Pure-Go productivity launcher, crypto workbench, KeePass vault, HTTP file share, network topology, and encrypted Markdown notes
+Exec=myl4uncher %U
+Icon=io.github.scriptk1d.myl4uncher
+Terminal=false
+Categories=Utility;Development;System;Network;
+Keywords=launcher;search;clipboard;crypto;keepass;kdbx;notes;markdown;fileshare;network;topology;
+StartupNotify=true
+StartupWMClass=myL4uncher

@@ -1,0 +1,55 @@
+id: io.github.scriptk1d.myl4uncher
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.golang
+command: myl4uncher
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.Flatpak
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=org.kde.KWin
+
+modules:
+  - name: myl4uncher
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/golang/bin
+      env:
+        CGO_ENABLED: '0'
+        GOTOOLCHAIN: local
+        GOPROXY: file:///run/build/myl4uncher/go-mod-cache/cache/download
+        GOFLAGS: '-modcacherw'
+        GOSUMDB: 'off'
+        GOMODCACHE: /run/build/myl4uncher/go-mod-cache
+    build-commands:
+      - |
+        APP_VER="$(sed -n 's/^var AppVersion = "\(.*\)"/\1/p' internal/app/version.go | head -n1)"
+        go build -trimpath -tags mygo_noinspector \
+          -ldflags="-s -w -X github.com/scriptk1d/myL4uncher/internal/app.AppVersion=${APP_VER}" \
+          -o myl4uncher ./cmd/myl4uncher
+      - install -Dm755 myl4uncher /app/bin/myl4uncher
+      - install -Dm644 packaging/flatpak/io.github.scriptk1d.myl4uncher.desktop /app/share/applications/io.github.scriptk1d.myl4uncher.desktop
+      - install -Dm644 packaging/flatpak/io.github.scriptk1d.myl4uncher.metainfo.xml /app/share/metainfo/io.github.scriptk1d.myl4uncher.metainfo.xml
+      - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.scriptk1d.myl4uncher.svg
+      - |
+        if command -v rsvg-convert >/dev/null 2>&1; then
+          rsvg-convert -w 512 -h 512 assets/icon.svg -o io.github.scriptk1d.myl4uncher.png
+        else
+          cp assets/icon.png io.github.scriptk1d.myl4uncher.png
+        fi
+      - install -Dm644 io.github.scriptk1d.myl4uncher.png /app/share/icons/hicolor/512x512/apps/io.github.scriptk1d.myl4uncher.png
+      - install -Dm644 LICENSE /app/share/licenses/io.github.scriptk1d.myl4uncher/LICENSE
+      - chmod -R u+w /run/build/myl4uncher/go-mod-cache 2>/dev/null || true
+    sources:
+      - type: dir
+        path: ../..
+      - go-modules.json

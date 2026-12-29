@@ -1,0 +1,277 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, dev, develop, "feat/**"]
+  pull_request:
+    branches: [main, master, dev, develop, "feat/**"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Pipeline routing mode (auto, full, docs)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - full
+          - docs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+jobs:
+  classify:
+    name: Classify Change Scope
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Determine optimal CI mode (docs / full)
+        id: route
+        env:
+          GH_EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          GH_BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$GH_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_MODE" != "auto" ] && [ -n "$INPUT_MODE" ]; then
+            echo "mode=${INPUT_MODE}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$GH_EVENT_NAME" = "pull_request" ] && [ -n "$GH_BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin -- "$GH_BASE_REF" || true
+            CHANGED="$(git diff --name-only "origin/${GH_BASE_REF}...HEAD" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          else
+            CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          fi
+
+          if [ -z "$CHANGED" ]; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ALL_DOCS=true
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            if ! echo "$f" | grep -Eq '^(docs/.*|.*\.md|LICENSE.*)$'; then
+              ALL_DOCS=false
+            fi
+          done <<< "$CHANGED"
+
+          if [ "$ALL_DOCS" = "true" ]; then
+            echo "mode=docs" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
+  docs-hygiene:
+    name: Docs, Version & Code Hygiene
+    needs: classify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify version sync, YAML zero-CJK, English-only Go comments, brand hygiene & Markdown links
+        run: |
+          python3 - << 'PY'
+          import json, pathlib, re, sys
+
+          ver_src = pathlib.Path("internal/app/version.go").read_text(encoding="utf-8")
+          m = re.search(r'var\s+AppVersion\s*=\s*"([^"]+)"', ver_src)
+          if not m:
+              sys.exit("AppVersion not found in internal/app/version.go")
+          app_ver = m.group(1)
+          mygo_ver = json.loads(pathlib.Path("mygo.json").read_text(encoding="utf-8")).get("version")
+          if app_ver != mygo_ver:
+              sys.exit(f"Version mismatch: version.go={app_ver!r} mygo.json={mygo_ver!r}")
+
+          cjk_re = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+          import base64 as _b64
+          brand_re = re.compile(r"(" + _b64.b64decode("Y3liZXJjaGVmfHJlYWN0Zmxvd3xrb25zb2xlfHRlYW12aWV3ZXJ8cnVzdGRlc2t8dmlydC1tYW5hZ2VyfGFueWRlc2s=").decode("ascii") + r")", re.IGNORECASE)
+
+          yaml_hits, cjk_comment_hits, brand_hits = [], [], []
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if not p.is_file() or ".git/" in p.as_posix():
+                  continue
+              ext = p.suffix.lower()
+              if ext in {".yml", ".yaml"}:
+                  for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                      if cjk_re.search(line):
+                          yaml_hits.append(f"{p}:{idx}")
+              if ext in {".go", ".md", ".json", ".yml", ".yaml", ".xml", ".desktop"}:
+                  txt = p.read_text(encoding="utf-8", errors="replace")
+                  for idx, line in enumerate(txt.splitlines(), 1):
+                      if brand_re.search(line):
+                          brand_hits.append(f"{p}:{idx}: {line.strip()}")
+                  if ext == ".go":
+                      i, n, line_no = 0, len(txt), 1
+                      while i < n:
+                          ch = txt[i]
+                          if ch == "\n":
+                              line_no += 1; i += 1
+                          elif ch == '"':
+                              i += 1
+                              while i < n:
+                                  if txt[i] == "\\": i += 2
+                                  elif txt[i] == '"': i += 1; break
+                                  else:
+                                      if txt[i] == "\n": line_no += 1
+                                      i += 1
+                          elif ch == "`":
+                              i += 1
+                              while i < n:
+                                  if txt[i] == "\n": line_no += 1
+                                  if txt[i] == "`": i += 1; break
+                                  i += 1
+                          elif ch == "'":
+                              i += 1
+                              while i < n:
+                                  if txt[i] == "\\": i += 2
+                                  elif txt[i] == "'": i += 1; break
+                                  else: i += 1
+                          elif txt[i:i+2] == "//":
+                              end = txt.find("\n", i)
+                              if end == -1: end = n
+                              comment = txt[i:end]
+                              if cjk_re.search(comment):
+                                  cjk_comment_hits.append(f"{p}:{line_no}: {comment.strip()}")
+                              i = end
+                          elif txt[i:i+2] == "/*":
+                              end = txt.find("*/", i+2)
+                              if end == -1: end = n
+                              comment = txt[i:end+2]
+                              if cjk_re.search(comment):
+                                  cjk_comment_hits.append(f"{p}:{line_no}: {comment.strip()}")
+                              line_no += comment.count("\n"); i = end + 2
+                          else:
+                              i += 1
+
+          if yaml_hits:
+              sys.exit("Unexpected CJK characters in YAML:\n" + "\n".join(yaml_hits[:20]))
+          if cjk_comment_hits:
+              sys.exit("Unexpected CJK characters in Go comments:\n" + "\n".join(cjk_comment_hits[:20]))
+          if brand_hits:
+              sys.exit("Competitor brand references detected:\n" + "\n".join(brand_hits[:20]))
+
+          link_re = re.compile(r'!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)|<img[^>]+src="([^"]+)"')
+          md_files = [p for p in [pathlib.Path("README.md")] if p.exists()]
+          if pathlib.Path("docs").exists():
+              md_files.extend(sorted(pathlib.Path("docs").rglob("*.md")))
+
+          broken_links = []
+          for md in md_files:
+              in_fence = False
+              for idx, line in enumerate(md.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                  if line.lstrip().startswith("```"):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+                  for m_link in link_re.finditer(line):
+                      raw = m_link.group(1) or m_link.group(2)
+                      if not raw or raw.startswith(("http://", "https://", "mailto:", "#")):
+                          continue
+                      target = raw.split("#", 1)[0].split("?", 1)[0]
+                      if target and not (md.parent / target).resolve().exists():
+                          broken_links.append(f"{md}:{idx} -> {raw}")
+          if broken_links:
+              sys.exit("Broken relative docs links:\n" + "\n".join(broken_links[:20]))
+
+          print(f"Hygiene checks PASSED (version={app_ver}, md_files={len(md_files)})")
+          PY
+
+  full-pipeline-qa:
+    name: Full Vet, Race/UI Tests, Flatpak Metadata & 7-Target Cross-Build
+    needs: classify
+    if: needs.classify.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install headless CJK font & Flatpak metadata validators
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-wqy-microhei appstream desktop-file-utils
+
+      - name: Validate Flatpak desktop entry, AppStream MetaInfo, and manifests
+        run: |
+          desktop-file-validate packaging/flatpak/io.github.scriptk1d.myl4uncher.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.github.scriptk1d.myl4uncher.metainfo.xml
+          python3 - << 'PYCHECK'
+          import json, pathlib, yaml
+          for jf in ("packaging/flatpak/flathub.json", "packaging/flatpak/go-modules.json"):
+              data = json.loads(pathlib.Path(jf).read_text(encoding="utf-8"))
+              assert data, f"empty json: {jf}"
+          for yf in ("packaging/flatpak/io.github.scriptk1d.myl4uncher.yml", "packaging/flatpak/io.github.scriptk1d.myl4uncher.local.yml"):
+              doc = yaml.safe_load(pathlib.Path(yf).read_text(encoding="utf-8"))
+              assert doc.get("id") == "io.github.scriptk1d.myl4uncher", f"unexpected id in {yf}"
+              assert doc.get("command") == "myl4uncher", f"unexpected command in {yf}"
+          print("Flatpak manifests and metadata validated cleanly.")
+          PYCHECK
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run 3-OS go vet, core -race tests & headless UI test suite
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+          CGO_ENABLED=1 go test -race -count=1 -timeout 300s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/...
+          CGO_ENABLED=0 go test -count=1 -timeout 300s ./...
+
+      - name: Verify 7-target zero-CGO cross-builds & MyGo Linux package build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for TARGET in \
+            "linux amd64" \
+            "linux arm64" \
+            "linux loong64" \
+            "windows amd64" \
+            "windows arm64" \
+            "darwin arm64" \
+            "darwin amd64"; do
+            read -r GOOS_T GOARCH_T <<< "$TARGET"
+            echo "=== Cross-compiling ${GOOS_T}/${GOARCH_T} ==="
+            GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build -trimpath -tags mygo_noinspector -o /dev/null ./cmd/myl4uncher
+          done
+          go tool mygo build -platform linux/amd64 -o dist-ci
+          ls -lh dist-ci/linux-amd64/
+          rm -rf dist-ci
+
+  ci-gate:
+    name: CI Gate
+    needs: [classify, docs-hygiene, full-pipeline-qa]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate routed pipeline result
+        env:
+          ROUTED_MODE: ${{ needs.classify.outputs.mode }}
+          DOCS_RESULT: ${{ needs.docs-hygiene.result }}
+          FULL_RESULT: ${{ needs.full-pipeline-qa.result }}
+        run: |
+          echo "Routed CI mode: ${ROUTED_MODE}"
+          if [ "${DOCS_RESULT}" != "success" ]; then
+            echo "Docs/Hygiene job FAILED (${DOCS_RESULT})"
+            exit 1
+          fi
+          if [ "${ROUTED_MODE}" = "full" ] && [ "${FULL_RESULT}" != "success" ]; then
+            echo "Full QA job FAILED (${FULL_RESULT})"
+            exit 1
+          fi
+          echo "CI Gate PASSED (mode=${ROUTED_MODE})"
