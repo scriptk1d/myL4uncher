@@ -1,6 +1,7 @@
 package keepass
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -253,6 +254,8 @@ type keepassSession struct {
 	unlockedSig *ui.Signal[bool]
 	vaultRev    *ui.Signal[uint64]
 	dirtySig    *ui.Signal[bool]
+	authBusy    *ui.Signal[bool]
+	saveBusy    *ui.Signal[bool]
 
 	// Unlock and create form signals
 	panelMode    *ui.Signal[int] // 0: Open .kdbx, 1: Create new .kdbx
@@ -327,6 +330,8 @@ func newKeePassSession(prov *Provider, ctx core.SessionContext) *keepassSession 
 		unlockedSig:     ui.NewSignal(isOpen),
 		vaultRev:        ui.NewSignal[uint64](1),
 		dirtySig:        ui.NewSignal(isDirty),
+		authBusy:        ui.NewSignal(false),
+		saveBusy:        ui.NewSignal(false),
 		panelMode:       ui.NewSignal(0),
 		dbPathSig:       ui.NewSignal(initPath),
 		keyFileSig:      ui.NewSignal(initKeyFile),
@@ -481,10 +486,10 @@ func (ks *keepassSession) inspectSelectedHeader(p string) {
 		ks.headerBadge.Set("")
 		return
 	}
-	ks.headerBadge.Set(fmt.Sprintf("KDBX %s  ·  %s  ·  %s", info.FormatVersion(), info.Cipher, info.KDF))
+	ks.headerBadge.Set(fmt.Sprintf("KDBX %s  ·  %s  ·  %s", info.FormatVersion(), info.Cipher, info.KDFSummary()))
 }
 
-func (ks *keepassSession) buildCredentials() (kp.Credentials, error) {
+func (ks *keepassSession) buildCredentials(isCreate bool) (kp.Credentials, []byte, error) {
 	pw := ks.masterPass.Peek()
 	kfPath := core.ExpandUserPath(strings.TrimSpace(ks.keyFileSig.Peek()))
 	var kfData []byte
@@ -492,22 +497,28 @@ func (ks *keepassSession) buildCredentials() (kp.Credentials, error) {
 		var err error
 		kfData, err = os.ReadFile(kfPath)
 		if err != nil {
-			return kp.Credentials{}, fmt.Errorf("read keyfile: %w", err)
+			return kp.Credentials{}, nil, fmt.Errorf("read keyfile: %w", err)
 		}
 	}
 	switch {
 	case pw != "" && len(kfData) > 0:
-		return kp.NewCompositeCredentials(pw, kfData), nil
+		return kp.NewCompositeCredentials(pw, kfData), kfData, nil
 	case len(kfData) > 0:
-		return kp.NewKeyFileCredentials(kfData), nil
+		return kp.NewKeyFileCredentials(kfData), kfData, nil
 	case pw != "":
-		return kp.NewPasswordCredentials(pw), nil
+		return kp.NewPasswordCredentials(pw), nil, nil
+	case !isCreate:
+		// Standard KeePass / KeePassXC vaults allow an empty master password (`""`).
+		return kp.NewPasswordCredentials(""), nil, nil
 	default:
-		return kp.Credentials{}, errors.New(i18n.T("请输入主密码或选择密钥文件", "Enter master password or select a key file"))
+		return kp.Credentials{}, nil, errors.New(i18n.T("新建密码库请输入主密码或选择密钥文件", "Enter master password or select a key file"))
 	}
 }
 
 func (ks *keepassSession) unlockOrCreateVault() {
+	if ks.authBusy.Peek() {
+		return
+	}
 	dbPath := core.ExpandUserPath(strings.TrimSpace(ks.dbPathSig.Peek()))
 	if dbPath == "" {
 		ks.authErrSig.Set(i18n.T("请选择或输入 .kdbx 文件路径", "Please select or enter a .kdbx file path"))
@@ -517,60 +528,94 @@ func (ks *keepassSession) unlockOrCreateVault() {
 		dbPath += ".kdbx"
 		ks.dbPathSig.Set(dbPath)
 	}
-	creds, err := ks.buildCredentials()
+	isCreate := ks.panelMode.Peek() == 1
+	creds, kfData, err := ks.buildCredentials(isCreate)
 	if err != nil {
 		ks.authErrSig.Set(err.Error())
 		return
 	}
+	pwWasEmpty := ks.masterPass.Peek() == ""
 
-	if ks.panelMode.Peek() == 1 {
+	ks.authErrSig.Set("")
+	ks.authBusy.Set(true)
+
+	if isCreate {
 		name := strings.TrimSpace(ks.newDBName.Peek())
 		if name == "" {
 			name = "MyVault"
 		}
-		db := kp.NewDatabase(name)
-		db.Generator = "myL4uncher"
-		db.EnsureGroupPath("General")
-		db.EnsureGroupPath("Servers")
+		kdfChoice := kp.KDFType(ks.newKDF.Peek())
+		cipherChoice := kp.CipherType(ks.newCipher.Peek())
 
-		opts := kp.DefaultSaveOptions()
-		opts.KDF = kp.KDFType(ks.newKDF.Peek())
-		opts.Cipher = kp.CipherType(ks.newCipher.Peek())
+		go func() {
+			db := kp.NewDatabase(name)
+			db.Generator = "myL4uncher"
+			db.EnsureGroupPath("General")
+			db.EnsureGroupPath("Servers")
 
-		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-			ks.authErrSig.Set(err.Error())
+			opts := kp.DefaultSaveOptions()
+			opts.KDF = kdfChoice
+			opts.Cipher = cipherChoice
+
+			if mkErr := os.MkdirAll(filepath.Dir(dbPath), 0o755); mkErr != nil {
+				ks.postUI(func() {
+					ks.authBusy.Set(false)
+					ks.authErrSig.Set(mkErr.Error())
+				})
+				return
+			}
+			if sErr := kp.SaveFile(dbPath, db, creds, opts); sErr != nil {
+				ks.postUI(func() {
+					ks.authBusy.Set(false)
+					ks.authErrSig.Set(sErr.Error())
+				})
+				return
+			}
+			ks.postUI(func() {
+				ks.authBusy.Set(false)
+				ks.mountDatabase(dbPath, db, creds, opts)
+				ks.toast(i18n.T("已创建并解锁密码库: ", "Created & unlocked vault: ") + filepath.Base(dbPath))
+			})
+		}()
+		return
+	}
+
+	go func() {
+		rawBytes, readErr := os.ReadFile(dbPath)
+		if readErr != nil {
+			ks.postUI(func() {
+				ks.authBusy.Set(false)
+				ks.authErrSig.Set(readErr.Error())
+			})
 			return
 		}
-		if err := kp.SaveFile(dbPath, db, creds, opts); err != nil {
-			ks.authErrSig.Set(err.Error())
+
+		usedCreds := creds
+		db, openErr := kp.Open(bytes.NewReader(rawBytes), usedCreds)
+		// KeePass 2.x allows checking both "Master password" (left empty) and "Key file".
+		// When password input is empty and a keyfile was provided, retry composite ("", kfData).
+		if openErr != nil && pwWasEmpty && len(kfData) > 0 {
+			compCreds := kp.NewCompositeCredentials("", kfData)
+			if db2, err2 := kp.Open(bytes.NewReader(rawBytes), compCreds); err2 == nil {
+				db = db2
+				usedCreds = compCreds
+				openErr = nil
+			}
+		}
+		if openErr != nil {
+			ks.postUI(func() {
+				ks.authBusy.Set(false)
+				ks.authErrSig.Set(i18n.T("解锁失败：主密码/密钥文件错误或文件损坏 (", "Unlock failed: ") + openErr.Error() + ")")
+			})
 			return
 		}
-		ks.mountDatabase(dbPath, db, creds, opts)
-		ks.toast(i18n.T("已创建并解锁密码库: ", "Created & unlocked vault: ") + filepath.Base(dbPath))
-		return
-	}
-
-	f, err := os.Open(dbPath)
-	if err != nil {
-		ks.authErrSig.Set(err.Error())
-		return
-	}
-	defer f.Close()
-
-	db, err := kp.Open(f, creds)
-	if err != nil {
-		ks.authErrSig.Set(i18n.T("解锁失败：主密码/密钥文件错误或文件损坏 (", "Unlock failed: ") + err.Error() + ")")
-		return
-	}
-	opts := kp.DefaultSaveOptions()
-	if db.Header.Cipher == kp.CipherChaCha20 || db.Header.Cipher == kp.CipherTwofish || db.Header.Cipher == kp.CipherAES256 {
-		opts.Cipher = db.Header.Cipher
-	}
-	if db.Header.KDF == kp.KDFArgon2id || db.Header.KDF == kp.KDFArgon2d || db.Header.KDF == kp.KDFAES {
-		opts.KDF = db.Header.KDF
-	}
-	ks.mountDatabase(dbPath, db, creds, opts)
-	ks.toast(i18n.T("已解锁密码库: ", "Unlocked KeePass vault: ") + filepath.Base(dbPath))
+		opts := kp.SaveOptionsFromHeader(db.Header)
+		ks.postUI(func() {
+			ks.authBusy.Set(false)
+			ks.mountDatabase(dbPath, db, usedCreds, opts)
+			ks.toast(i18n.T("已解锁密码库: ", "Unlocked KeePass vault: ") + filepath.Base(dbPath))
+		})
+	}()
 }
 
 func (ks *keepassSession) mountDatabase(dbPath string, db *kp.Database, creds kp.Credentials, opts kp.SaveOptions) {
@@ -600,25 +645,83 @@ func (ks *keepassSession) mountDatabase(dbPath string, db *kp.Database, creds kp
 	ks.selectFirstAvailableEntry()
 }
 
+func ensureNonZeroVaultUUIDs(g *kp.Group) {
+	if g == nil {
+		return
+	}
+	if g.UUID.IsZero() {
+		g.UUID = kp.NewUUID()
+	}
+	for _, e := range g.Entries {
+		if e.UUID.IsZero() {
+			e.UUID = kp.NewUUID()
+		}
+		for i := range e.History {
+			if e.History[i].UUID.IsZero() {
+				e.History[i].UUID = kp.NewUUID()
+			}
+		}
+	}
+	for _, sub := range g.Groups {
+		ensureNonZeroVaultUUIDs(sub)
+	}
+}
+
 func (ks *keepassSession) saveDatabaseToDisk() {
+	if ks.saveBusy.Peek() {
+		return
+	}
 	ks.prov.mu.Lock()
 	v := ks.prov.vault
 	if v == nil || v.db == nil {
 		ks.prov.mu.Unlock()
 		return
 	}
-	err := kp.SaveFile(v.path, v.db, v.creds, v.saveOpts)
-	if err == nil {
-		v.dirty = false
-	}
+	ensureNonZeroVaultUUIDs(v.db.Root)
+	targetPath := v.path
+	targetCreds := v.creds
+	targetOpts := v.saveOpts
 	ks.prov.mu.Unlock()
 
-	if err != nil {
-		ks.toast(i18n.T("保存失败: ", "Save failed: ") + err.Error())
-		return
-	}
-	ks.dirtySig.Set(false)
-	ks.toast(i18n.T("已加密保存至 ", "Encrypted & saved to ") + filepath.Base(v.path))
+	ks.saveBusy.Set(true)
+	go func() {
+		var buf bytes.Buffer
+		ks.prov.mu.RLock()
+		var err error
+		if ks.prov.vault != nil && ks.prov.vault.db != nil {
+			err = kp.Save(&buf, ks.prov.vault.db, targetCreds, targetOpts)
+		} else {
+			err = errors.New("vault locked before save completed")
+		}
+		ks.prov.mu.RUnlock()
+
+		if err == nil {
+			tmp := targetPath + ".tmp"
+			if wErr := os.WriteFile(tmp, buf.Bytes(), 0o600); wErr != nil {
+				err = wErr
+			} else {
+				err = os.Rename(tmp, targetPath)
+			}
+		}
+
+		if err == nil {
+			ks.prov.mu.Lock()
+			if ks.prov.vault != nil {
+				ks.prov.vault.dirty = false
+			}
+			ks.prov.mu.Unlock()
+		}
+
+		ks.postUI(func() {
+			ks.saveBusy.Set(false)
+			if err != nil {
+				ks.toast(i18n.T("保存失败: ", "Save failed: ") + err.Error())
+				return
+			}
+			ks.dirtySig.Set(false)
+			ks.toast(i18n.T("已加密保存至 ", "Encrypted & saved to ") + filepath.Base(targetPath))
+		})
+	}()
 }
 
 func (ks *keepassSession) lockVault() {
@@ -731,6 +834,9 @@ func (ks *keepassSession) createNewEntry() {
 }
 
 func (ks *keepassSession) createNewEntryInGroup(grpPath string) {
+	if ks.saveBusy.Peek() {
+		return
+	}
 	var newID string
 	genLen := ks.passGenLen.Peek()
 	if genLen <= 0 {
@@ -760,6 +866,9 @@ func (ks *keepassSession) createNewEntryInGroup(grpPath string) {
 }
 
 func (ks *keepassSession) createNewGroupConfirm() {
+	if ks.saveBusy.Peek() {
+		return
+	}
 	name := strings.TrimSpace(ks.newGroupDraft.Peek())
 	if name == "" {
 		return
@@ -788,6 +897,9 @@ func (ks *keepassSession) createNewGroupConfirm() {
 }
 
 func (ks *keepassSession) deleteEmptyGroup(groupPath string) {
+	if ks.saveBusy.Peek() {
+		return
+	}
 	clean := strings.Trim(groupPath, "/")
 	if clean == "" || clean == "__all__" {
 		return
@@ -841,6 +953,9 @@ func removeEmptySubgroup(parent *kp.Group, prefix, target string) (bool, string)
 }
 
 func (ks *keepassSession) commitActiveEntryEdits() {
+	if ks.saveBusy.Peek() {
+		return
+	}
 	id, err := kp.ParseUUID(ks.selEntryID.Peek())
 	if err != nil {
 		return
@@ -891,6 +1006,9 @@ func (ks *keepassSession) commitActiveEntryEdits() {
 }
 
 func (ks *keepassSession) deleteEntryByUUID(uuidStr string) {
+	if ks.saveBusy.Peek() {
+		return
+	}
 	id, err := kp.ParseUUID(uuidStr)
 	if err != nil {
 		return
@@ -1049,7 +1167,7 @@ func (ks *keepassSession) renderAuthScreen() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 					ui.Text(i18n.TFunc("密码库路径 (.kdbx)", "Database File (.kdbx)")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
 					ui.Text(func() string { return ks.headerBadge.Get() }).
-						Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
+						Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.SingleLine(true))
 				})
 				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
 					ui.TextInput(ks.dbPathSig).
@@ -1117,7 +1235,7 @@ func (ks *keepassSession) renderAuthScreen() {
 					ui.Dynamic(func() {
 						show := ks.showAuthPass.Get()
 						inp := ui.TextInput(ks.masterPass).
-							Placeholder(i18n.TFunc("输入密码库主密码…", "Enter master password…")).
+							Placeholder(i18n.TFunc("输入密码库主密码（无密码库可直接解锁）…", "Enter master password (leave empty for passwordless vault)…")).
 							OnSubmit(ks.unlockOrCreateVault)
 						if !show {
 							inp.Password(true)
@@ -1164,12 +1282,21 @@ func (ks *keepassSession) renderAuthScreen() {
 			})
 
 			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
-				uikit.PrimaryButton(func() string {
-					if ks.panelMode.Get() == 1 {
-						return i18n.T("创建并解锁密码库", "Create & Unlock Vault")
+				ui.Dynamic(func() {
+					busy := ks.authBusy.Get()
+					mode := ks.panelMode.Get()
+					lbl := i18n.T("解锁密码库", "Unlock Vault")
+					if mode == 1 {
+						lbl = i18n.T("创建并解锁密码库", "Create & Unlock Vault")
 					}
-					return i18n.T("解锁密码库", "Unlock Vault")
-				}, ks.unlockOrCreateVault)
+					if busy {
+						lbl = i18n.T("正在派生密钥并解锁…", "Deriving KDF & Unlocking…")
+						if mode == 1 {
+							lbl = i18n.T("正在加密创建密码库…", "Encrypting & Creating…")
+						}
+					}
+					uikit.PrimaryButton(lbl, ks.unlockOrCreateVault).Disabled(busy)
+				})
 			})
 		})
 	})
@@ -1209,7 +1336,10 @@ func (ks *keepassSession) renderVaultWorkspace() {
 			ui.Spacer()
 
 			ui.Dynamic(func() {
-				if ks.dirtySig.Get() {
+				saving := ks.saveBusy.Get()
+				if saving {
+					uikit.SecondaryButtonSM(i18n.TFunc("正在保存…", "Saving…"), nil).Disabled(true)
+				} else if ks.dirtySig.Get() {
 					uikit.PrimaryButtonSM(i18n.TFunc("保存更改*", "Save Vault*"), ks.saveDatabaseToDisk)
 				} else {
 					uikit.SecondaryButtonSM(i18n.TFunc("已加密保存", "Saved"), ks.saveDatabaseToDisk)
@@ -1328,8 +1458,7 @@ func (ks *keepassSession) renderGroupRow(groupPath, label string, depth, count i
 		})
 
 	btn.ContextMenu(func(m *ui.Menu) {
-		m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
-		m.ItemStyle(s.Radius(0))
+		uikit.StyleMenu(m)
 		targetGrp := gpCopy
 		if targetGrp == "__all__" {
 			targetGrp = ""
@@ -1461,8 +1590,7 @@ func (ks *keepassSession) renderEntryListColumn() {
 						})
 
 					btn.ContextMenu(func(m *ui.Menu) {
-						m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
-						m.ItemStyle(s.Radius(0))
+						uikit.StyleMenu(m)
 						m.Item(i18n.T("复制密码", "Copy Password")).Disabled(rCopy.pass == "").OnClick(func() {
 							ks.copySecret(i18n.T("密码", "password"), rCopy.pass)
 						})
@@ -1682,7 +1810,10 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 
 				// Bottom Action Row with 2-step delete confirmation & UpdatedAt metadata
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill), s.Wrap(true)).Children(func() {
-					uikit.PrimaryButton(i18n.TFunc("保存条目并写入密码库", "Save Entry to Vault"), ks.commitActiveEntryEdits)
+					ui.Dynamic(func() {
+						saving := ks.saveBusy.Get()
+						uikit.PrimaryButton(i18n.TFunc("保存条目并写入密码库", "Save Entry to Vault"), ks.commitActiveEntryEdits).Disabled(saving)
+					})
 
 					ui.Dynamic(func() {
 						if !ks.confirmDelEntry.Get() {

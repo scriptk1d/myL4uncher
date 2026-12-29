@@ -158,6 +158,16 @@ func readHeader(r io.Reader) (*rawHeader, error) {
 		switch fieldID[0] {
 		case hdrEnd:
 			rh.rawBytes = rawBuf.Bytes()
+			if rh.info.MajorVersion == kdbxMajor3 {
+				rh.info.KDFID = KDFUUIDAES
+				rh.info.KDF = KDFAES
+				rh.info.InnerStreamID = rh.innerStreamID
+				rh.info.KDFParams = VariantDictionary{
+					"$UUID": KDFUUIDAES[:],
+					"S":     append([]byte(nil), rh.transformSeed...),
+					"R":     rh.transformRounds,
+				}
+			}
 			return rh, nil
 		case hdrCipherID:
 			if len(data) != 16 {
@@ -202,6 +212,7 @@ func readHeader(r io.Reader) (*rawHeader, error) {
 			}
 		case hdrPublicCustomData:
 			rh.publicCustomData = data
+			rh.info.PublicCustomData = append([]byte(nil), data...)
 		}
 	}
 }
@@ -211,10 +222,6 @@ func InspectHeader(r io.Reader) (HeaderInfo, error) {
 	rh, err := readHeader(r)
 	if err != nil {
 		return HeaderInfo{}, err
-	}
-	if rh.info.MajorVersion == kdbxMajor3 {
-		rh.info.KDFID = KDFUUIDAES
-		rh.info.KDF = KDFAES
 	}
 	return rh.info, nil
 }
@@ -317,6 +324,7 @@ func openKDBX4(r io.Reader, rh *rawHeader, compKey [32]byte) (*Database, error) 
 		return nil, err
 	}
 	defer clear(streamKey)
+	rh.info.InnerStreamID = streamID
 	innerStream, err := newInnerStreamCipher(streamID, streamKey)
 	if err != nil {
 		return nil, err
@@ -373,9 +381,6 @@ func parseInnerHeader(payload []byte) (streamID uint32, streamKey []byte, bins [
 }
 
 func openKDBX3(r io.Reader, rh *rawHeader, compKey [32]byte) (*Database, error) {
-	rh.info.KDFID = KDFUUIDAES
-	rh.info.KDF = KDFAES
-
 	transformed, err := deriveAESKDF(compKey, rh.transformSeed, rh.transformRounds)
 	if err != nil {
 		return nil, err
@@ -442,6 +447,9 @@ func Save(w io.Writer, db *Database, creds Credentials, opts SaveOptions) error 
 	if opts.Argon2Parallel == 0 {
 		opts.Argon2Parallel = 2
 	}
+	if opts.Argon2Version != argon2Version10 && opts.Argon2Version != argon2Version13 {
+		opts.Argon2Version = argon2Version13
+	}
 	if opts.AESRounds == 0 {
 		opts.AESRounds = 60000
 	}
@@ -471,26 +479,28 @@ func Save(w io.Writer, db *Database, creds Credentials, opts SaveOptions) error 
 	var kdfParams VariantDictionary
 	var kdfOrder []string
 	switch opts.KDF {
-	case KDFArgon2d:
+	case KDFArgon2d, KDFArgon2id:
+		kdfUUID := KDFUUIDArgon2id
+		if opts.KDF == KDFArgon2d {
+			kdfUUID = KDFUUIDArgon2d
+		}
 		kdfParams = VariantDictionary{
-			"$UUID": KDFUUIDArgon2d[:],
+			"$UUID": kdfUUID[:],
 			"S":     kdfSalt,
 			"P":     opts.Argon2Parallel,
 			"M":     opts.Argon2Memory,
 			"I":     opts.Argon2Iters,
-			"V":     argon2Version13,
+			"V":     opts.Argon2Version,
 		}
 		kdfOrder = []string{"$UUID", "S", "P", "M", "I", "V"}
-	case KDFArgon2id:
-		kdfParams = VariantDictionary{
-			"$UUID": KDFUUIDArgon2id[:],
-			"S":     kdfSalt,
-			"P":     opts.Argon2Parallel,
-			"M":     opts.Argon2Memory,
-			"I":     opts.Argon2Iters,
-			"V":     argon2Version13,
+		if len(opts.Argon2Secret) > 0 {
+			kdfParams["K"] = append([]byte(nil), opts.Argon2Secret...)
+			kdfOrder = append(kdfOrder, "K")
 		}
-		kdfOrder = []string{"$UUID", "S", "P", "M", "I", "V"}
+		if len(opts.Argon2AAD) > 0 {
+			kdfParams["A"] = append([]byte(nil), opts.Argon2AAD...)
+			kdfOrder = append(kdfOrder, "A")
+		}
 	case KDFAES:
 		kdfParams = VariantDictionary{
 			"$UUID": KDFUUIDAES[:],
@@ -529,6 +539,9 @@ func Save(w io.Writer, db *Database, creds Credentials, opts SaveOptions) error 
 	writeHdr4(hdrMasterSeed, masterSeed)
 	writeHdr4(hdrEncryptionIV, encIV)
 	writeHdr4(hdrKdfParameters, kdfBytes)
+	if len(opts.PublicCustomData) > 0 {
+		writeHdr4(hdrPublicCustomData, opts.PublicCustomData)
+	}
 	writeHdr4(hdrEnd, []byte("\r\n\r\n"))
 
 	rawHdr := hdrBuf.Bytes()

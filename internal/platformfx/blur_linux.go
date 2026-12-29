@@ -4,10 +4,12 @@ package platformfx
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -214,10 +216,14 @@ func installLinuxGTKStderrWarningFilter() {
 	}()
 }
 
-func ensureUserDesktopEntry() {
-	if os.Getenv("GIO_LAUNCHED_DESKTOP_FILE") != "" {
+func writeDesktopFileIfChanged(path string, content []byte) {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, content) {
 		return
 	}
+	_ = os.WriteFile(path, content, 0o644)
+}
+
+func ensureUserDesktopEntry() {
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
 		return
@@ -239,22 +245,33 @@ func ensureUserDesktopEntry() {
 		dataHome = filepath.Join(home, ".local", "share")
 	}
 	appsDir := filepath.Join(dataHome, "applications")
-	desktopPath := filepath.Join(appsDir, base+".desktop")
-	if _, err := os.Stat(desktopPath); err == nil {
-		return
-	}
 	if err := os.MkdirAll(appsDir, 0o755); err != nil {
 		return
 	}
-	content := fmt.Sprintf(`[Desktop Entry]
+
+	buildEntry := func(wmClass string) []byte {
+		return []byte(fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Name=myL4uncher
 Comment=Pure-Go Cross-Platform Productivity Launcher
-Exec=%q
+Exec=%q --toggle
 StartupWMClass=%s
 Terminal=false
 NoDisplay=true
 Categories=Utility;
-`, exe, base)
-	_ = os.WriteFile(desktopPath, []byte(content), 0o644)
+`, exe, wmClass))
+	}
+
+	// Maintain a canonical myL4uncher.desktop entry so Wayland xdg-desktop-portal
+	// GlobalShortcuts keeps a stable session token across binary renames or updates.
+	canonicalPath := filepath.Join(appsDir, "myL4uncher.desktop")
+	writeDesktopFileIfChanged(canonicalPath, buildEntry(base))
+	if base != "myL4uncher" {
+		writeDesktopFileIfChanged(filepath.Join(appsDir, base+".desktop"), buildEntry(base))
+	}
+
+	if os.Getenv("GIO_LAUNCHED_DESKTOP_FILE") == "" {
+		_ = os.Setenv("GIO_LAUNCHED_DESKTOP_FILE", canonicalPath)
+		_ = os.Setenv("GIO_LAUNCHED_DESKTOP_FILE_PID", strconv.Itoa(os.Getpid()))
+	}
 }

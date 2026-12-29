@@ -1,0 +1,346 @@
+package ui
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/myL4uncher/internal/core"
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
+	"github.com/scriptk1d/myL4uncher/internal/store"
+	kp "github.com/scriptk1d/myL4uncher/pkg/keepass"
+)
+
+func TestStandardHighIterKDBXUnlockRoundTripAndCustomMenu(t *testing.T) {
+	_, _, reg := buildTestRegistry(t)
+	i18n.Set("en-US")
+
+	// Build a standard external-style KDBX 4.1 vault with high Argon2id iterations (I = 180).
+	vaultPath := filepath.Join(t.TempDir(), "standard_external.kdbx")
+	seedDB := kp.NewDatabase("External Production Vault")
+	ent := kp.NewEntry("Prod SSH Gateway")
+	ent.SetField("UserName", "ops-admin", false)
+	ent.SetField("Password", "S3cr3t#Vault!2026", true)
+	ent.SetField("URL", "ssh://10.0.0.5", false)
+	ent.CustomData = map[string]string{"ext_plugin_flag": "preserve-me"}
+	seedDB.Root.Entries = append(seedDB.Root.Entries, ent)
+
+	creds := kp.NewPasswordCredentials("ExtMaster#99")
+	saveOpts := kp.SaveOptions{
+		MinorVersion:   1,
+		KDF:            kp.KDFArgon2id,
+		Cipher:         kp.CipherChaCha20,
+		Compression:    true,
+		Argon2Iters:    180,
+		Argon2Memory:   4 * 1024 * 1024,
+		Argon2Parallel: 2,
+	}
+	var buf bytes.Buffer
+	if err := kp.Save(&buf, seedDB, creds, saveOpts); err != nil {
+		t.Fatalf("kp.Save failed: %v", err)
+	}
+	rawBytes := buf.Bytes()
+	if err := os.WriteFile(vaultPath, rawBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	_, _, prov, ok := reg.LookupFeature("keepass.vault")
+	if !ok {
+		t.Fatal("keepass.vault provider missing")
+	}
+	subSig := ui.NewSignal("")
+	subPh := ui.NewSignal("")
+	onTop := ui.NewSignal(false)
+	sess := prov.OpenSession(core.SessionContext{
+		FeatureCode:       "keepass.vault",
+		Payload:           core.Payload{Files: []string{vaultPath}},
+		SubInput:          subSig,
+		SubPlaceholder:    subPh,
+		AlwaysOnTop:       onTop,
+		ToggleAlwaysOnTop: func() { onTop.Set(!onTop.Peek()) },
+		Toast:             func(string) {},
+		CopyText:          func(string) {},
+	})
+	defer sess.Close()
+
+	host := NewDetachedHostWithOnTop(sess, subSig, subPh, onTop, nil, nil)
+	dt := ui.NewTester(host.View, 1280, 760)
+	dt.SetSystemMenus(true)
+	defer dt.Close()
+	dt.Advance(0)
+
+	if err := dt.Click("Master Password"); err != nil {
+		t.Fatalf("focus Master Password: %v", err)
+	}
+	dt.Type("ExtMaster#99")
+	if err := dt.Click("Unlock Vault"); err != nil {
+		t.Fatalf("click Unlock Vault: %v", err)
+	}
+
+	waitForTesterText(t, dt, "Prod SSH Gateway", 6*time.Second)
+	assertZeroUntracked(t, "keepass:high-iter-unlocked", dt)
+
+	// Right-click entry row: MUST open in-window custom PopoverMenu, NEVER native OS system menu.
+	if err := dt.RightClick("Prod SSH Gateway"); err != nil {
+		t.Fatalf("RightClick entry failed: %v", err)
+	}
+	dt.Advance(0)
+	if dt.SystemMenu() != nil {
+		t.Fatalf("expected custom in-window PopoverMenu on KeePass entry right-click, got native SystemMenu")
+	}
+	if len(dt.Menu()) == 0 {
+		t.Fatalf("expected non-empty custom PopoverMenu items on KeePass entry right-click")
+	}
+	dt.CloseMenu()
+	dt.Advance(0)
+
+	// Create a second entry and save to verify original KDBX 4.1 + I=180 + ChaCha20 parameters are preserved.
+	if err := dt.Click("+ New Entry"); err != nil {
+		t.Fatalf("click + New Entry: %v", err)
+	}
+	dt.Advance(0)
+	if err := dt.Click("Save (.kdbx)"); err != nil {
+		t.Fatalf("click Save (.kdbx): %v", err)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		dt.Advance(0)
+		savedRaw, rErr := os.ReadFile(vaultPath)
+		if rErr == nil && !bytes.Equal(savedRaw, rawBytes) {
+			reopened, oErr := kp.Open(bytes.NewReader(savedRaw), creds)
+			if oErr == nil && len(reopened.Root.Entries) == 2 {
+				if reopened.Header.FormatVersion() != "4.1" {
+					t.Fatalf("expected KDBX 4.1 preserved on save, got %s", reopened.Header.FormatVersion())
+				}
+				if !strings.Contains(reopened.Header.KDFSummary(), "I=180") {
+					t.Fatalf("expected Argon2 I=180 preserved on save, got %s", reopened.Header.KDFSummary())
+				}
+				if reopened.Header.Cipher != kp.CipherChaCha20 {
+					t.Fatalf("expected ChaCha20 cipher preserved on save, got %v", reopened.Header.Cipher)
+				}
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for async KDBX save round-trip")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+	i18n.Set("en-US")
+
+	// 1. Main Omni-Bar: collapsed TextInput right-click expands panel height and renders custom PopoverMenu.
+	var lastHeight int
+	panel := NewPanelController(reg, PanelCallbacks{
+		OnResizeHeight: func(h int) { lastHeight = h },
+	})
+	panel.FixedCanvas = true
+	tt := ui.NewTester(panel.View, PanelWidth, PanelCanvasHeight)
+	tt.SetSystemMenus(true)
+	defer tt.Close()
+
+	panel.PrepareSummon(core.Payload{})
+	tt.Advance(0)
+	if lastHeight != PanelCompactHeight {
+		t.Fatalf("expected initial compact height %d, got %d", PanelCompactHeight, lastHeight)
+	}
+
+	if err := tt.RightClick("Search apps and tools"); err != nil {
+		t.Fatalf("RightClick Omni-Bar TextInput failed: %v", err)
+	}
+	tt.Advance(0)
+	if tt.SystemMenu() != nil {
+		t.Fatalf("Omni-Bar TextInput opened native SystemMenu instead of custom PopoverMenu")
+	}
+	if len(tt.Menu()) == 0 {
+		t.Fatalf("expected custom edit menu items on Omni-Bar TextInput right-click")
+	}
+	if lastHeight < 260 {
+		t.Fatalf("expected collapsed Omni-Bar to expand height >= 260 while custom PopoverMenu is open, got %d", lastHeight)
+	}
+	tt.CloseMenu()
+	tt.Advance(0)
+	if lastHeight != PanelCompactHeight {
+		t.Fatalf("expected Omni-Bar height to return to %d after closing custom PopoverMenu, got %d", PanelCompactHeight, lastHeight)
+	}
+
+	// Candidate row right-click -> custom PopoverMenu.
+	panel.Query.Set("json")
+	tt.Advance(0)
+	if err := tt.RightClick("Crypto Workbench · JSON Formatter & Query"); err != nil {
+		t.Fatalf("RightClick candidate row failed: %v", err)
+	}
+	tt.Advance(0)
+	if tt.SystemMenu() != nil || len(tt.Menu()) == 0 {
+		t.Fatalf("expected custom PopoverMenu on candidate row right-click, system=%v items=%v", tt.SystemMenu(), tt.Menu())
+	}
+	tt.CloseMenu()
+	tt.Advance(0)
+
+	// 2. Super Panel right-click -> custom PopoverMenu.
+	sp := NewSuperPanelController(reg, nil, nil, nil)
+	sp.LoadContext(core.InspectText(`{"hello":1}`))
+	spTT := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
+	spTT.SetSystemMenus(true)
+	defer spTT.Close()
+	spTT.Advance(0)
+	if err := spTT.RightClick("Crypto Workbench · JSON Formatter & Query"); err != nil {
+		t.Fatalf("RightClick Super Panel row failed: %v", err)
+	}
+	spTT.Advance(0)
+	if spTT.SystemMenu() != nil || len(spTT.Menu()) == 0 {
+		t.Fatalf("expected custom PopoverMenu on Super Panel right-click, system=%v items=%v", spTT.SystemMenu(), spTT.Menu())
+	}
+	spTT.CloseMenu()
+
+	// 3. Settings window TextInput right-click -> custom PopoverMenu.
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{})
+	setTT := ui.NewTester(sc.View, 960, 760)
+	setTT.SetSystemMenus(true)
+	defer setTT.Close()
+	if err := setTT.Click("Web Search Bangs"); err != nil {
+		t.Fatalf("Click Web Search Bangs: %v", err)
+	}
+	setTT.Advance(0)
+	if err := setTT.RightClick("Bang prefix"); err != nil {
+		t.Fatalf("RightClick Settings TextInput failed: %v", err)
+	}
+	setTT.Advance(0)
+	if setTT.SystemMenu() != nil || len(setTT.Menu()) == 0 {
+		t.Fatalf("expected custom PopoverMenu on Settings TextInput right-click, system=%v items=%v", setTT.SystemMenu(), setTT.Menu())
+	}
+	setTT.CloseMenu()
+
+	// 4. Detached Crypto Workbench code editor (`editor.View`) right-click -> custom PopoverMenu.
+	_, _, prov, ok := reg.LookupFeature("crypto.workbench")
+	if !ok {
+		t.Fatal("crypto.workbench missing")
+	}
+	sess := prov.OpenSession(core.SessionContext{
+		FeatureCode:    "crypto.workbench",
+		Payload:        core.InspectText("hello custom menu"),
+		SubInput:       ui.NewSignal(""),
+		SubPlaceholder: ui.NewSignal(""),
+	})
+	defer sess.Close()
+	host := NewDetachedHost(sess, nil, nil, nil, nil)
+	edTT := ui.NewTester(host.View, 1240, 760)
+	edTT.SetSystemMenus(true)
+	defer edTT.Close()
+	edTT.Advance(0)
+	if err := edTT.RightClick("Pipeline raw input"); err != nil {
+		t.Fatalf("RightClick Crypto Workbench editor.View failed: %v", err)
+	}
+	edTT.Advance(0)
+	if edTT.SystemMenu() != nil || len(edTT.Menu()) == 0 {
+		t.Fatalf("expected custom PopoverMenu on editor.View right-click, system=%v items=%v", edTT.SystemMenu(), edTT.Menu())
+	}
+	edTT.CloseMenu()
+}
+
+func TestDisplayPositionAdjustmentPresetsSliderAndCustomXY(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+	i18n.Set("en-US")
+
+	var repositionCount int
+	var previewToggleCount int
+	var dismissPreviewCount int
+	var pauseCalls []bool
+	previewSig := ui.NewSignal(false)
+
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		RepositionPanel:     func() { repositionCount++ },
+		PreviewMainPanel:    func() { previewToggleCount++; previewSig.Set(!previewSig.Peek()) },
+		DismissPanelPreview: func() { dismissPreviewCount++; previewSig.Set(false) },
+		PreviewActiveSig:    previewSig,
+		PauseHotkeys:        func(p bool) { pauseCalls = append(pauseCalls, p) },
+	})
+	tt := ui.NewTester(sc.View, 980, 820)
+	defer tt.Close()
+	tt.Advance(0)
+
+	// 1. Toggle live preview button ("Show & Preview" -> "Hide Preview").
+	if err := tt.Click("Show & Preview"); err != nil {
+		t.Fatalf("Click Show & Preview: %v", err)
+	}
+	tt.Advance(0)
+	if previewToggleCount != 1 || !tt.HasText("Hide Preview") {
+		t.Fatalf("expected button label to update to 'Hide Preview', texts=%v", tt.Texts())
+	}
+
+	// 2. Switch to Screen Center, Near Cursor, then Custom Coordinates (verifying HasCustomPanelPos turns true!).
+	if err := tt.Click("Screen Center"); err != nil {
+		t.Fatalf("Click Screen Center: %v", err)
+	}
+	tt.Advance(0)
+	if cfgStore.Get().PanelPositionMode != store.PositionCenter {
+		t.Fatalf("expected PositionCenter, got %q", cfgStore.Get().PanelPositionMode)
+	}
+
+	if err := tt.Click("Near Cursor"); err != nil {
+		t.Fatalf("Click Near Cursor: %v", err)
+	}
+	tt.Advance(0)
+	if cfgStore.Get().PanelPositionMode != store.PositionCursor {
+		t.Fatalf("expected PositionCursor, got %q", cfgStore.Get().PanelPositionMode)
+	}
+
+	if err := tt.Click("Custom Coordinates"); err != nil {
+		t.Fatalf("Click Custom Coordinates: %v", err)
+	}
+	tt.Advance(0)
+	cfg := cfgStore.Get()
+	if cfg.PanelPositionMode != store.PositionCustom || !cfg.HasCustomPanelPos {
+		t.Fatalf("expected PositionCustom with HasCustomPanelPos=true, got mode=%q has=%v", cfg.PanelPositionMode, cfg.HasCustomPanelPos)
+	}
+
+	// 3. Enter exact custom X/Y coordinates and click "Apply X/Y".
+	sc.customXInput.Set("412")
+	sc.customYInput.Set("238")
+	tt.Advance(0)
+	beforeApply := repositionCount
+	if err := tt.Click("Apply X/Y"); err != nil {
+		t.Fatalf("Click Apply X/Y: %v", err)
+	}
+	tt.Advance(0)
+	cfg = cfgStore.Get()
+	if cfg.PanelCustomX != 412 || cfg.PanelCustomY != 238 || !cfg.HasCustomPanelPos {
+		t.Fatalf("expected custom coords (412, 238) persisted, got (%d, %d) has=%v", cfg.PanelCustomX, cfg.PanelCustomY, cfg.HasCustomPanelPos)
+	}
+	if repositionCount != beforeApply+1 {
+		t.Fatalf("expected Apply X/Y to invoke RepositionPanel once, got delta=%d", repositionCount-beforeApply)
+	}
+
+	// 4. Adjust vertical offset slider -> switches back to Top Center and repositions live.
+	sc.posOffsetYPct.Set(48)
+	tt.Advance(0)
+	cfg = cfgStore.Get()
+	if cfg.PanelPositionMode != store.PositionTopCenter || cfg.PanelOffsetYPct != 48 {
+		t.Fatalf("expected slider update to set TopCenter@48%%, got mode=%q pct=%d", cfg.PanelPositionMode, cfg.PanelOffsetYPct)
+	}
+
+	// 5. Navigating away from General -> Global Shortcuts dismisses preview; leaving Global Shortcuts unpauses hotkeys.
+	if err := tt.Click("Global Shortcuts"); err != nil {
+		t.Fatalf("Click Global Shortcuts: %v", err)
+	}
+	tt.Advance(0)
+	if dismissPreviewCount != 1 {
+		t.Fatalf("expected leaving General section to invoke DismissPanelPreview, got %d", dismissPreviewCount)
+	}
+	if err := tt.Click("Built-in Tools"); err != nil {
+		t.Fatalf("Click Built-in Tools: %v", err)
+	}
+	tt.Advance(0)
+	if len(pauseCalls) == 0 || pauseCalls[len(pauseCalls)-1] != false {
+		t.Fatalf("expected leaving Global Shortcuts section to unpause hotkeys (PauseHotkeys(false)), got %v", pauseCalls)
+	}
+	assertZeroUntracked(t, "DisplayPositionSettings", tt)
+}

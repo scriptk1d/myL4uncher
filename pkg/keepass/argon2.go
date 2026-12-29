@@ -1,6 +1,6 @@
 /**
  * @file argon2.go
- * @brief Pure-Go RFC 9106 Argon2 (Argon2d, Argon2i, Argon2id) key derivation implementation.
+ * @brief Pure-Go RFC 9106 Argon2 (Argon2d, Argon2i, Argon2id) key derivation with x/crypto SIMD fast path.
  * @license MIT NO Anthropic License
  */
 package keepass
@@ -10,6 +10,7 @@ import (
 	"errors"
 	"sync"
 
+	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -23,13 +24,69 @@ const (
 
 	argon2SyncPoints = 4
 	argon2BlockWords = 128 // 1024 bytes / 8 bytes per uint64
+
+	// Resource bounds supporting standard KeePass 2.x / KeePassXC / Strongbox vaults
+	// (including high-iteration low-memory benchmarks and multi-GiB vaults) while bounding
+	// worst-case memory and total CPU*RAM work against malformed headers.
+	maxArgon2MemoryKiB   uint32 = 4 << 20 // 4 GiB (4,194,304 KiB)
+	maxArgon2Iterations  uint32 = 100_000
+	maxArgon2Parallelism uint32 = 255
+	maxArgon2WorkKiB     uint64 = 64 << 20 // 64 GiB-passes upper work product
 )
 
 type argon2Block [argon2BlockWords]uint64
 
 // deriveArgon2Key implements RFC 9106 Argon2 for Argon2d, Argon2i, and Argon2id
 // across both version 0x10 and version 0x13, supporting optional secret and associated data.
+// When version 0x13 Argon2id/Argon2i uses standard 4*P-aligned memory without secret/AAD,
+// it dispatches to golang.org/x/crypto/argon2 to utilize platform assembly optimizations.
 func deriveArgon2Key(
+	mode uint32,
+	version uint32,
+	password, salt, secret, aad []byte,
+	timeCost uint32,
+	memoryKiB uint32,
+	threads uint8,
+	keyLen uint32,
+) ([]byte, error) {
+	if canUseXCryptoArgon2(mode, version, secret, aad, timeCost, memoryKiB, threads, keyLen) {
+		if mode == argon2id {
+			return argon2.IDKey(password, salt, timeCost, memoryKiB, threads, keyLen), nil
+		}
+		return argon2.Key(password, salt, timeCost, memoryKiB, threads, keyLen), nil
+	}
+	return deriveArgon2KeyPureGo(mode, version, password, salt, secret, aad, timeCost, memoryKiB, threads, keyLen)
+}
+
+func canUseXCryptoArgon2(
+	mode, version uint32,
+	secret, aad []byte,
+	timeCost, memoryKiB uint32,
+	threads uint8,
+	keyLen uint32,
+) bool {
+	if version != argon2Version13 || (mode != argon2id && mode != argon2i) {
+		return false
+	}
+	if len(secret) != 0 || len(aad) != 0 {
+		return false
+	}
+	if timeCost == 0 || timeCost > maxArgon2Iterations || threads == 0 || keyLen < 4 {
+		return false
+	}
+	if memoryKiB == 0 || memoryKiB > maxArgon2MemoryKiB {
+		return false
+	}
+	if uint64(memoryKiB)*uint64(timeCost) > maxArgon2WorkKiB {
+		return false
+	}
+	lanes := uint32(threads)
+	// x/crypto/argon2 writes the rounded block count into H0 rather than raw memoryKiB,
+	// so it matches RFC 9106 / libargon2 bit-for-bit whenever memoryKiB >= 8*P and 4*P divides memoryKiB.
+	return memoryKiB >= 8*lanes && memoryKiB%(4*lanes) == 0
+}
+
+func deriveArgon2KeyPureGo(
 	mode uint32,
 	version uint32,
 	password, salt, secret, aad []byte,
@@ -53,13 +110,16 @@ func deriveArgon2Key(
 	if mode != argon2d && mode != argon2i && mode != argon2id {
 		return nil, errors.New("keepass: unsupported argon2 mode")
 	}
-	if memoryKiB > (1<<20) || timeCost == 0 || timeCost > 100 || threads == 0 || threads > 64 {
+	if memoryKiB == 0 || memoryKiB > maxArgon2MemoryKiB || timeCost > maxArgon2Iterations {
 		return nil, errors.New("keepass: argon2 resource parameters exceed safety bounds")
+	}
+	if uint64(memoryKiB)*uint64(timeCost) > maxArgon2WorkKiB {
+		return nil, errors.New("keepass: argon2 combined memory*iterations work exceeds safety bounds")
 	}
 
 	// RFC 9106 Section 3.1: adjust memory to be at least 8*p and a multiple of 4*p blocks.
 	lanes := uint32(threads)
-	minBlocks := uint32(2 * argon2SyncPoints) * lanes
+	minBlocks := uint32(2*argon2SyncPoints) * lanes
 	memBlocks := memoryKiB
 	if memBlocks < minBlocks {
 		memBlocks = minBlocks
@@ -135,81 +195,88 @@ func argon2InitBlocks(h0 *[blake2b.Size + 8]byte, blocks []argon2Block, lanes, l
 	}
 }
 
+func argon2ProcessSliceLane(
+	blocks []argon2Block,
+	pass, slice, lane, timeCost, lanes, laneLen, segLen, mode, version uint32,
+) {
+	var addresses, inBlock, zeroBlock argon2Block
+	dataIndependent := mode == argon2i || (mode == argon2id && pass == 0 && slice < argon2SyncPoints/2)
+	if dataIndependent {
+		inBlock[0] = uint64(pass)
+		inBlock[1] = uint64(lane)
+		inBlock[2] = uint64(slice)
+		inBlock[3] = uint64(len(blocks))
+		inBlock[4] = uint64(timeCost)
+		inBlock[5] = uint64(mode)
+	}
+
+	index := uint32(0)
+	if pass == 0 && slice == 0 {
+		index = 2
+		if dataIndependent {
+			inBlock[6]++
+			argon2Compress(&addresses, &inBlock, &zeroBlock, false)
+			argon2Compress(&addresses, &addresses, &zeroBlock, false)
+		}
+	}
+
+	xorOut := pass > 0 && version == argon2Version13
+	offset := lane*laneLen + slice*segLen + index
+	for index < segLen {
+		prevOffset := offset - 1
+		if index == 0 && slice == 0 {
+			prevOffset = lane*laneLen + laneLen - 1
+		}
+
+		var random uint64
+		if dataIndependent {
+			if index%argon2BlockWords == 0 {
+				inBlock[6]++
+				argon2Compress(&addresses, &inBlock, &zeroBlock, false)
+				argon2Compress(&addresses, &addresses, &zeroBlock, false)
+			}
+			random = addresses[index%argon2BlockWords]
+		} else {
+			random = blocks[prevOffset][0]
+		}
+
+		refLane := uint32(random>>32) % lanes
+		if pass == 0 && slice == 0 {
+			refLane = lane
+		}
+		refIndex := argon2IndexAlpha(uint32(random), lanes, laneLen, segLen, pass, slice, index, refLane == lane)
+		refOffset := refLane*laneLen + refIndex
+
+		argon2Compress(&blocks[offset], &blocks[prevOffset], &blocks[refOffset], xorOut)
+
+		index++
+		offset++
+	}
+}
+
 func argon2ProcessBlocks(
 	blocks []argon2Block,
 	timeCost, lanes, laneLen, segLen uint32,
 	mode, version uint32,
 ) {
-	argon2ProcessBlocksWithTime(blocks, timeCost, lanes, laneLen, segLen, mode, version)
-}
+	if lanes == 1 {
+		for pass := uint32(0); pass < timeCost; pass++ {
+			for slice := uint32(0); slice < argon2SyncPoints; slice++ {
+				argon2ProcessSliceLane(blocks, pass, slice, 0, timeCost, 1, laneLen, segLen, mode, version)
+			}
+		}
+		return
+	}
 
-// argon2ProcessBlocksWithTime runs the full Argon2 filling passes with timeCost passed through.
-func argon2ProcessBlocksWithTime(
-	blocks []argon2Block,
-	timeCost, lanes, laneLen, segLen uint32,
-	mode, version uint32,
-) {
+	var wg sync.WaitGroup
 	for pass := uint32(0); pass < timeCost; pass++ {
 		for slice := uint32(0); slice < argon2SyncPoints; slice++ {
-			var wg sync.WaitGroup
+			wg.Add(int(lanes))
 			for lane := uint32(0); lane < lanes; lane++ {
-				wg.Add(1)
-				go func(lane uint32) {
+				go func(p, sl, l uint32) {
 					defer wg.Done()
-					var addresses, inBlock, zeroBlock argon2Block
-					dataIndependent := mode == argon2i || (mode == argon2id && pass == 0 && slice < argon2SyncPoints/2)
-					if dataIndependent {
-						inBlock[0] = uint64(pass)
-						inBlock[1] = uint64(lane)
-						inBlock[2] = uint64(slice)
-						inBlock[3] = uint64(len(blocks))
-						inBlock[4] = uint64(timeCost)
-						inBlock[5] = uint64(mode)
-					}
-
-					index := uint32(0)
-					if pass == 0 && slice == 0 {
-						index = 2
-						if dataIndependent {
-							inBlock[6]++
-							argon2Compress(&addresses, &inBlock, &zeroBlock, false)
-							argon2Compress(&addresses, &addresses, &zeroBlock, false)
-						}
-					}
-
-					offset := lane*laneLen + slice*segLen + index
-					for index < segLen {
-						prevOffset := offset - 1
-						if index == 0 && slice == 0 {
-							prevOffset = lane*laneLen + laneLen - 1
-						}
-
-						var random uint64
-						if dataIndependent {
-							if index%argon2BlockWords == 0 {
-								inBlock[6]++
-								argon2Compress(&addresses, &inBlock, &zeroBlock, false)
-								argon2Compress(&addresses, &addresses, &zeroBlock, false)
-							}
-							random = addresses[index%argon2BlockWords]
-						} else {
-							random = blocks[prevOffset][0]
-						}
-
-						refLane := uint32(random>>32) % lanes
-						if pass == 0 && slice == 0 {
-							refLane = lane
-						}
-						refIndex := argon2IndexAlpha(uint32(random), lanes, laneLen, segLen, pass, slice, index, refLane == lane)
-						refOffset := refLane*laneLen + refIndex
-
-						xorOut := pass > 0 && version == argon2Version13
-						argon2Compress(&blocks[offset], &blocks[prevOffset], &blocks[refOffset], xorOut)
-
-						index++
-						offset++
-					}
-				}(lane)
+					argon2ProcessSliceLane(blocks, p, sl, l, timeCost, lanes, laneLen, segLen, mode, version)
+				}(pass, slice, lane)
 			}
 			wg.Wait()
 		}
@@ -341,27 +408,30 @@ func blamkaP(s *[16]uint64) {
 func argon2Compress(dst, prev, ref *argon2Block, xorOut bool) {
 	var r, z argon2Block
 	for i := range r {
-		r[i] = prev[i] ^ ref[i]
-		z[i] = r[i]
+		v := prev[i] ^ ref[i]
+		r[i] = v
+		z[i] = v
+	}
+
+	// Apply permutation P row-wise directly in-place on 8 groups of 16 uint64 words.
+	for i := 0; i < 8; i++ {
+		blamkaP((*[16]uint64)(z[i*16 : i*16+16]))
 	}
 
 	var s [16]uint64
-	// Apply permutation P row-wise (8 groups of 16 uint64 words).
-	for i := 0; i < 8; i++ {
-		copy(s[:], z[i*16:(i+1)*16])
-		blamkaP(&s)
-		copy(z[i*16:(i+1)*16], s[:])
-	}
 	// Apply permutation P column-wise (8 groups of 8x2 uint64 words).
 	for i := 0; i < 8; i++ {
+		col := 2 * i
 		for j := 0; j < 8; j++ {
-			s[2*j] = z[16*j+2*i]
-			s[2*j+1] = z[16*j+2*i+1]
+			idx := 16*j + col
+			s[2*j] = z[idx]
+			s[2*j+1] = z[idx+1]
 		}
 		blamkaP(&s)
 		for j := 0; j < 8; j++ {
-			z[16*j+2*i] = s[2*j]
-			z[16*j+2*i+1] = s[2*j+1]
+			idx := 16*j + col
+			z[idx] = s[2*j]
+			z[idx+1] = s[2*j+1]
 		}
 	}
 

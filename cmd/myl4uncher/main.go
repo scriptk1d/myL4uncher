@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"os"
 
 	"github.com/egoist/mygo"
 	"github.com/scriptk1d/myL4uncher/internal/app"
@@ -47,10 +48,15 @@ func main() {
 	launcher := app.New()
 	launcher.ApplyEarlyTheme()
 
-	mygo.App.OnSecondInstance(func([]string, string) {
-		launcher.ToggleMain()
+	mygo.App.OnSecondInstance(func(args []string, _ string) {
+		launcher.HandleCommandArgs(args)
 	})
-	mygo.App.WhenReady(launcher.Ready)
+	mygo.App.WhenReady(func() {
+		launcher.Ready()
+		if len(os.Args) > 1 {
+			launcher.HandleStartupArgs(os.Args[1:])
+		}
+	})
 
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

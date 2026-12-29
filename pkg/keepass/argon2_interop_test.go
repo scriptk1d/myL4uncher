@@ -1,6 +1,6 @@
 /**
  * @file argon2_interop_test.go
- * @brief Regression tests for libargon2 non-divisible memory/parallelism, KDBX 4.1 Argon2d interop, and KeePassXC OTP fields.
+ * @brief Regression tests for libargon2 non-divisible memory/parallelism, high-iteration KDBX 4.x vaults, keyfile BOM/namespaces, and CustomData isolation.
  * @license MIT NO Anthropic License
  */
 package keepass
@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -81,6 +82,171 @@ func TestArgon2MatchesLibArgon2NonDivisibleAndEdgeCases(t *testing.T) {
 				t.Fatalf("got %s, want %s", gotHex, tc.want)
 			}
 		})
+	}
+}
+
+func TestArgon2SIMDFastPathMatchesPureGoAndHighIterations(t *testing.T) {
+	pw := []byte("standard-keepassxc-vault-key-material")
+	salt := bytes.Repeat([]byte{0x5a}, 32)
+
+	for _, mode := range []uint32{argon2id, argon2i} {
+		fast, err := deriveArgon2Key(mode, argon2Version13, pw, salt, nil, nil, 150, 1024, 4, 32)
+		if err != nil {
+			t.Fatalf("fast deriveArgon2Key(mode=%d, I=150) failed: %v", mode, err)
+		}
+		pure, err := deriveArgon2KeyPureGo(mode, argon2Version13, pw, salt, nil, nil, 150, 1024, 4, 32)
+		if err != nil {
+			t.Fatalf("pure deriveArgon2KeyPureGo(mode=%d, I=150) failed: %v", mode, err)
+		}
+		if !bytes.Equal(fast, pure) {
+			t.Fatalf("SIMD fast path mismatch for mode=%d: fast=%x pure=%x", mode, fast, pure)
+		}
+	}
+}
+
+func TestHighIterationStandardKDBX41RoundTripAndSaveOptionsFromHeader(t *testing.T) {
+	db := NewDatabase("StandardKeePassXCVault")
+	db.CustomData["KPXC_BROWSER_SETTINGS"] = `{"version":1}`
+	grp := db.EnsureGroupPath("Infrastructure")
+	grp.CustomData = map[string]string{"GroupFavicon": "server-icon"}
+
+	ent := NewEntry("Core Router")
+	ent.SetField("UserName", "netops", false)
+	ent.SetField("Password", "HighIter!Argon2#350", true)
+	ent.CustomData = map[string]string{"KP2A_URL_1": "https://router.internal"}
+	grp.Entries = append(grp.Entries, ent)
+
+	pubCD, err := encodeVariantDictionary(VariantDictionary{"PluginHint": "keepassxc"}, []string{"PluginHint"})
+	if err != nil {
+		t.Fatalf("encode PublicCustomData: %v", err)
+	}
+
+	creds := NewPasswordCredentials("MasterPass!StandardVault")
+	opts := SaveOptions{
+		MinorVersion:     1, // KDBX 4.1
+		Cipher:           CipherChaCha20,
+		KDF:              KDFArgon2id,
+		Compression:      true,
+		InnerStreamID:    InnerStreamSalsa20,
+		Argon2Memory:     2 * 1024 * 1024, // 2 MiB with I=350 (> old limit 100!)
+		Argon2Iters:      350,
+		Argon2Parallel:   4,
+		Argon2Version:    argon2Version13,
+		PublicCustomData: pubCD,
+	}
+
+	var buf bytes.Buffer
+	if err := Save(&buf, db, creds, opts); err != nil {
+		t.Fatalf("Save high-iteration KDBX 4.1 failed: %v", err)
+	}
+
+	opened, err := Open(bytes.NewReader(buf.Bytes()), creds)
+	if err != nil {
+		t.Fatalf("Open high-iteration KDBX 4.1 failed: %v", err)
+	}
+	if opened.Header.FormatVersion() != "4.1" {
+		t.Fatalf("expected version 4.1, got %s", opened.Header.FormatVersion())
+	}
+	if !strings.Contains(opened.Header.KDFSummary(), "I=350") {
+		t.Fatalf("unexpected KDFSummary: %s", opened.Header.KDFSummary())
+	}
+	if opened.CustomData["KPXC_BROWSER_SETTINGS"] != `{"version":1}` || len(opened.CustomData) != 1 {
+		t.Fatalf("entry/group CustomData polluted Meta CustomData: %+v", opened.CustomData)
+	}
+
+	var gotEnt *Entry
+	opened.WalkEntries(func(_ string, e *Entry) bool {
+		gotEnt = e
+		return false
+	})
+	if gotEnt == nil || gotEnt.Password() != "HighIter!Argon2#350" {
+		t.Fatalf("unexpected entry after high-iteration unlock: %+v", gotEnt)
+	}
+	if gotEnt.CustomData["KP2A_URL_1"] != "https://router.internal" {
+		t.Fatalf("entry CustomData lost: %+v", gotEnt.CustomData)
+	}
+
+	// Verify SaveOptionsFromHeader preserves every header parameter on subsequent edits.
+	roundOpts := SaveOptionsFromHeader(opened.Header)
+	if roundOpts.MinorVersion != 1 ||
+		roundOpts.Cipher != CipherChaCha20 ||
+		roundOpts.KDF != KDFArgon2id ||
+		roundOpts.InnerStreamID != InnerStreamSalsa20 ||
+		roundOpts.Argon2Memory != 2*1024*1024 ||
+		roundOpts.Argon2Iters != 350 ||
+		roundOpts.Argon2Parallel != 4 ||
+		!bytes.Equal(roundOpts.PublicCustomData, pubCD) {
+		t.Fatalf("SaveOptionsFromHeader dropped original parameters: %+v", roundOpts)
+	}
+}
+
+func TestParseKeyFileUTF8BOMAndNamespacedXML(t *testing.T) {
+	raw32 := bytes.Repeat([]byte{0xcd}, 32)
+	hexStr := hex.EncodeToString(raw32)
+
+	withBOMAndSpace := append([]byte{0xef, 0xbb, 0xbf, '\n', ' '}, []byte(hexStr+"\r\n")...)
+	gotHex, err := ParseKeyFile(withBOMAndSpace)
+	if err != nil || !bytes.Equal(gotHex, raw32) {
+		t.Fatalf("BOM + whitespace 64-char hex keyfile failed: err=%v got=%x", err, gotHex)
+	}
+
+	sum := sha256.Sum256(raw32)
+	hashAttr := strings.ToUpper(hex.EncodeToString(sum[:4]))
+	nsXML := fmt.Sprintf("\xef\xbb\xbf\n<KeyFile xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\n  <Meta><Version>2.0</Version></Meta>\n  <Key><Data Hash=%q>%s</Data></Key>\n</KeyFile>\n",
+		hashAttr, strings.ToUpper(hexStr))
+	gotXML, err := ParseKeyFile([]byte(nsXML))
+	if err != nil || !bytes.Equal(gotXML, raw32) {
+		t.Fatalf("namespaced XML v2 keyfile with BOM failed: err=%v got=%x", err, gotXML)
+	}
+}
+
+func TestXMLProtectedNumericAttrAndMultilineBase64(t *testing.T) {
+	streamKey := bytes.Repeat([]byte{0x33}, 32)
+	encStream, err := newInnerStreamCipher(InnerStreamChaCha20, streamKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret1 := []byte("FirstProtectedPassword!1234567890")
+	encStream.XOR(secret1)
+	b64One := base64.StdEncoding.EncodeToString(secret1)
+	multilineB64 := b64One[:12] + "\n\t\t\t" + b64One[12:]
+
+	secret2 := []byte("SecondProtectedAfterMultiline!")
+	encStream.XOR(secret2)
+	b64Two := base64.StdEncoding.EncodeToString(secret2)
+
+	xmlDoc := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<KeePassFile>
+  <Meta><DatabaseName>WrappedTest</DatabaseName></Meta>
+  <Root>
+    <Group>
+      <Name>Root</Name>
+      <Entry>
+        <String><Key>Title</Key><Value>One</Value></String>
+        <String><Key>Password</Key><Value Protected="1">
+          %s
+        </Value></String>
+      </Entry>
+      <Entry>
+        <String><Key>Title</Key><Value>Two</Value></String>
+        <String><Key>Password</Key><Value Protected="True">%s</Value></String>
+      </Entry>
+    </Group>
+  </Root>
+</KeePassFile>`, multilineB64, b64Two)
+
+	decStream, err := newInnerStreamCipher(InnerStreamChaCha20, streamKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := parseKDBXPayload([]byte(xmlDoc), decStream, nil, HeaderInfo{MajorVersion: 4})
+	if err != nil {
+		t.Fatalf("parseKDBXPayload failed: %v", err)
+	}
+	if len(db.Root.Entries) != 2 ||
+		db.Root.Entries[0].Password() != "FirstProtectedPassword!1234567890" ||
+		db.Root.Entries[1].Password() != "SecondProtectedAfterMultiline!" {
+		t.Fatalf("unexpected decoded passwords: %q / %q", db.Root.Entries[0].Password(), db.Root.Entries[1].Password())
 	}
 }
 

@@ -802,7 +802,15 @@ func (fs *fileShareSession) Render() {
 
 						for _, ep := range endpoints {
 							epCopy := ep
-							ui.Row().Style(uikit.CardRow, s.Padding(6, 10)).Children(func() {
+							ui.Row().ContextMenu(func(m *ui.Menu) {
+								uikit.StyleMenu(m)
+								m.Item(i18n.T("复制访问链接", "Copy Share URL")).OnClick(func() {
+									fs.copyToast(epCopy.URL, i18n.T("已复制访问链接: ", "Copied URL: ")+epCopy.URL)
+								})
+								m.Item(i18n.T("在浏览器打开", "Open in Browser")).OnClick(func() {
+									_ = mygo.Shell.OpenExternal(epCopy.URL)
+								})
+							}).Style(uikit.CardRow, s.Padding(6, 10)).Children(func() {
 								ui.Text("[" + epCopy.Iface + "]").
 									Style(s.Width(108), s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 								ui.Text(epCopy.URL).Style(uikit.MonoValue).Selectable()
@@ -873,7 +881,32 @@ func (fs *fileShareSession) Render() {
 							}
 							for _, item := range items {
 								itCopy := item
-								ui.Row().Style(
+								fullDiskPath := filepath.Join(core.ExpandUserPath(strings.TrimSpace(root)), filepath.FromSlash(itCopy.RelPath))
+								ui.Row().ContextMenu(func(m *ui.Menu) {
+									uikit.StyleMenu(m)
+									if itCopy.IsDir {
+										m.Item(i18n.T("进入此子目录", "Open Subdirectory")).OnClick(func() {
+											fs.previewSubSig.Set(itCopy.RelPath)
+										})
+										if running && shareURL != "" {
+											zipURL := buildItemDownloadURL(shareURL, itCopy.RelPath, true)
+											m.Item(i18n.T("复制目录 ZIP 下载直链", "Copy Folder ZIP URL")).OnClick(func() {
+												fs.copyToast(zipURL, i18n.T("已复制目录 ZIP 下载直链", "Copied folder ZIP download URL"))
+											})
+										}
+									} else if running && shareURL != "" {
+										dlURL := buildItemDownloadURL(shareURL, itCopy.RelPath, false)
+										m.Item(i18n.T("复制文件下载直链", "Copy Direct Download URL")).OnClick(func() {
+											fs.copyToast(dlURL, i18n.T("已复制文件下载直链", "Copied file download URL"))
+										})
+									}
+									m.Item(i18n.T("在文件管理器中定位", "Reveal in File Manager")).OnClick(func() {
+										_ = mygo.Shell.RevealItem(fullDiskPath)
+									})
+									m.Item(i18n.T("复制文件名", "Copy Name")).OnClick(func() {
+										fs.copyToast(itCopy.Name, i18n.T("已复制名称: ", "Copied name: ")+itCopy.Name)
+									})
+								}).Style(
 									s.Direction(s.Horizontal),
 									s.Align(s.Center),
 									s.Gap(8),

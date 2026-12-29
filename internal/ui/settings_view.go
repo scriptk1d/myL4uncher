@@ -24,6 +24,8 @@ type SettingsHooks struct {
 	ApplyTheme          func(mode string)
 	RepositionPanel     func()
 	PreviewMainPanel    func()
+	DismissPanelPreview func()
+	PreviewActiveSig    *ui.Signal[bool]
 	RebindMainHotkey    func(accel string) error
 	RebindSuperHotkey   func(accel string) error
 	RebindToolHotkey    func(featureCode, accel string) error
@@ -61,6 +63,8 @@ type SettingsController struct {
 	posOffsetYPct *ui.Signal[float64] // 5 .. 75
 	customX       *ui.Signal[int]
 	customY       *ui.Signal[int]
+	customXInput  *ui.Signal[string]
+	customYInput  *ui.Signal[string]
 	silentStartup *ui.Signal[bool]
 	hideBlur      *ui.Signal[bool]
 	openLogin     *ui.Signal[bool]
@@ -160,6 +164,8 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		posOffsetYPct:  ui.NewSignal(float64(cfg.PanelOffsetYPct)),
 		customX:        ui.NewSignal(cfg.PanelCustomX),
 		customY:        ui.NewSignal(cfg.PanelCustomY),
+		customXInput:   ui.NewSignal(strconv.Itoa(cfg.PanelCustomX)),
+		customYInput:   ui.NewSignal(strconv.Itoa(cfg.PanelCustomY)),
 		silentStartup:  ui.NewSignal(cfg.SilentStartup),
 		hideBlur:       ui.NewSignal(cfg.HideOnBlur),
 		openLogin:      ui.NewSignal(false),
@@ -193,6 +199,8 @@ func (sc *SettingsController) SyncPanelCoords(mode string, x, y int) {
 	sc.posMode.Set(mode)
 	sc.customX.Set(x)
 	sc.customY.Set(y)
+	sc.customXInput.Set(strconv.Itoa(x))
+	sc.customYInput.Set(strconv.Itoa(y))
 	sc.suppressPosWatch = false
 }
 
@@ -377,7 +385,19 @@ func watchChange[T comparable](get func() T, fn func(cur, prev T)) {
 }
 
 func (sc *SettingsController) installWatchers(c *ui.Context) {
+	watchChange(sc.section.Get, func(sec, prev string) {
+		if prev == "shortcuts" && sec != "shortcuts" && sc.hooks.PauseHotkeys != nil {
+			sc.hooks.PauseHotkeys(false)
+		}
+		if prev == "general" && sec != "general" && sc.hooks.DismissPanelPreview != nil {
+			sc.hooks.DismissPanelPreview()
+		}
+	})
+
 	watchChange(sc.langMode.Get, func(lang, _ string) {
+		if sc.hooks.PauseHotkeys != nil {
+			sc.hooks.PauseHotkeys(false)
+		}
 		i18n.Set(lang)
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.Language = lang })
 	})
@@ -409,12 +429,35 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 		if sc.suppressPosWatch {
 			return
 		}
+		var syncX, syncY int
+		needSync := false
 		_ = sc.cfgStore.Update(func(cfg *store.Config) {
 			cfg.PanelPositionMode = mode
-			if mode != store.PositionCustom {
+			if mode == store.PositionCustom {
+				cfg.HasCustomPanelPos = true
+				if cfg.PanelCustomX == 0 && cfg.PanelCustomY == 0 {
+					area := mygo.Screen.PrimaryDisplay().WorkArea
+					if area.Width > 0 && area.Height > 0 {
+						pct := max(5, min(75, cfg.PanelOffsetYPct))
+						cfg.PanelCustomX = area.X + max(0, (area.Width-PanelWidth)/2)
+						cfg.PanelCustomY = area.Y + (area.Height*pct)/100
+					} else {
+						cfg.PanelCustomX = 360
+						cfg.PanelCustomY = 180
+					}
+				}
+				syncX, syncY = cfg.PanelCustomX, cfg.PanelCustomY
+				needSync = true
+			} else {
 				cfg.HasCustomPanelPos = false
 			}
 		})
+		if needSync {
+			sc.customX.Set(syncX)
+			sc.customY.Set(syncY)
+			sc.customXInput.Set(strconv.Itoa(syncX))
+			sc.customYInput.Set(strconv.Itoa(syncY))
+		}
 		if sc.hooks.RepositionPanel != nil {
 			sc.hooks.RepositionPanel()
 		}
@@ -563,15 +606,25 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
-			title, sub := "Summon Position & Drag Memory", "Drag the lightning icon on the search bar or pick a preset below"
+			previewOn := false
+			if sc.hooks.PreviewActiveSig != nil {
+				previewOn = sc.hooks.PreviewActiveSig.Get()
+			}
+			title, sub := "Summon Position & Drag Memory", "Drag the lightning icon on the search bar, pick a preset, or enter exact X/Y coordinates"
 			if zh {
-				title, sub = "主搜索框唤起位置调节", "可直接按住主搜索框左侧闪电图标拖动（自动记忆），或使用下方位置预设与高度滑块"
+				title, sub = "主搜索框唤起位置调节", "切换下方策略、拖动高度滑块或输入坐标将实时预览主搜索框位置；也可直接按住主搜索框左侧闪电图标拖动"
 			}
 			uikit.SectionHeader(uikit.IconDisplay, title, sub, func() {
 				if sc.hooks.PreviewMainPanel != nil {
 					lbl := "Show & Preview"
+					if previewOn {
+						lbl = "Hide Preview"
+					}
 					if zh {
 						lbl = "显示主框预览"
+						if previewOn {
+							lbl = "隐藏主框预览"
+						}
 					}
 					uikit.SecondaryButtonSM(lbl, sc.hooks.PreviewMainPanel)
 				}
@@ -583,9 +636,9 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			ui.Dynamic(func() {
 				zh := i18n.IsZH()
 				cur := sc.posMode.Get()
-				lblTop, lblCenter, lblCursor, lblCustom := "Top Center", "Screen Center", "Near Cursor", "Custom Dragged"
+				lblTop, lblCenter, lblCursor, lblCustom := "Top Center", "Screen Center", "Near Cursor", "Custom Coordinates"
 				if zh {
-					lblTop, lblCenter, lblCursor, lblCustom = "居中偏上", "屏幕正中", "跟随鼠标位置", "自定义拖拽记忆"
+					lblTop, lblCenter, lblCursor, lblCustom = "居中偏上", "屏幕正中", "跟随鼠标位置", "自定义坐标 / 拖拽记忆"
 				}
 				uikit.ChipButton(lblTop, lblTop, cur == store.PositionTopCenter, func() { sc.posMode.Set(store.PositionTopCenter) })
 				uikit.ChipButton(lblCenter, lblCenter, cur == store.PositionCenter, func() { sc.posMode.Set(store.PositionCenter) })
@@ -605,17 +658,55 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		})
 
 		ui.Show(func() bool { return sc.posMode.Get() == store.PositionCustom }, func() {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Text(func() string {
-					if i18n.IsZH() {
-						return fmt.Sprintf("当前记忆坐标: X = %d, Y = %d（按住搜索框闪电图标拖动可随时微调）", sc.customX.Get(), sc.customY.Get())
-					}
-					return fmt.Sprintf("Saved coordinates: X = %d, Y = %d (drag bolt icon on search bar to adjust)", sc.customX.Get(), sc.customY.Get())
-				}).Style(s.Grow(1), s.Font("monospace"), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-				uikit.SecondaryButtonSM(i18n.TFunc("重置为居中偏上", "Reset to Top Center"), func() {
-					sc.posOffsetYPct.Set(22)
-					sc.posMode.Set(store.PositionTopCenter)
-					c.Toast(i18n.T("已重置主搜索框唤起位置", "Reset summon position to Top Center"))
+			applyCustomXY := func() {
+				nx, errX := strconv.Atoi(strings.TrimSpace(sc.customXInput.Peek()))
+				ny, errY := strconv.Atoi(strings.TrimSpace(sc.customYInput.Peek()))
+				if errX != nil || errY != nil {
+					c.Toast(i18n.T("请输入有效的整数 X / Y 屏幕像素坐标", "Enter valid integer X / Y screen pixel coordinates"))
+					return
+				}
+				sc.customX.Set(nx)
+				sc.customY.Set(ny)
+				_ = sc.cfgStore.Update(func(cfg *store.Config) {
+					cfg.PanelPositionMode = store.PositionCustom
+					cfg.PanelCustomX = nx
+					cfg.PanelCustomY = ny
+					cfg.HasCustomPanelPos = true
+				})
+				if sc.hooks.RepositionPanel != nil {
+					sc.hooks.RepositionPanel()
+				}
+			}
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+					ui.Text(func() string {
+						if i18n.IsZH() {
+							return fmt.Sprintf("当前记忆坐标: X = %d, Y = %d", sc.customX.Get(), sc.customY.Get())
+						}
+						return fmt.Sprintf("Saved coordinates: X = %d, Y = %d", sc.customX.Get(), sc.customY.Get())
+					}).Style(s.Grow(1), s.MinWidth(180), s.Font("monospace"), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+
+					ui.Text("X:").Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Bold))
+					ui.TextInput(sc.customXInput).
+						Placeholder("X").
+						OnSubmit(applyCustomXY).
+						Label("Custom X").
+						Style(s.Width(84), uikit.SquareControl)
+
+					ui.Text("Y:").Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Bold))
+					ui.TextInput(sc.customYInput).
+						Placeholder("Y").
+						OnSubmit(applyCustomXY).
+						Label("Custom Y").
+						Style(s.Width(84), uikit.SquareControl)
+
+					uikit.PrimaryButtonSM(i18n.TFunc("应用坐标", "Apply X/Y"), applyCustomXY)
+					uikit.SecondaryButtonSM(i18n.TFunc("重置为居中偏上", "Reset to Top Center"), func() {
+						sc.posOffsetYPct.Set(22)
+						sc.posMode.Set(store.PositionTopCenter)
+						c.Toast(i18n.T("已重置主搜索框唤起位置", "Reset summon position to Top Center"))
+					})
 				})
 			})
 		})

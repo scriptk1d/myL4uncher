@@ -806,6 +806,7 @@ func (nt *netTopoSession) renderTopologyCanvas(snap nettopo.HostTopologySnapshot
 				panDragging = false
 			}
 		}).ContextMenu(func(m *ui.Menu) {
+			uikit.StyleMenu(m)
 			zh := i18n.PeekZH()
 			lblExpand, lblDefault, lblCollapseNIC, lblFit, lblReset :=
 				"Expand All Nodes", "Collapse Dense Nodes", "Collapse All NICs", "Fit to Viewport", "Reset Layout & Filters"
@@ -1088,6 +1089,7 @@ func (nt *netTopoSession) renderTopoNodeCard(n *nettopo.TreeNode) {
 			dragging = false
 		}
 	}).ContextMenu(func(m *ui.Menu) {
+		uikit.StyleMenu(m)
 		zh := i18n.PeekZH()
 		lblInspect := "Inspect Node Details"
 		if zh {

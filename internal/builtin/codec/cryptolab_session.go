@@ -1262,7 +1262,27 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 							starCol = s.Hex("#f59e0b")
 						}
 
-						ui.Column().Style(
+						ui.Column().ContextMenu(func(m *ui.Menu) {
+							uikit.StyleMenu(m)
+							m.Item(i18n.T("添加到流水线配方", "Add to Pipeline Recipe")).OnClick(func() {
+								cw.appendStep(opCopy.ID, nil)
+							})
+							if isFav {
+								m.Item(i18n.T("取消收藏此算子", "Remove from Favorites")).OnClick(func() {
+									cw.toggleFavorite(opCopy.ID)
+								})
+							} else {
+								m.Item(i18n.T("收藏此算子", "Add to Favorites")).OnClick(func() {
+									cw.toggleFavorite(opCopy.ID)
+								})
+							}
+							if cw.ctx.CopyText != nil {
+								m.Separator()
+								m.Item(i18n.T("复制算子名称", "Copy Operation Name")).OnClick(func() {
+									cw.ctx.CopyText(dispName)
+								})
+							}
+						}).Style(
 							s.Width(s.Fill),
 							s.Padding(6, 9),
 							s.Gap(2),
@@ -1457,7 +1477,54 @@ func (cw *cryptoWorkbenchSession) renderStepCard(idx, total int, st *recipeStepU
 		}
 	}
 
-	ui.Column().Style(
+	ui.Column().ContextMenu(func(m *ui.Menu) {
+		uikit.StyleMenu(m)
+		if spec.ReversiblePairID != "" {
+			pairID := spec.ReversiblePairID
+			m.Item(i18n.T("切换正/逆操作 (⇄)", "Swap Reversible Pair (⇄)")).OnClick(func() {
+				cw.swapStepPair(idxCopy, pairID)
+			})
+		}
+		m.Item(i18n.T("复制当前步骤副本", "Duplicate Step")).OnClick(func() {
+			paramsCopy := make(map[string]string, len(stCopy.ParamSigs)+len(stCopy.BoolSigs))
+			for k, sig := range stCopy.ParamSigs {
+				paramsCopy[k] = sig.Peek()
+			}
+			for k, bsig := range stCopy.BoolSigs {
+				if bsig.Peek() {
+					paramsCopy[k] = "true"
+				} else {
+					paramsCopy[k] = "false"
+				}
+			}
+			cw.appendStep(stCopy.OpID, paramsCopy)
+		})
+		m.Item(i18n.T("上移步骤 (↑)", "Move Step Up (↑)")).Disabled(idxCopy == 0).OnClick(func() {
+			cw.moveStep(idxCopy, -1)
+		})
+		m.Item(i18n.T("下移步骤 (↓)", "Move Step Down (↓)")).Disabled(idxCopy+1 >= total).OnClick(func() {
+			cw.moveStep(idxCopy, 1)
+		})
+		if stCopy.Disabled.Peek() {
+			m.Item(i18n.T("启用此步骤", "Enable Step")).OnClick(func() {
+				stCopy.Disabled.Set(false)
+				if cw.autoBake.Peek() {
+					cw.runBake()
+				}
+			})
+		} else {
+			m.Item(i18n.T("跳过此步骤", "Skip Step")).OnClick(func() {
+				stCopy.Disabled.Set(true)
+				if cw.autoBake.Peek() {
+					cw.runBake()
+				}
+			})
+		}
+		m.Separator()
+		m.Item(i18n.T("移除此步骤", "Remove Step")).Danger().OnClick(func() {
+			cw.removeStep(idxCopy)
+		})
+	}).Style(
 		uikit.CardBox,
 		s.Width(s.Fill),
 		s.Padding(8, 10),

@@ -75,6 +75,8 @@ type PanelController struct {
 	mainInputEl      ui.Element
 	subInputEl       ui.Element
 	paletteCtrl      *palette.Controller
+	uiCtx            *ui.Context
+	menuOpen         bool
 	toastFn          func(string)
 	mainInputMounted bool
 	subInputMounted  bool
@@ -380,11 +382,21 @@ func (p *PanelController) computeTargetHeight() int {
 
 func (p *PanelController) syncHeight() {
 	target := p.computeTargetHeight()
-	if p.VisibleHeight != nil && p.VisibleHeight.Peek() != target {
-		p.VisibleHeight.Set(target)
+	visTarget := target
+	winTarget := target
+	if p.menuOpen {
+		// Ensure in-window drawn context menus opened on the 56px collapsed Omni-Bar have room
+		// to render and receive pointer events without clipping.
+		winTarget = max(winTarget, 280)
+		if !p.FixedCanvas {
+			visTarget = max(visTarget, 260)
+		}
+	}
+	if p.VisibleHeight != nil && p.VisibleHeight.Peek() != visTarget {
+		p.VisibleHeight.Set(visTarget)
 	}
 	if p.cb.OnResizeHeight != nil {
-		p.cb.OnResizeHeight(target)
+		p.cb.OnResizeHeight(winTarget)
 	}
 }
 
@@ -438,9 +450,15 @@ var (
 // View renders the solid opaque sharp-cornered Main Floating Panel modeled on MyGo's official `examples/launcher`.
 func (p *PanelController) View() {
 	c := ui.Current()
+	p.uiCtx = c
 	p.toastFn = c.Toast
 
 	uikit.ApplyRootSurface(c, p.FixedCanvas)
+
+	ui.Watch(c.PopoverMenuOpen, func(open, _ bool) {
+		p.menuOpen = open
+		p.syncHeight()
+	})
 
 	p.candidates = ui.NewMemoFunc(func() []core.Candidate {
 		_ = i18n.LangSignal.Get()
@@ -740,6 +758,28 @@ func (p *PanelController) renderOmniBar() {
 						s.Cursor(s.CursorMove),
 						s.NoShrink(true),
 					).
+					ContextMenu(func(m *ui.Menu) {
+						uikit.StyleMenu(m)
+						m.Item(i18n.T("展开全部工具与命令", "Show All Tools & Actions")).OnClick(func() {
+							p.UnfoldEmpty.Set(true)
+						})
+						if p.Pinned.Peek() {
+							m.Item(i18n.T("取消固定面板（失焦自动收起）", "Unpin Panel")).OnClick(func() {
+								p.Pinned.Set(false)
+							})
+						} else {
+							m.Item(i18n.T("固定面板（失焦保持显示）", "Pin Panel Open")).OnClick(func() {
+								p.Pinned.Set(true)
+							})
+						}
+						if p.cb.OnOpenSettings != nil {
+							m.Separator()
+							m.Item(i18n.T("打开设置中心…", "Settings…")).OnClick(func() {
+								p.hide()
+								p.cb.OnOpenSettings()
+							})
+						}
+					}).
 					Children(func() {
 						ui.Icon(uikit.IconBolt).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent))
 					})
@@ -775,7 +815,48 @@ func (p *PanelController) renderCandidateSection() {
 		})
 	}, func() {
 		p.listEl = ui.List(p.candidates, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
+			cCopy := cand
 			ui.Row().
+				ContextMenu(func(m *ui.Menu) {
+					uikit.StyleMenu(m)
+					p.ChosenID.Set(cCopy.ID)
+					host := p.hostContext()
+					if cCopy.Activate != nil {
+						m.Item(i18n.T("打开 / 执行", "Open / Run")).OnClick(func() {
+							p.registry.RecordUse(cCopy.ID)
+							cCopy.Activate(host)
+						})
+					}
+					if cCopy.Mode == core.ModeInlineView && cCopy.FeatureCode != "" && host.OpenDetached != nil {
+						m.Item(i18n.T("在独立窗口中打开", "Open in Standalone Window")).OnClick(func() {
+							p.registry.RecordUse(cCopy.ID)
+							host.OpenDetached(cCopy.FeatureCode, cCopy.Payload)
+						})
+					}
+					if cCopy.SecondaryActions != nil {
+						acts := cCopy.SecondaryActions(host)
+						if len(acts) > 0 {
+							m.Separator()
+							for _, act := range acts {
+								aCopy := act
+								m.Item(aCopy.Title).OnClick(func() {
+									if aCopy.Run != nil {
+										aCopy.Run()
+									}
+								})
+							}
+						}
+					}
+					m.Separator()
+					m.Item(i18n.T("复制名称", "Copy Title")).OnClick(func() {
+						p.copyText(cCopy.Title)
+					})
+					if strings.TrimSpace(cCopy.Subtitle) != "" {
+						m.Item(i18n.T("复制详情文本", "Copy Subtitle")).OnClick(func() {
+							p.copyText(cCopy.Subtitle)
+						})
+					}
+				}).
 				Style(s.Dynamic(func() s.Attr {
 					if r.Selected() {
 						return uikit.SelectedRowStyle(candRowBase)

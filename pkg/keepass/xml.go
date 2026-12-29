@@ -35,7 +35,7 @@ func parseKDBXTime(raw string) time.Time {
 		return t.UTC()
 	}
 	// KDBX 4.0 Base64-encoded little-endian int64 seconds since 0001-01-01T00:00:00Z.
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 8 {
+	if b, err := base64.StdEncoding.DecodeString(stripWhitespace(s)); err == nil && len(b) == 8 {
 		secs := int64(binary.LittleEndian.Uint64(b))
 		return time.Unix(kdbxEpoch.Unix()+secs, 0).UTC()
 	}
@@ -54,6 +54,11 @@ func formatKDBXTime(t time.Time, v4 bool) string {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], uint64(secs))
 	return base64.StdEncoding.EncodeToString(b[:])
+}
+
+func isXMLTrue(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.EqualFold(s, "true") || s == "1"
 }
 
 // parseKDBXPayload decodes a KDBX XML document while XORing every <Value Protected="True">
@@ -84,6 +89,7 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 	)
 
 	var stack []ctxKind
+	var customDataParents []ctxKind
 	var groupStack []*Group
 	var entryStack []*Entry
 	var inHistory bool
@@ -129,10 +135,10 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 			name := t.Name.Local
 			curText.Reset()
 
-			// Any <Value Protected="True"> anywhere in the document must consume stream bytes.
+			// Any <Value Protected="True"> or <Value Protected="1"> anywhere in the document must consume stream bytes.
 			if name == "Value" {
 				p, _ := attrVal(t.Attr, "Protected")
-				curValueProtected = strings.EqualFold(p, "true")
+				curValueProtected = isXMLTrue(p)
 			}
 
 			switch name {
@@ -147,9 +153,9 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 			case "Binary":
 				if topCtx() == ctxMetaBinaries {
 					idStr, _ := attrVal(t.Attr, "ID")
-					curMetaBinID, _ = strconv.Atoi(idStr)
+					curMetaBinID, _ = strconv.Atoi(strings.TrimSpace(idStr))
 					compStr, _ := attrVal(t.Attr, "Compressed")
-					curMetaBinComp = strings.EqualFold(compStr, "true")
+					curMetaBinComp = isXMLTrue(compStr)
 					stack = append(stack, ctxBinary)
 				} else if topCtx() == ctxEntry {
 					curBinName = ""
@@ -176,6 +182,7 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 			case "Times":
 				stack = append(stack, ctxTimes)
 			case "CustomData":
+				customDataParents = append(customDataParents, topCtx())
 				stack = append(stack, ctxCustomData)
 			case "Item":
 				if topCtx() == ctxCustomData {
@@ -187,7 +194,7 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 			case "Value":
 				if topCtx() == ctxBinary {
 					if refStr, ok := attrVal(t.Attr, "Ref"); ok {
-						if ref, err := strconv.Atoi(refStr); err == nil {
+						if ref, err := strconv.Atoi(strings.TrimSpace(refStr)); err == nil {
 							curBinRef = ref
 							curBinHasRef = true
 						}
@@ -206,11 +213,13 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 			if name == "Value" {
 				val := text
 				if curValueProtected {
-					raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
-					if err == nil {
-						innerStream.XOR(raw)
-						val = string(raw)
+					cleanB64 := stripWhitespace(text)
+					raw, err := base64.StdEncoding.DecodeString(cleanB64)
+					if err != nil {
+						return nil, fmt.Errorf("keepass: decode protected Value Base64: %w", err)
 					}
+					innerStream.XOR(raw)
+					val = string(raw)
 				}
 				switch topCtx() {
 				case ctxString:
@@ -269,7 +278,7 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 				}
 			case "Binary":
 				if len(stack) >= 2 && stack[len(stack)-2] == ctxMetaBinaries {
-					raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
+					raw, err := base64.StdEncoding.DecodeString(stripWhitespace(text))
 					if err == nil {
 						if curMetaBinComp {
 							if decData, gErr := gzipDecompress(raw); gErr == nil {
@@ -287,7 +296,7 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 					stack = stack[:len(stack)-1]
 				}
 			case "UUID":
-				if u, err := ParseUUIDBase64(text); err == nil {
+				if u, err := ParseUUIDBase64(stripWhitespace(text)); err == nil {
 					if topCtx() == ctxEntry && len(entryStack) > 0 {
 						entryStack[len(entryStack)-1].UUID = u
 					} else if topCtx() == ctxGroup && len(groupStack) > 0 {
@@ -347,7 +356,7 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 				}
 			case "IsExpanded":
 				if topCtx() == ctxGroup && len(groupStack) > 0 {
-					groupStack[len(groupStack)-1].IsExpanded = strings.EqualFold(strings.TrimSpace(text), "true")
+					groupStack[len(groupStack)-1].IsExpanded = isXMLTrue(text)
 				}
 			case "Times":
 				if len(stack) > 0 {
@@ -386,12 +395,42 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 				}
 			case "Item":
 				if topCtx() == ctxCustomItem && curCustomKey != "" {
-					db.CustomData[curCustomKey] = curCustomVal
+					parent := ctxMeta
+					if len(customDataParents) > 0 {
+						parent = customDataParents[len(customDataParents)-1]
+					}
+					switch parent {
+					case ctxEntry:
+						if len(entryStack) > 0 {
+							e := entryStack[len(entryStack)-1]
+							if e.CustomData == nil {
+								e.CustomData = make(map[string]string)
+							}
+							e.CustomData[curCustomKey] = curCustomVal
+						}
+					case ctxGroup:
+						if len(groupStack) > 0 {
+							g := groupStack[len(groupStack)-1]
+							if g.CustomData == nil {
+								g.CustomData = make(map[string]string)
+							}
+							g.CustomData[curCustomKey] = curCustomVal
+						}
+					case ctxMeta:
+						db.CustomData[curCustomKey] = curCustomVal
+					}
 				}
 				if len(stack) > 0 {
 					stack = stack[:len(stack)-1]
 				}
-			case "Meta", "CustomData":
+			case "CustomData":
+				if len(customDataParents) > 0 {
+					customDataParents = customDataParents[:len(customDataParents)-1]
+				}
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			case "Meta":
 				if len(stack) > 0 {
 					stack = stack[:len(stack)-1]
 				}
@@ -405,6 +444,25 @@ func parseKDBXPayload(xmlData []byte, innerStream *innerStreamCipher, innerBins 
 	return db, nil
 }
 
+func writeCustomDataXML(buf *bytes.Buffer, indent string, cd map[string]string) {
+	if len(cd) == 0 {
+		return
+	}
+	buf.WriteString(indent + "<CustomData>\n")
+	keys := make([]string, 0, len(cd))
+	for k := range cd {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		buf.WriteString(indent + "\t<Item>\n")
+		writeTag(buf, indent+"\t\t", "Key", k)
+		writeTag(buf, indent+"\t\t", "Value", cd[k])
+		buf.WriteString(indent + "\t</Item>\n")
+	}
+	buf.WriteString(indent + "</CustomData>\n")
+}
+
 // buildKDBX4XML serializes db into a UTF-8 KDBX 4 XML payload, collecting binary attachments
 // for the inner header and XORing every <Value Protected="True"> strictly in document order.
 func buildKDBX4XML(db *Database, innerStream *innerStreamCipher) ([]byte, []Attachment, error) {
@@ -414,32 +472,18 @@ func buildKDBX4XML(db *Database, innerStream *innerStreamCipher) ([]byte, []Atta
 
 	gen := db.Generator
 	if gen == "" {
-		gen = "myterm"
+		gen = "myL4uncher"
 	}
 	name := db.Name
 	if name == "" {
-		name = "myterm"
+		name = "myL4uncher"
 	}
 
 	buf.WriteString("\t<Meta>\n")
 	writeTag(&buf, "\t\t", "Generator", gen)
 	writeTag(&buf, "\t\t", "DatabaseName", name)
 	writeTag(&buf, "\t\t", "DatabaseDescription", db.Description)
-	if len(db.CustomData) > 0 {
-		buf.WriteString("\t\t<CustomData>\n")
-		keys := make([]string, 0, len(db.CustomData))
-		for k := range db.CustomData {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			buf.WriteString("\t\t\t<Item>\n")
-			writeTag(&buf, "\t\t\t\t", "Key", k)
-			writeTag(&buf, "\t\t\t\t", "Value", db.CustomData[k])
-			buf.WriteString("\t\t\t</Item>\n")
-		}
-		buf.WriteString("\t\t</CustomData>\n")
-	}
+	writeCustomDataXML(&buf, "\t\t", db.CustomData)
 	buf.WriteString("\t</Meta>\n")
 
 	var bins []Attachment
@@ -477,6 +521,7 @@ func writeGroupXML(buf *bytes.Buffer, indent string, g *Group, innerStream *inne
 	} else {
 		writeTag(buf, indent+"\t", "IsExpanded", "False")
 	}
+	writeCustomDataXML(buf, indent+"\t", g.CustomData)
 
 	for _, e := range g.Entries {
 		if err := writeEntryXML(buf, indent+"\t", e, innerStream, bins, true); err != nil {
@@ -506,6 +551,7 @@ func writeEntryXML(buf *bytes.Buffer, indent string, e *Entry, innerStream *inne
 	writeTag(buf, indent+"\t\t", "LastAccessTime", formatKDBXTime(e.LastAccessed, true))
 	writeTag(buf, indent+"\t\t", "Expires", "False")
 	buf.WriteString(indent + "\t</Times>\n")
+	writeCustomDataXML(buf, indent+"\t", e.CustomData)
 
 	order := make([]string, 0, len(e.Fields))
 	seen := make(map[string]bool, len(e.Fields))

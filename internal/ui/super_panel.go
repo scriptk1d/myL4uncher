@@ -139,7 +139,29 @@ func (sp *SuperPanelController) View() {
 					})
 				}, func() {
 					sp.listEl = ui.List(sp.Items, func(c core.Candidate) string { return c.ID }, func(cand core.Candidate, r ui.ListRow) {
+						cCopy := cand
 						ui.Row().
+							ContextMenu(func(m *ui.Menu) {
+								uikit.StyleMenu(m)
+								sp.ChosenID.Set(cCopy.ID)
+								m.Item(i18n.T("立即执行", "Run Action")).OnClick(func() {
+									sp.activateCandidate(cCopy)
+								})
+								if cCopy.FeatureCode != "" && sp.MakeHostCtx != nil {
+									m.Item(i18n.T("在独立窗口中打开", "Open in Standalone Window")).OnClick(func() {
+										sp.ChosenID.Set(cCopy.ID)
+										sp.detachSelected()
+									})
+								}
+								if sp.MakeHostCtx != nil {
+									if host := sp.MakeHostCtx(); host.CopyText != nil {
+										m.Separator()
+										m.Item(i18n.T("复制动作标题", "Copy Title")).OnClick(func() {
+											host.CopyText(cCopy.Title)
+										})
+									}
+								}
+							}).
 							Style(s.Dynamic(func() s.Attr {
 								if r.Selected() {
 									return uikit.SelectedRowStyle(spRowBase)

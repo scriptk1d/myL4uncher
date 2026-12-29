@@ -3,6 +3,7 @@ package ui
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/calc"
@@ -52,6 +53,21 @@ func assertZeroUntracked(t *testing.T, label string, tt *ui.Tester) {
 	t.Helper()
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("%s had untracked signal reads: %v", label, u)
+	}
+}
+
+func waitForTesterText(t *testing.T, tt *ui.Tester, target string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		tt.Advance(0)
+		if tt.HasText(target) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %q; visible texts: %v", target, tt.Texts())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -831,7 +847,7 @@ func TestAllMigratedWorkbenchStatesAndSubTabsZeroUntracked(t *testing.T) {
 		if err := dt.Click("Create & Unlock Vault"); err != nil {
 			t.Fatalf("click Create & Unlock Vault: %v", err)
 		}
-		dt.Advance(0)
+		waitForTesterText(t, dt, "+ New Entry", 4*time.Second)
 		assertZeroUntracked(t, "keepass:unlocked", dt)
 
 		if err := dt.Click("+ New Entry"); err != nil {

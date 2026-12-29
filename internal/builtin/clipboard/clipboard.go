@@ -327,12 +327,49 @@ func (cs *clipSession) renderListPane() {
 			})
 		}, func() {
 			cs.listEl = ui.List(cs.filtered, func(e store.ClipEntry) string { return e.ID }, func(e store.ClipEntry, r ui.ListRow) {
-				ui.Row().Style(s.Dynamic(func() s.Attr {
-					if r.Selected() {
-						return clipRowChosen
-					}
-					return clipRowBase
-				})).Children(func() {
+				eCopy := e
+				ui.Row().
+					ContextMenu(func(m *ui.Menu) {
+						uikit.StyleMenu(m)
+						cs.chosenID.Set(eCopy.ID)
+						m.Item(i18n.T("复制到系统剪贴板", "Copy to Clipboard")).OnClick(func() {
+							cs.chosenID.Set(eCopy.ID)
+							cs.restoreSelected()
+						})
+						if eCopy.Pinned {
+							m.Item(i18n.T("取消固定", "Unpin Entry")).OnClick(func() {
+								cs.clipStore.TogglePin(eCopy.ID)
+							})
+						} else {
+							m.Item(i18n.T("固定此记录", "Pin Entry")).OnClick(func() {
+								cs.clipStore.TogglePin(eCopy.ID)
+							})
+						}
+						if eCopy.Kind == store.ClipText && cs.ctx.SwitchFeature != nil {
+							m.Separator()
+							m.Item(i18n.T("发送至 JSON 工作台", "Send to JSON Studio")).OnClick(func() {
+								cs.chosenID.Set(eCopy.ID)
+								cs.pipeSelectedTo("codec.json")
+							})
+							m.Item(i18n.T("发送至随手记便签", "Send to Markdown Notes")).OnClick(func() {
+								cs.chosenID.Set(eCopy.ID)
+								cs.pipeSelectedTo("notes.scratchpad")
+							})
+						}
+						m.Separator()
+						m.Item(i18n.T("删除此记录", "Delete Entry")).Danger().OnClick(func() {
+							cs.clipStore.Delete(eCopy.ID)
+						})
+						m.Item(i18n.T("清空全部未固定记录", "Clear Unpinned Entries")).Danger().OnClick(func() {
+							cs.clipStore.ClearUnpinned()
+						})
+					}).
+					Style(s.Dynamic(func() s.Attr {
+						if r.Selected() {
+							return clipRowChosen
+						}
+						return clipRowBase
+					})).Children(func() {
 					ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
 						prefix := ""
 						if e.Pinned {

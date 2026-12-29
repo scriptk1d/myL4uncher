@@ -816,8 +816,7 @@ func (ns *notesSession) renderFolderRow(relFolder, label string, depth, count in
 		})
 
 	btn.ContextMenu(func(m *ui.Menu) {
-		m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
-		m.ItemStyle(s.Radius(0))
+		uikit.StyleMenu(m)
 		m.Item(i18n.T("在此分类新建笔记", "New Note in Folder")).OnClick(func() {
 			ns.selFolder.Set(relCopy)
 			ns.createNewNoteInFolder(relCopy)
@@ -890,8 +889,7 @@ func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActi
 		})
 
 	btn.ContextMenu(func(m *ui.Menu) {
-		m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
-		m.ItemStyle(s.Radius(0))
+		uikit.StyleMenu(m)
 		canRead := !itCopy.Encrypted || itCopy.Unlocked
 		m.Item(i18n.T("复制笔记全文", "Copy Note Content")).Disabled(!canRead).OnClick(func() {
 			body := itCopy.Content

@@ -188,10 +188,31 @@ func IsThemeDark() bool {
 	return err != nil || pal == nil || pal.IsDark()
 }
 
-// ApplyRootSurface configures MyGo's root UI context with 0px sharp square corners and solid
-// opaque `nothing` OKLab theme surfaces. Only when transparentCanvas is true (the Wayland fixed-height
-// panel outer canvas) is the swapchain root left transparent outside the opaque panel card.
+// StyleMenu enforces 0px sharp square corners and 100% solid opaque theme surfaces on a custom context menu.
+func StyleMenu(m *ui.Menu) {
+	if m == nil {
+		return
+	}
+	m.Style(
+		s.Radius(0),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.BorderStrong),
+		s.Shadow(s.BoxShadow{}),
+	)
+	m.ItemStyle(s.Radius(0))
+}
+
+// ApplyRootSurface configures MyGo's root UI context with custom in-window drawn menus,
+// 0px sharp square corners, and 100% solid opaque `nothing` OKLab theme surfaces. Only when
+// transparentCanvas is true (the Wayland fixed-height panel outer canvas) is the swapchain
+// root left transparent outside the opaque panel card.
 func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
+	// Route every right-click context menu and popup menu (including TextInput, TextArea,
+	// editor.View, editor.DiffView, and custom ContextMenu elements) through MyGo's in-window
+	// custom renderer rather than OS/GTK system popup menus.
+	c.SetMenuPresentation(ui.PopoverMenus)
+
 	if transparentCanvas {
 		c.Root().Style(s.Of(s.Radius(0), s.Background(s.Transparent)))
 	} else {
@@ -257,7 +278,10 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 		effScheme := ResolveEffectiveScheme(mode, scheme, sysDark)
 		th, pal := theme.DeriveUIThemeByName(effScheme)
 
-		th.Radius = 0
+		// MyGo's themedRadius(8) on built-in menu/select panels computes max(8 + (th.Radius - 6), 0)
+		// and markdown CodeBlockRadius computes th.Radius + 2; setting -2 clamps every built-in
+		// control, menu panel, select popup, and markdown code block to an exact 0px square edge.
+		th.Radius = -2
 		th.Dark = pal == nil || pal.IsDark()
 
 		hiText := ContrastTextFor(th.Accent)
@@ -269,6 +293,8 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 		th.Surface = th.Surface.SRGB().Alpha(1.0)
 		th.SurfaceHover = th.SurfaceHover.SRGB().Alpha(1.0)
 		th.SurfacePressed = th.SurfacePressed.SRGB().Alpha(1.0)
+		th.Border = th.Border.SRGB().Alpha(1.0)
+		th.BorderStrong = th.BorderStrong.SRGB().Alpha(1.0)
 
 		c.SetTheme(th)
 	})

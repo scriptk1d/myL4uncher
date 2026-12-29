@@ -108,11 +108,16 @@ func ParseKeyFile(data []byte) ([]byte, error) {
 		return nil, errors.New("keepass: keyfile is empty")
 	}
 
-	trimmed := bytes.TrimSpace(data)
-	// Strip UTF-8 BOM if present.
-	trimmed = bytes.TrimPrefix(trimmed, []byte{0xef, 0xbb, 0xbf})
+	// Raw 32-byte binary keyfile takes precedence before text trimming.
+	if len(data) == 32 {
+		return append([]byte(nil), data...), nil
+	}
 
-	if bytes.HasPrefix(trimmed, []byte("<?xml")) || bytes.Contains(trimmed, []byte("<KeyFile>")) {
+	// Strip UTF-8 BOM before trimming whitespace so BOM + newline + 64-char hex or XML parses cleanly.
+	trimmed := bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	trimmed = bytes.TrimSpace(trimmed)
+
+	if bytes.HasPrefix(trimmed, []byte("<?xml")) || bytes.Contains(trimmed, []byte("<KeyFile")) {
 		var kf xmlKeyFile
 		if err := xml.Unmarshal(trimmed, &kf); err == nil {
 			ver := strings.TrimSpace(kf.Meta.Version)
@@ -143,10 +148,6 @@ func ParseKeyFile(data []byte) ([]byte, error) {
 				return decoded, nil
 			}
 		}
-	}
-
-	if len(data) == 32 {
-		return append([]byte(nil), data...), nil
 	}
 
 	if len(trimmed) == 64 {
@@ -358,22 +359,22 @@ func DeriveTransformedKey(compositeKey [32]byte, params VariantDictionary) ([32]
 		if !ok || len(salt) == 0 {
 			return [32]byte{}, errors.New("keepass: missing Argon2 salt parameter S")
 		}
-		const (
-			maxArgon2MemoryBytes = uint64(1 << 30) // 1 GiB upper bound
-			maxArgon2Iterations  = uint64(100)
-			maxAESKDFRounds      = uint64(100_000_000)
-		)
+		maxArgon2MemoryBytes := uint64(maxArgon2MemoryKiB) * 1024
 		memBytes, ok := asUint64(params["M"])
 		if !ok || memBytes < 1024 || memBytes > maxArgon2MemoryBytes || (memBytes/1024) > uint64(^uint32(0)) {
 			return [32]byte{}, errors.New("keepass: missing or out-of-bounds Argon2 memory parameter M")
 		}
 		iters, ok := asUint64(params["I"])
-		if !ok || iters == 0 || iters > maxArgon2Iterations || iters > uint64(^uint32(0)) {
+		if !ok || iters == 0 || iters > uint64(maxArgon2Iterations) || iters > uint64(^uint32(0)) {
 			return [32]byte{}, errors.New("keepass: missing or out-of-bounds Argon2 iterations parameter I")
 		}
 		par, ok := asUint32(params["P"])
-		if !ok || par == 0 || par > 64 {
+		if !ok || par == 0 || par > maxArgon2Parallelism {
 			return [32]byte{}, errors.New("keepass: missing or invalid Argon2 parallelism parameter P")
+		}
+		memKiB := uint32(memBytes / 1024)
+		if uint64(memKiB)*iters > maxArgon2WorkKiB {
+			return [32]byte{}, errors.New("keepass: Argon2 memory*iterations work exceeds safety limit")
 		}
 		ver := argon2Version13
 		if v, exists := params["V"]; exists {
@@ -390,7 +391,6 @@ func DeriveTransformedKey(compositeKey [32]byte, params VariantDictionary) ([32]
 		if a, ok := params["A"].([]byte); ok {
 			aad = a
 		}
-		memKiB := uint32(memBytes / 1024)
 		raw, err := deriveArgon2Key(mode, ver, compositeKey[:], salt, secret, aad, uint32(iters), memKiB, uint8(par), 32)
 		if err != nil {
 			return [32]byte{}, err
@@ -418,37 +418,41 @@ func DeriveTransformedKey(compositeKey [32]byte, params VariantDictionary) ([32]
 }
 
 // deriveAESKDF runs the official KeePass AES-256-ECB key transformation for `rounds` iterations,
-// followed by SHA-256 of the 32-byte result.
+// followed by a final SHA-256 hash over the two transformed 16-byte halves.
 func deriveAESKDF(compositeKey [32]byte, seed []byte, rounds uint64) ([32]byte, error) {
 	if len(seed) != 32 {
 		return [32]byte{}, errors.New("keepass: AES-KDF seed must be 32 bytes")
 	}
-	if rounds == 0 || rounds > 100_000_000 {
-		return [32]byte{}, errors.New("keepass: AES-KDF rounds out of bounds")
-	}
 	blk, err := aes.NewCipher(seed)
 	if err != nil {
-		return [32]byte{}, fmt.Errorf("keepass: AES-KDF cipher init: %w", err)
+		return [32]byte{}, err
 	}
-	var transformed [32]byte
-	copy(transformed[:], compositeKey[:])
+
+	var buf [32]byte
+	copy(buf[:], compositeKey[:])
+	left := buf[:16]
+	right := buf[16:32]
+
 	for i := uint64(0); i < rounds; i++ {
-		blk.Encrypt(transformed[:16], transformed[:16])
-		blk.Encrypt(transformed[16:], transformed[16:])
+		blk.Encrypt(left, left)
+		blk.Encrypt(right, right)
 	}
-	return sha256.Sum256(transformed[:]), nil
+
+	out := sha256.Sum256(buf[:])
+	clear(buf[:])
+	return out, nil
 }
 
 func asUint64(v any) (uint64, bool) {
 	switch tv := v.(type) {
 	case uint64:
 		return tv, true
-	case uint32:
-		return uint64(tv), true
 	case int64:
 		if tv < 0 {
 			return 0, false
 		}
+		return uint64(tv), true
+	case uint32:
 		return uint64(tv), true
 	case int32:
 		if tv < 0 {
@@ -461,9 +465,25 @@ func asUint64(v any) (uint64, bool) {
 }
 
 func asUint32(v any) (uint32, bool) {
-	u, ok := asUint64(v)
-	if !ok || u > 0xFFFFFFFF {
+	switch tv := v.(type) {
+	case uint32:
+		return tv, true
+	case int32:
+		if tv < 0 {
+			return 0, false
+		}
+		return uint32(tv), true
+	case uint64:
+		if tv > uint64(^uint32(0)) {
+			return 0, false
+		}
+		return uint32(tv), true
+	case int64:
+		if tv < 0 || uint64(tv) > uint64(^uint32(0)) {
+			return 0, false
+		}
+		return uint32(tv), true
+	default:
 		return 0, false
 	}
-	return uint32(u), true
 }

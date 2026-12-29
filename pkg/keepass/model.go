@@ -88,14 +88,16 @@ const (
 
 // HeaderInfo summarizes KDBX container metadata without requiring decryption credentials.
 type HeaderInfo struct {
-	MajorVersion uint16
-	MinorVersion uint16
-	CipherID     UUID
-	Cipher       CipherType
-	Compression  uint32
-	KDFID        UUID
-	KDF          KDFType
-	KDFParams    VariantDictionary
+	MajorVersion     uint16
+	MinorVersion     uint16
+	CipherID         UUID
+	Cipher           CipherType
+	Compression      uint32
+	InnerStreamID    uint32
+	KDFID            UUID
+	KDF              KDFType
+	KDFParams        VariantDictionary
+	PublicCustomData []byte
 }
 
 // FormatVersion returns a human-readable version string such as "4.0", "4.1", or "3.1".
@@ -103,17 +105,43 @@ func (h HeaderInfo) FormatVersion() string {
 	return fmt.Sprintf("%d.%d", h.MajorVersion, h.MinorVersion)
 }
 
+// KDFSummary formats a concise human-readable summary of the vault's KDF parameters.
+func (h HeaderInfo) KDFSummary() string {
+	switch h.KDF {
+	case KDFArgon2id, KDFArgon2d:
+		mem, okM := asUint64(h.KDFParams["M"])
+		iters, okI := asUint64(h.KDFParams["I"])
+		par, okP := asUint32(h.KDFParams["P"])
+		if okM && okI && okP {
+			mib := mem / (1024 * 1024)
+			if mib > 0 {
+				return fmt.Sprintf("%s (%d MiB, I=%d, P=%d)", h.KDF, mib, iters, par)
+			}
+			return fmt.Sprintf("%s (%d KiB, I=%d, P=%d)", h.KDF, mem/1024, iters, par)
+		}
+	case KDFAES:
+		if r, okR := asUint64(h.KDFParams["R"]); okR && r > 0 {
+			return fmt.Sprintf("%s (R=%d)", h.KDF, r)
+		}
+	}
+	return string(h.KDF)
+}
+
 // SaveOptions configures the format and cryptography used when writing a KDBX 4.0/4.1 file.
 type SaveOptions struct {
-	MinorVersion   uint16 // 0 for 4.0 (default), 1 for 4.1
-	Cipher         CipherType
-	KDF            KDFType
-	Compression    bool // true enables GZip compression (default)
-	InnerStreamID  uint32
-	Argon2Memory   uint64 // bytes (default 16 MiB for fast interactive use when unset)
-	Argon2Iters    uint64 // default 2
-	Argon2Parallel uint32 // default 2
-	AESRounds      uint64 // default 60000
+	MinorVersion     uint16 // 0 for 4.0 (default), 1 for 4.1
+	Cipher           CipherType
+	KDF              KDFType
+	Compression      bool // true enables GZip compression (default)
+	InnerStreamID    uint32
+	Argon2Memory     uint64 // bytes (default 16 MiB for fast interactive use when unset)
+	Argon2Iters      uint64 // default 2
+	Argon2Parallel   uint32 // default 2
+	Argon2Version    uint32 // 0x10 or 0x13 (default 0x13)
+	Argon2Secret     []byte
+	Argon2AAD        []byte
+	AESRounds        uint64 // default 60000
+	PublicCustomData []byte
 }
 
 // DefaultSaveOptions returns strong, interoperable KDBX 4.0 defaults (Argon2id + AES-256-CBC).
@@ -127,8 +155,60 @@ func DefaultSaveOptions() SaveOptions {
 		Argon2Memory:   16 * 1024 * 1024,
 		Argon2Iters:    2,
 		Argon2Parallel: 2,
+		Argon2Version:  argon2Version13,
 		AESRounds:      60000,
 	}
+}
+
+// SaveOptionsFromHeader derives lossless KDBX 4.x save parameters from an opened database's
+// HeaderInfo, preserving original cipher, KDF type, Argon2 M/I/P/V/K/A or AES-KDF rounds R,
+// compression setting, minor version (4.0 vs 4.1), inner stream cipher, and public custom data.
+func SaveOptionsFromHeader(h HeaderInfo) SaveOptions {
+	opts := DefaultSaveOptions()
+	if h.MajorVersion == kdbxMajor4 {
+		opts.MinorVersion = h.MinorVersion
+	}
+	if h.MajorVersion >= kdbxMajor3 {
+		opts.Compression = h.Compression == compressionGZip
+	}
+	switch h.Cipher {
+	case CipherAES256, CipherChaCha20, CipherTwofish:
+		opts.Cipher = h.Cipher
+	}
+	switch h.KDF {
+	case KDFArgon2id, KDFArgon2d, KDFAES:
+		opts.KDF = h.KDF
+	}
+	if h.InnerStreamID == InnerStreamSalsa20 || h.InnerStreamID == InnerStreamChaCha20 {
+		opts.InnerStreamID = h.InnerStreamID
+	}
+	if len(h.PublicCustomData) > 0 {
+		opts.PublicCustomData = append([]byte(nil), h.PublicCustomData...)
+	}
+	if h.KDFParams != nil {
+		if mem, ok := asUint64(h.KDFParams["M"]); ok && mem >= 8*1024 {
+			opts.Argon2Memory = mem
+		}
+		if iters, ok := asUint64(h.KDFParams["I"]); ok && iters > 0 {
+			opts.Argon2Iters = iters
+		}
+		if par, ok := asUint32(h.KDFParams["P"]); ok && par > 0 {
+			opts.Argon2Parallel = par
+		}
+		if ver, ok := asUint32(h.KDFParams["V"]); ok && (ver == argon2Version10 || ver == argon2Version13) {
+			opts.Argon2Version = ver
+		}
+		if sec, ok := h.KDFParams["K"].([]byte); ok && len(sec) > 0 {
+			opts.Argon2Secret = append([]byte(nil), sec...)
+		}
+		if aad, ok := h.KDFParams["A"].([]byte); ok && len(aad) > 0 {
+			opts.Argon2AAD = append([]byte(nil), aad...)
+		}
+		if rounds, ok := asUint64(h.KDFParams["R"]); ok && rounds > 0 {
+			opts.AESRounds = rounds
+		}
+	}
+	return opts
 }
 
 // StringField represents a key-value field on a KeePass entry.
@@ -145,7 +225,7 @@ type Attachment struct {
 	Protected bool
 }
 
-// Entry represents a KeePass entry including custom fields, attachments, and history.
+// Entry represents a KeePass entry including custom fields, attachments, custom data, and history.
 type Entry struct {
 	UUID         UUID
 	IconID       int
@@ -153,6 +233,7 @@ type Entry struct {
 	Fields       map[string]StringField
 	FieldOrder   []string
 	Attachments  []Attachment
+	CustomData   map[string]string
 	History      []Entry
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
@@ -365,15 +446,16 @@ func (e *Entry) SSHPrivateKey() string {
 
 // Group represents a hierarchical KeePass folder containing subgroups and entries.
 type Group struct {
-	UUID        UUID
-	Name        string
-	Notes       string
-	IconID      int
-	Groups      []*Group
-	Entries     []*Entry
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-	IsExpanded  bool
+	UUID       UUID
+	Name       string
+	Notes      string
+	IconID     int
+	Groups     []*Group
+	Entries    []*Entry
+	CustomData map[string]string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	IsExpanded bool
 }
 
 // NewGroup initializes a Group with a random UUID and current timestamps.
@@ -413,11 +495,11 @@ type Database struct {
 // NewDatabase creates a fresh empty KeePass database with a Root group.
 func NewDatabase(name string) *Database {
 	if strings.TrimSpace(name) == "" {
-		name = "myterm"
+		name = "myL4uncher"
 	}
 	return &Database{
 		Name:       name,
-		Generator:  "myterm",
+		Generator:  "myL4uncher",
 		Root:       NewGroup(name),
 		CustomData: make(map[string]string),
 	}
