@@ -7,7 +7,7 @@ require (
 	github.com/egoist/mygo v1.0.0-beta.17
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/klauspost/compress v1.21.0
-	github.com/scriptk1d/nothing v0.5.2-0.20261229093655-16be48fe54c5
+	github.com/scriptk1d/nothing v0.6.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0

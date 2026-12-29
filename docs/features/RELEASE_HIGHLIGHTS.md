@@ -4,6 +4,13 @@ Detailed changelog and architectural highlights across `myL4uncher` releases.
 
 ---
 
+## v0.4.0 -- `nothing` v0.6.0 Component Alignment & Elevated Online Updates
+
+- **`nothing` v0.6.0 Upgrade & Control Alignment**: Upgraded `github.com/scriptk1d/nothing` to `v0.6.0`, eliminated duplicate updater logic in favor of `github.com/scriptk1d/nothing/updater`, and migrated `uikit.ToggleSwitch` directly to `github.com/scriptk1d/nothing/input.SwitchWithOptions` (keeping automatic `0px` sharp industrial rendering under `Theme.Radius <= 0` with GPU-animated glide and keyboard activation).
+- **Accurate Linux/macOS/Windows Install Detection**: Now probes `FLATPAK_ID` / `/.flatpak-info`, `APPIMAGE`, `dpkg -S <exe>`, `rpm -qf <exe>`, `/etc/os-release` distro affinity, macOS `.app` bundles, Windows `ProgramFiles`, and target directory writability (fixing `/opt/` system-package detection).
+- **Cross-Platform Privilege Elevation & Inline `sudo` Prompt**: Added a full elevation fallback chain (`euid == 0` → inline masked `sudo -S` / `doas` password prompt → `NOPASSWD` `sudo -n` / `doas -n` → desktop `pkexec` Polkit prompt; `osascript` on macOS) supporting `dnf`/`zypper`/`yum`/`rpm`, `apt-get`/`dpkg`, and non-writable portable targets such as `/opt/`.
+- **Settings Online Updates UX**: Displays the detected runtime environment and write permissions, adds candidate format selection chips when multiple compatible packages exist, caches the verified download across privilege retries, and automatically relaunches the newly installed binary (`/usr/bin/myl4uncher` or `/opt/myl4uncher/myl4uncher`).
+
 ## v0.3.0 -- In-App Online Updates (GitHub Releases)
 
 - **Pure-Go Online Updater (`pkg/updater`)**: Non-blocking GitHub Releases checker supporting bidirectional **Stable / Pre-release** channel switching, SemVer 2.0.0 comparison, runtime install-method detection (Flatpak / DEB / RPM / macOS `.app` / Windows NSIS / Portable), and automatic OS+architecture asset matching.

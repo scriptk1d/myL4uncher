@@ -10,6 +10,7 @@ import (
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/icons"
+	"github.com/scriptk1d/nothing/input"
 	"github.com/scriptk1d/nothing/theme"
 )
 
@@ -565,76 +566,17 @@ func IconButton(icon *ui.SVG, label string, active func() bool, onClick func()) 
 	return btn
 }
 
-// ToggleSwitch renders a crisp zero-radius (90-degree square) accessible boolean switch built on
-// `ui.SwitchBase(sig)`. Preserves native click + Space/Enter toggling and fires onChange via `ui.Watch`.
+// ToggleSwitch wraps github.com/scriptk1d/nothing/input.SwitchWithOptions, inheriting automatic
+// 0px sharp industrial corners when Theme.Radius <= 0, GPU glide animation, and Space/Enter toggling.
 func ToggleSwitch(sig *ui.Signal[bool], accessibleLabel string, displayLabel string, onChange func(bool)) ui.Element {
-	if onChange != nil {
-		ready := false
-		ui.Watch(sig.Get, func(val, _ bool) {
-			if !ready {
-				ready = true
-				return
-			}
-			onChange(val)
-		})
-	}
-	lbl := accessibleLabel
-	if lbl == "" {
-		lbl = displayLabel
-	}
-	el := ui.SwitchBase(sig).
-		Label(lbl).
-		Style(
-			s.Direction(s.Horizontal),
-			s.Align(s.Center),
-			s.Gap(8),
-			s.Cursor(s.CursorPointer),
-			s.Shrink(0),
-			s.Radius(0),
-		)
-	el.Children(func() {
-		ui.Box().Style(s.Dynamic(func() s.Attr {
-			on := sig.Get()
-			trackBg := s.Palette.Surface
-			trackBorder := s.Palette.BorderStrong
-			if on {
-				trackBg = s.Palette.Accent
-				trackBorder = s.Palette.Accent
-			}
-			return s.Of(
-				s.Width(38),
-				s.Height(20),
-				s.Padding(2),
-				s.Radius(0),
-				s.Direction(s.Horizontal),
-				s.Align(s.Center),
-				s.Background(trackBg),
-				s.BorderWidth(1),
-				s.BorderColor(trackBorder),
-				s.Shrink(0),
-			)
-		})).Children(func() {
-			ui.Show(sig.Get, func() {
-				ui.Box().Style(s.Grow(1))
-			})
-			ui.Box().Style(s.Dynamic(func() s.Attr {
-				knobCol := s.Palette.TextMuted
-				if sig.Get() {
-					knobCol = s.RGB(255, 255, 255)
-				}
-				return s.Of(
-					s.Width(14),
-					s.Height(14),
-					s.Radius(0),
-					s.Background(knobCol),
-					s.Shrink(0),
-				)
-			}))
-		})
-		if displayLabel != "" {
-			ui.Text(displayLabel).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text), s.SingleLine(true))
-		}
+	el := input.SwitchWithOptions(sig, input.SwitchOptions{
+		Label:    displayLabel,
+		Tone:     input.ToneAccent,
+		OnChange: onChange,
 	})
+	if accessibleLabel != "" {
+		el.Label(accessibleLabel)
+	}
 	return el
 }
 
