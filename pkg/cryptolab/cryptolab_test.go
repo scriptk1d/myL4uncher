@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 myterm contributors
+// Copyright (c) 2026 scriptk1d
 // MIT NO Anthropic License
 
 /**
@@ -59,7 +59,7 @@ func TestCatalogAndCategories(t *testing.T) {
 }
 
 func TestEncodingRoundTripsAndVectors(t *testing.T) {
-	sample := []byte("Hello, myterm v2.3.0! \x00\x01\xff")
+	sample := []byte("Hello, myL4uncher v0.4.0! \x00\x01\xff")
 
 	pairs := []struct {
 		enc, dec string
@@ -246,7 +246,7 @@ func TestRFCVectorsSymmetricAndHash(t *testing.T) {
 }
 
 func TestSymmetricAllModesAndInvertRecipe(t *testing.T) {
-	plain := []byte("Confidential telemetry payload for myterm!")
+	plain := []byte("Confidential telemetry payload for myL4uncher!")
 
 	// Test multi-step Encrypt -> Base64 and InvertRecipe.
 	encSteps := []RecipeStep{
@@ -372,21 +372,21 @@ func TestAsymmetricJWTAndCertInspect(t *testing.T) {
 	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(42),
-		Subject:      pkix.Name{CommonName: "myterm.local"},
+		Subject:      pkix.Name{CommonName: "myl4uncher.local"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
-		DNSNames:     []string{"myterm.local"},
+		DNSNames:     []string{"myl4uncher.local"},
 	}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ecPriv.PublicKey, ecPriv)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	insp := mustBake(t, certPEM, []RecipeStep{{ID: "c", OpID: "pem_cert_inspect"}})
-	if !strings.Contains(string(insp.Output), "myterm.local") || !strings.Contains(string(insp.Output), "SHA-256 Fingerprint") {
+	if !strings.Contains(string(insp.Output), "myl4uncher.local") || !strings.Contains(string(insp.Output), "SHA-256 Fingerprint") {
 		t.Fatalf("cert inspect missing fields: %s", insp.Output)
 	}
 }
 
 func TestCompressionAndBombProtection(t *testing.T) {
-	sample := bytes.Repeat([]byte("myterm compression test line 0123456789\n"), 50)
+	sample := bytes.Repeat([]byte("myl4uncher compression test line 0123456789\n"), 50)
 	for _, pair := range [][2]string{
 		{"gzip_compress", "gzip_decompress"},
 		{"zlib_compress", "zlib_decompress"},

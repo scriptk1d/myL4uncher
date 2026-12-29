@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 myterm contributors
+// Copyright (c) 2026 scriptk1d
 // MIT NO Anthropic License
 
 /**
@@ -183,7 +183,7 @@ func BuiltinPresets() []RecipePreset {
 			ID:          "aes_gcm_b64_encrypt",
 			Name:        "AES-256-GCM Encrypt -> Base64",
 			Summary:     "Encrypt plaintext with AES-256-GCM (deterministic nonce) and encode output as Base64.",
-			SampleInput: "service-token=myterm-v2.3.0-secret",
+			SampleInput: "service-token=myl4uncher-v0.4.0-secret",
 			Steps: []RecipeStep{
 				{ID: "p1", OpID: "aes_encrypt", Params: map[string]string{
 					"mode":       "GCM",
@@ -211,7 +211,7 @@ func BuiltinPresets() []RecipePreset {
 			ID:          "hash_triage_report",
 			Name:        "Hash & Checksum Triage Report",
 			Summary:     "Compute MD5, SHA-1, SHA-256, SHA-512, SHA3-256, Keccak-256, BLAKE2b-256, and CRCs in one pass.",
-			SampleInput: "myterm",
+			SampleInput: "myL4uncher",
 			Steps: []RecipeStep{
 				{ID: "p1", OpID: "hash_all"},
 			},
@@ -255,7 +255,7 @@ func BuiltinPresets() []RecipePreset {
 			ID:          "ssh_key_inspect",
 			Name:        "OpenSSH Key Fingerprint Inspector",
 			Summary:     "Inspect an OpenSSH public key algorithm, comment, and SHA-256 fingerprint.",
-			SampleInput: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@myterm.dev",
+			SampleInput: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@myl4uncher.dev",
 			Steps: []RecipeStep{
 				{ID: "p1", OpID: "pem_cert_inspect"},
 			},

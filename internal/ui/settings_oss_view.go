@@ -14,6 +14,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/input"
 )
 
 type ossSettingsState struct {
@@ -210,21 +211,13 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
 			ui.Text("SecretAccessKey").Style(s.Width(156), s.FontSize(12.5), s.NoShrink(true))
-			ui.Dynamic(func() {
-				show := sc.oss.showSecretKey.Get()
-				inp := ui.TextInput(sc.oss.secretKey).Placeholder("••••••••••••")
-				if !show {
-					inp.Password(true)
-				}
-				inp.Label("SecretAccessKey").Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
-			})
-			uikit.SecondaryButtonSM(func() string {
-				if sc.oss.showSecretKey.Get() {
-					return i18n.T("隐藏", "Hide")
-				}
-				return i18n.T("显示", "Show")
-			}, func() {
-				sc.oss.showSecretKey.Set(!sc.oss.showSecretKey.Peek())
+			uikit.PasswordInput(sc.oss.secretKey, input.PasswordOptions{
+				Placeholder: "••••••••••••",
+				Label:       "SecretAccessKey",
+				Font:        "monospace",
+				FontSize:    12,
+				RevealSig:   sc.oss.showSecretKey,
+				OuterStyle:  []s.Attr{s.Grow(1), s.Background(s.Palette.Surface)},
 			})
 		})
 
@@ -247,20 +240,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			if msg == "" {
 				return
 			}
-			col := s.Palette.Accent
-			if sc.oss.statusErr.Get() {
-				col = s.Palette.Danger
-			}
-			ui.Row().Style(
-				s.Direction(s.Horizontal),
-				s.Padding(6, 10),
-				s.Width(s.Fill),
-				s.Background(s.Palette.Background),
-				s.BorderWidth(1, 1, 1, 3),
-				s.BorderColor(col),
-			).Children(func() {
-				ui.Text(msg).Style(s.FontSize(12), s.TextColor(col))
-			})
+			uikit.InlineAlert(msg, sc.oss.statusErr.Get())
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {

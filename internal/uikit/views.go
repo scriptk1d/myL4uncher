@@ -8,6 +8,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/button"
+	"github.com/scriptk1d/nothing/card"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
@@ -341,19 +343,16 @@ func SelectedRowStyle(base s.Attr) s.Attr {
 
 // --- Zero-Radius Wrappers over Upstream `github.com/scriptk1d/nothing/components` ---
 
-// Card renders a solid zero-radius surface container.
+// Card delegates directly to upstream `nothing/card.Card` (0px sharp under Theme.Radius <= 0).
 func Card(children func(), extraStyle ...s.Attr) ui.Element {
-	return ui.Column().
-		Style(
-			CardBox,
-			s.Of(extraStyle...),
-		).
-		Children(children)
+	attrs := []s.Attr{s.Padding(14), s.Gap(10)}
+	attrs = append(attrs, extraStyle...)
+	return card.Card(children, attrs...)
 }
 
-// SectionHeader delegates to upstream `nothing/components.SectionHeader`.
+// SectionHeader delegates directly to upstream `nothing/card.Header`.
 func SectionHeader(icon *ui.SVG, title, subtitle string, trailing func()) ui.Element {
-	return components.SectionHeader(icon, title, subtitle, trailing)
+	return card.Header(icon, title, subtitle, trailing)
 }
 
 // PrimaryButton renders an upstream `nothing/components.PrimaryButton` with 0px square corners.
@@ -381,44 +380,48 @@ func DangerButtonSM[T ui.StringValue](label T, onClick func()) ui.Element {
 	return components.DangerButtonSM(label, onClick).Style(s.Radius(0))
 }
 
-// ChipButton renders a sharp 0px-radius selectable chip.
+// LoadingButtonSM delegates to upstream `nothing/button.Loading` for 24px busy toolbar buttons.
+func LoadingButtonSM(label string) ui.Element {
+	return button.Loading(label, button.VariantPrimary, button.SizeSM)
+}
+
+// ChipButton delegates to upstream `nothing/button.Render` (`VariantChip`, `SizeSM`) with solid Surface background.
 func ChipButton(text, tip string, active bool, onClick func()) ui.Element {
-	fg := s.Palette.Text
-	bg := s.Palette.Surface
-	border := s.Palette.Border
-	weight := s.Regular
-	if active {
-		fg = s.Palette.Accent
-		bg = s.Palette.SurfaceHover
-		border = s.Palette.Accent
-		weight = s.Semibold
+	el := button.Render(button.Options{
+		Label:   text,
+		Tooltip: tip,
+		Variant: button.VariantChip,
+		Size:    button.SizeSM,
+		Active:  active,
+		OnClick: onClick,
+	})
+	if !active {
+		el.Style(s.Background(s.Palette.Surface))
 	}
-	btn := ui.ButtonBase().
-		Label(text).
-		Tooltip(tip).
-		Style(
-			s.Height(24),
-			s.Padding(0, 9),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Radius(0),
-			s.Background(bg),
-			s.BorderWidth(1),
-			s.BorderColor(border),
-			s.TextColor(fg),
-			s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
-			s.Cursor(s.CursorPointer),
-			s.Shrink(0),
-		)
-	if onClick != nil {
-		btn = btn.OnClick(onClick)
+	return el
+}
+
+// PasswordInput wraps upstream `nothing/input.Password`, providing a focus-preserving inline eye toggle.
+func PasswordInput(sig *ui.Signal[string], opts input.PasswordOptions) ui.Element {
+	return input.Password(sig, opts)
+}
+
+// InlineAlert renders a 100% solid opaque status banner with a 3px left semantic border.
+func InlineAlert(message string, isError bool) ui.Element {
+	col := s.Palette.Accent
+	if isError {
+		col = s.Palette.Danger
 	}
-	return btn.Children(func() {
-		ui.Text(text).Style(
-			s.FontSize(11),
-			s.FontWeight(weight),
-			s.SingleLine(true),
-		)
+	return ui.Row().Style(
+		s.Direction(s.Horizontal),
+		s.Padding(6, 10),
+		s.Width(s.Fill),
+		s.Radius(0),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1, 1, 1, 3),
+		s.BorderColor(col),
+	).Children(func() {
+		ui.Text(message).Style(s.FontSize(12), s.TextColor(col))
 	})
 }
 

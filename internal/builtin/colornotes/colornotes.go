@@ -852,10 +852,10 @@ func (is *imageInfoSession) Actions() []core.ActionItem {
 func (is *imageInfoSession) Render() {
 	ui.Column().Style(uikit.PageFill).Children(func() {
 		ui.Row().Style(uikit.ToolbarRow).Children(func() {
-			ui.PrimaryButton(i18n.TFunc("选择图片…", "Pick Image…")).Style(uikit.SquareControl).OnClick(is.pickImageFile)
-			ui.Button(i18n.TFunc("从剪贴板读取", "Paste Clipboard")).Style(uikit.SquareControl).OnClick(is.pasteFromClipboard)
+			uikit.PrimaryButtonSM(i18n.TFunc("选择图片…", "Pick Image…"), is.pickImageFile)
+			uikit.SecondaryButtonSM(i18n.TFunc("从剪贴板读取", "Paste Clipboard"), is.pasteFromClipboard)
 			ui.Spacer()
-			ui.Button(i18n.TFunc("保存 PNG…", "Save PNG…")).Style(uikit.SquareControl).OnClick(is.savePNG)
+			uikit.SecondaryButtonSM(i18n.TFunc("保存 PNG…", "Save PNG…"), is.savePNG)
 		})
 		ui.Divider()
 		ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(12)).Children(func() {
@@ -902,7 +902,7 @@ func (is *imageInfoSession) Render() {
 								ui.Text(fmt.Sprintf("rgb(%d, %d, %d)  ·  %s  ·  %.1f%%", swCopy.R, swCopy.G, swCopy.B, formatOKLCH(swCopy.R, swCopy.G, swCopy.B), swCopy.Share*100)).
 									Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 							})
-							ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() {
+							uikit.SecondaryButtonSM(cpLbl, func() {
 								if is.ctx.CopyText != nil {
 									is.ctx.CopyText(swCopy.Hex)
 								}
@@ -911,7 +911,7 @@ func (is *imageInfoSession) Render() {
 								}
 							})
 							if is.ctx.SwitchFeature != nil {
-								ui.Button(openLbl).Style(uikit.SquareControl).OnClick(func() {
+								uikit.SecondaryButtonSM(openLbl, func() {
 									is.ctx.SwitchFeature("color.convert", core.InspectText(swCopy.Hex))
 								})
 							}

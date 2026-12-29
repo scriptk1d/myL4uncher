@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 scriptk1d
+
 /**
  * @file pathsec.go
  * @brief Cross-platform path traversal confinement, symlink escape prevention, filename sanitization,
  *        terminal ANSI/OSC escape stripping, and shell-safe path/directory command builders.
  * @ingroup sysfallback
  */
-package httpfileshare
+package sysfallback
 
 import (
 	"errors"

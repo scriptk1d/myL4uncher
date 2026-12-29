@@ -159,13 +159,13 @@ func (p *PanelController) MountFeature(featureCode string, payload core.Payload)
 		}
 		if p.cb.OnOpenDetached != nil {
 			p.hide()
-			p.cb.OnOpenDetached(feat.Code, payload)
+			p.cb.OnOpenDetached(featureCode, payload)
 			return true
 		}
 	}
 	p.SubInput = ui.NewSignal("")
 	p.SubPlaceholder = ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
-	sess := prov.OpenSession(p.makeSessionContext(feat.Code, p.Query.Peek(), payload))
+	sess := prov.OpenSession(p.makeSessionContext(featureCode, p.Query.Peek(), payload))
 	if sess == nil {
 		return false
 	}
@@ -198,8 +198,9 @@ func (p *PanelController) ExitSession() {
 	}
 	sess.Close()
 	p.subInputMounted = false
-	p.ActiveSession.Set(nil)
 	p.SubInput = ui.NewSignal("")
+	p.SubPlaceholder = ui.NewSignal("")
+	p.ActiveSession.Set(nil)
 	p.UnfoldEmpty.Set(false)
 	p.syncHeight()
 	if p.mainInputMounted {
@@ -220,14 +221,10 @@ func (p *PanelController) DetachActive() {
 			if _, _, prov, found := p.registry.LookupFeature(cand.FeatureCode); found && p.cb.OnDetachSession != nil {
 				subSig := ui.NewSignal("")
 				subPh := ui.NewSignal(i18n.T("输入子查询或内容…", "Filter or type input…"))
-				newSess := prov.OpenSession(core.SessionContext{
-					FeatureCode:    cand.FeatureCode,
-					Query:          p.Query.Peek(),
-					Payload:        cand.Payload,
-					SubInput:       subSig,
-					SubPlaceholder: subPh,
-					CopyText:       p.copyText,
-				})
+				sctx := p.makeSessionContext(cand.FeatureCode, p.Query.Peek(), cand.Payload)
+				sctx.SubInput = subSig
+				sctx.SubPlaceholder = subPh
+				newSess := prov.OpenSession(sctx)
 				if newSess != nil {
 					p.hide()
 					p.cb.OnDetachSession(newSess, subSig, subPh)
@@ -309,10 +306,6 @@ func (p *PanelController) hostContext() core.HostContext {
 					p.hide()
 					p.cb.OnOpenWindowSess(sess)
 				}
-				return
-			}
-			if p.MountFeature(sess.FeatureCode(), p.effectivePayload()) {
-				sess.Close()
 				return
 			}
 			p.EnterSession(sess)
@@ -636,7 +629,7 @@ func (p *PanelController) registerShortcuts() {
 		}
 	})
 	ui.Shortcut(0, ui.KeyBackspace, func() {
-		if p.ActiveSession.Peek() != nil && p.SubInput.Peek() == "" {
+		if sess := p.ActiveSession.Peek(); sess != nil && sess.FeatureCode() != "notes.scratchpad" && p.subInputMounted && p.SubInput.Peek() == "" {
 			p.ExitSession()
 		} else if p.ActiveSession.Peek() == nil && p.Query.Peek() == "" && !p.Attached.Peek().IsEmpty() {
 			p.Attached.Set(core.Payload{})
@@ -723,7 +716,7 @@ func (p *PanelController) renderOmniBar() {
 							ui.Icon(ic).Style(s.Width(13), s.Height(13))
 						}
 						ui.Text(sess.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
-						ui.Text("×").Style(s.FontSize(13), s.Opacity(0.75))
+						ui.Text("×").Style(s.FontSize(13), s.TextColor(s.Palette.AccentText))
 					})
 
 					subInp := ui.TextInput(p.SubInput).
@@ -868,7 +861,12 @@ func (p *PanelController) renderCandidateSection() {
 					ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
 						ui.Text(cand.Title).Style(s.SingleLine(true), s.FontSize(13.5), s.FontWeight(s.Semibold))
 						if cand.Subtitle != "" {
-							ui.Text(cand.Subtitle).Style(s.SingleLine(true), s.FontSize(11), s.Opacity(0.84))
+							ui.Text(cand.Subtitle).Style(s.SingleLine(true), s.FontSize(11), s.Dynamic(func() s.Attr {
+								if r.Selected() {
+									return s.TextColor(s.Palette.AccentText)
+								}
+								return s.TextColor(s.Palette.TextMuted)
+							}))
 						}
 					})
 					if cand.Badge != "" {
@@ -876,9 +874,9 @@ func (p *PanelController) renderCandidateSection() {
 							if r.Selected() {
 								return s.Of(
 									uikit.BadgePill,
-									s.Background(s.Palette.AccentText.Alpha(0.16)),
-									s.TextColor(s.Palette.AccentText),
-									s.BorderColor(s.Palette.AccentText.Alpha(0.32)),
+									s.Background(s.Palette.Surface),
+									s.TextColor(s.Palette.Text),
+									s.BorderColor(s.Palette.AccentText),
 								)
 							}
 							return uikit.BadgePill
@@ -890,7 +888,12 @@ func (p *PanelController) renderCandidateSection() {
 							return strconv.Itoa(idx + 1)
 						}
 						return ""
-					}).Style(s.Font("monospace"), s.FontSize(10.5), s.Opacity(0.70), s.Width(14), s.NoShrink(true))
+					}).Style(s.Font("monospace"), s.FontSize(10.5), s.Width(14), s.NoShrink(true), s.Dynamic(func() s.Attr {
+						if r.Selected() {
+							return s.TextColor(s.Palette.AccentText)
+						}
+						return s.TextColor(s.Palette.TextMuted)
+					}))
 				})
 		}).Select(p.ChosenID).
 			RowHeight(PanelRowHeight).

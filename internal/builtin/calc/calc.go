@@ -928,7 +928,7 @@ func (cs *calcSession) Render() {
 		ui.Show(func() bool { return len(cs.tape.Get()) > 0 }, func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
 				ui.Text(i18n.TFunc("历史计算纸带", "Recent Tape")).Style(uikit.SectionHeading, s.Grow(1))
-				ui.Button(i18n.TFunc("清空", "Clear")).Style(uikit.SquareControl).OnClick(func() {
+				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
 					cs.provider.clearHistory()
 					cs.tape.Set(nil)
 				})
@@ -937,12 +937,12 @@ func (cs *calcSession) Render() {
 				ui.Row().Style(uikit.CardRow).Children(func() {
 					ui.Text(it.Input).Style(s.Width(200), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 					ui.Text("= "+it.Primary).Style(uikit.MonoValue, s.FontWeight(s.Bold))
-					ui.Button(i18n.TFunc("填入", "Reuse")).Style(uikit.SquareControl).OnClick(func() {
+					uikit.SecondaryButtonSM(i18n.TFunc("填入", "Reuse"), func() {
 						if cs.ctx.SubInput != nil {
 							cs.ctx.SubInput.Set(it.Input)
 						}
 					})
-					ui.Button(i18n.TFunc("复制", "Copy")).Style(uikit.SquareControl).OnClick(func() {
+					uikit.SecondaryButtonSM(i18n.TFunc("复制", "Copy"), func() {
 						cs.copyWithToast(it.Primary)
 					})
 				})

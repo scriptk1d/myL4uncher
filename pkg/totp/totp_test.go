@@ -21,12 +21,12 @@ func TestRFC6238VectorsAndOTPAuthURI(t *testing.T) {
 		t.Fatalf("unexpected 6-digit code at T=59: got %s (rem=%d), want 287082 (rem=1)", code59, rem)
 	}
 
-	uri := "otpauth://totp/myterm:ops@bastion?secret=" + rfcSeed + "&issuer=myterm&algorithm=SHA1&digits=8&period=30"
+	uri := "otpauth://totp/myL4uncher:ops@bastion?secret=" + rfcSeed + "&issuer=myL4uncher&algorithm=SHA1&digits=8&period=30"
 	cfg, err := totp.Parse(uri)
 	if err != nil {
 		t.Fatalf("Parse(otpauth): %v", err)
 	}
-	if cfg.Issuer != "myterm" || cfg.Account != "ops@bastion" || cfg.Digits != 8 {
+	if cfg.Issuer != "myL4uncher" || cfg.Account != "ops@bastion" || cfg.Digits != 8 {
 		t.Fatalf("parsed metadata mismatch: %+v", cfg)
 	}
 	code8, _, err := cfg.GenerateAt(time.Unix(59, 0))

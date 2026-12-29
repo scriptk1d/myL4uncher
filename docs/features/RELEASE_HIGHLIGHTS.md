@@ -4,6 +4,13 @@ Detailed changelog and architectural highlights across `myL4uncher` releases.
 
 ---
 
+## v0.4.1 -- Deep Codebase Audit, Full `nothing` v0.6.0 & `sysfallback` Reuse & Bilingual Documentation Suite
+
+- **Expanded `nothing` v0.6.0 Component Reuse**: Delegated `uikit.Card`, `SectionHeader`, `ChipButton`, `LoadingButtonSM`, and `PasswordInput` directly to `nothing/card`, `nothing/button`, and `nothing/input.Password` (eliminating focus/caret loss on secret reveal toggles and replacing all 19 raw `ui.Button` instances across built-in modules); added live duplicate-hotkey detection via `nothing/keymap.DetectConflicts`, file size formatting via `nothing/explorer.FormatSize`, and vector glyphs via `nothing/icons`.
+- **Shared Cross-Platform Infrastructure (`pkg/sysfallback`, `pkg/updater`, `pkg/nettopo`)**: Unified host shell/binary discovery, symlink-safe path confinement (`ConfineLocalPathWithSymlinkCheck`), POSIX multi-tier privilege wrappers, and Windows UTF-8/codepage & hidden-console helpers into `pkg/sysfallback`; added atomic macOS `.app.zip`/`.dmg` (`ditto`/`hdiutil`/`osascript`) and Windows PowerShell (`/D=<TargetDir>`, `.exe.old` rollback, UAC `-Verb RunAs`) update installers with unit tests; synced Darwin/BSD/Linux `nettopo` parsers and tests.
+- **Bug & Solid-Surface Invariant Fixes**: Fixed cross-tool feature piping (`clipboard` `-> JSON`, `navigator` `-> Hash` / `-> Diff`) with transparent `codec.*` -> `crypto.*` alias resolution; moved `navigator.files` directory listing off the GPU UI thread; removed all `.Alpha(<1)` and `s.Opacity(<1)` translucent styles across `panel_view`, `super_panel`, and `clipboard`; eliminated input teardown while filtering tools in Settings; hardened session detach/exit ordering, cancelable update downloads, and dynamic version reading in `build.sh`/`build.ps1`/`build.bat`.
+- **Complete Bilingual Documentation & CI Parity Gates**: Rewrote `README.md`, added `README.zh-CN.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, updated `docs/architecture.md`, and published 24 paired `docs/en/` and `docs/zh-CN/` guides/manuals enforced by CI 1-to-1 parity and link validation.
+
 ## v0.4.0 -- `nothing` v0.6.0 Component Alignment & Elevated Online Updates
 
 - **`nothing` v0.6.0 Upgrade & Control Alignment**: Upgraded `github.com/scriptk1d/nothing` to `v0.6.0`, eliminated duplicate updater logic in favor of `github.com/scriptk1d/nothing/updater`, and migrated `uikit.ToggleSwitch` directly to `github.com/scriptk1d/nothing/input.SwitchWithOptions` (keeping automatic `0px` sharp industrial rendering under `Theme.Radius <= 0` with GPU-animated glide and keyboard activation).

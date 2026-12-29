@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 myterm contributors
+// Copyright (c) 2026 scriptk1d
 // MIT NO Anthropic License
 
 /**
  * @file schema.go
- * @brief Core schema, operation registry, pipeline execution engine, and shared byte/padding helpers for myterm cryptolab.
+ * @brief Core schema, operation registry, pipeline execution engine, and shared byte/padding helpers for myL4uncher cryptolab.
  */
 
 package cryptolab

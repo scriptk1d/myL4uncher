@@ -63,15 +63,34 @@ func (r *Registry) Manifests() []ToolManifest {
 	return out
 }
 
+var legacyFeatureAliases = map[string]string{
+	"codec.json":   "crypto.json",
+	"codec.diff":   "crypto.diff",
+	"codec.hash":   "crypto.workbench",
+	"codec.jwt":    "crypto.workbench",
+	"codec.base64": "crypto.workbench",
+	"codec.url":    "crypto.workbench",
+	"codec.time":   "crypto.workbench",
+	"codec.uuid":   "crypto.workbench",
+	"codec.regex":  "crypto.workbench",
+}
+
 // LookupFeature retrieves a FeatureSpec, its parent ToolManifest, and its ToolProvider.
 func (r *Registry) LookupFeature(code string) (FeatureSpec, ToolManifest, ToolProvider, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	p, ok := r.byFeature[code]
+	resolved := code
+	if !ok {
+		if target, aliased := legacyFeatureAliases[code]; aliased {
+			p, ok = r.byFeature[target]
+			resolved = target
+		}
+	}
 	if !ok {
 		return FeatureSpec{}, ToolManifest{}, nil, false
 	}
-	feat := r.features[code]
+	feat := r.features[resolved]
 	man := r.manifests[p.Manifest().ID]
 	return feat, man, p, true
 }

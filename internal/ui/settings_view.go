@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -20,6 +22,8 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/updater"
 	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/input"
+	"github.com/scriptk1d/nothing/keymap"
 	"github.com/scriptk1d/nothing/theme"
 )
 
@@ -110,6 +114,8 @@ type SettingsController struct {
 	updNeedSudo   *ui.Signal[bool]
 	updSudoPass   *ui.Signal[string]
 	updEnv        *ui.Signal[updater.RuntimeEnv]
+	updDlMu       sync.Mutex
+	updDlCancel   context.CancelFunc
 
 	suppressLoginWatch bool
 	suppressPosWatch   bool
@@ -411,7 +417,9 @@ func watchChange[T comparable](get func() T, fn func(cur, prev T)) {
 			ready = true
 			return
 		}
-		fn(cur, prev)
+		if cur != prev {
+			fn(cur, prev)
+		}
 	})
 }
 
@@ -820,6 +828,26 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 		}
 	}
 
+	ui.Dynamic(func() {
+		bindings := map[string]string{}
+		if a := sc.mainKey.Get().Accelerator(); a != "" {
+			bindings["main"] = a
+		}
+		if a := sc.superKey.Get().Accelerator(); a != "" {
+			bindings["super"] = a
+		}
+		for _, dt := range directHotkeyTargets {
+			if sig := sc.toolKeys[dt.Code]; sig != nil {
+				if a := sig.Get().Accelerator(); a != "" {
+					bindings[dt.Code] = a
+				}
+			}
+		}
+		if conflicts := keymap.DetectConflicts(bindings); len(conflicts) > 0 {
+			uikit.InlineAlert(i18n.T("检测到快捷键冲突: ", "Shortcut conflict detected: ")+strings.Join(conflicts, "; "), true)
+		}
+	})
+
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			uikit.SectionHeader(uikit.IconBolt, i18n.T("核心呼出 / 关闭热键", "Core Summon / Close Hotkeys"), "", nil)
@@ -924,105 +952,122 @@ func (sc *SettingsController) renderRecorderRow(labelZH, labelEN string, sig *ui
 	})
 }
 
+func featureMatchesQuery(feat core.FeatureSpec, q string) bool {
+	if q == "" {
+		return true
+	}
+	hay := strings.ToLower(feat.Title + " " + feat.TitleZH + " " + feat.Subtitle + " " + feat.SubtitleZH + " " + strings.Join(feat.Keywords, " "))
+	return strings.Contains(hay, q)
+}
+
 func (sc *SettingsController) renderToolsPage(c *ui.Context) {
 	uikit.SearchInput(sc.toolFilter, i18n.TFunc(
 		"搜索筛选内建功能名称或关键字…",
 		"Filter built-in features or keywords…",
 	), nil)
 
-	ui.Dynamic(func() {
-		zh := i18n.IsZH()
-		q := strings.ToLower(strings.TrimSpace(sc.toolFilter.Get()))
+	for _, man := range sc.registry.Manifests() {
+		mCopy := man
+		for _, feat := range mCopy.Features {
+			if sc.featEnabledSig[feat.Code] == nil {
+				sig := ui.NewSignal(true)
+				sc.featEnabledSig[feat.Code] = sig
+				cCopy := feat.Code
+				watchChange(sig.Get, func(enabled, _ bool) {
+					_ = sc.cfgStore.Update(func(cfg *store.Config) {
+						if enabled {
+							delete(cfg.DisabledFeatures, cCopy)
+						} else {
+							cfg.DisabledFeatures[cCopy] = true
+						}
+					})
+				})
+			}
+			if sc.featPinnedSig[feat.Code] == nil {
+				sig := ui.NewSignal(false)
+				sc.featPinnedSig[feat.Code] = sig
+				cCopy := feat.Code
+				watchChange(sig.Get, func(pinned, _ bool) {
+					_ = sc.cfgStore.Update(func(cfg *store.Config) {
+						cfg.PinnedSuperPanel[cCopy] = pinned
+					})
+				})
+			}
+			if sc.featAliasSig[feat.Code] == nil {
+				sc.featAliasSig[feat.Code] = ui.NewSignal("")
+			}
+		}
 
-		for _, man := range sc.registry.Manifests() {
-			mCopy := man
-			var matchedFeatures []core.FeatureSpec
+		ui.Show(func() bool {
+			q := strings.ToLower(strings.TrimSpace(sc.toolFilter.Get()))
 			for _, feat := range mCopy.Features {
-				if q == "" {
-					matchedFeatures = append(matchedFeatures, feat)
-					continue
-				}
-				hay := strings.ToLower(feat.Title + " " + feat.TitleZH + " " + feat.Subtitle + " " + feat.SubtitleZH + " " + strings.Join(feat.Keywords, " "))
-				if strings.Contains(hay, q) {
-					matchedFeatures = append(matchedFeatures, feat)
+				if featureMatchesQuery(feat, q) {
+					return true
 				}
 			}
-			if len(matchedFeatures) == 0 {
-				continue
-			}
-
+			return false
+		}, func() {
 			uikit.Card(func() {
-				uikit.SectionHeader(mCopy.Icon, mCopy.LocalizedName(zh), mCopy.LocalizedDescription(zh), nil)
+				ui.Dynamic(func() {
+					zh := i18n.IsZH()
+					uikit.SectionHeader(mCopy.Icon, mCopy.LocalizedName(zh), mCopy.LocalizedDescription(zh), nil)
+				})
 
-				for _, feat := range matchedFeatures {
+				for _, feat := range mCopy.Features {
 					fCopy := feat
 					enabledSig := sc.featEnabledSig[fCopy.Code]
 					pinnedSig := sc.featPinnedSig[fCopy.Code]
 					aliasSig := sc.featAliasSig[fCopy.Code]
-					if enabledSig == nil {
-						enabledSig = ui.NewSignal(true)
-						sc.featEnabledSig[fCopy.Code] = enabledSig
-					}
-					if pinnedSig == nil {
-						pinnedSig = ui.NewSignal(false)
-						sc.featPinnedSig[fCopy.Code] = pinnedSig
-					}
-					if aliasSig == nil {
-						aliasSig = ui.NewSignal("")
-						sc.featAliasSig[fCopy.Code] = aliasSig
-					}
 
-					ui.Column().Style(
-						s.Padding(10, 12),
-						s.Radius(0),
-						s.Background(s.Palette.Surface),
-						s.BorderWidth(1),
-						s.BorderColor(s.Palette.Border),
-						s.Gap(8),
-					).Children(func() {
-						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-								ui.Text(fCopy.LocalizedTitle(zh)).Style(s.FontWeight(s.Semibold), s.FontSize(12.5))
-								ui.Text(fCopy.LocalizedSubtitle(zh)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+					ui.Show(func() bool {
+						q := strings.ToLower(strings.TrimSpace(sc.toolFilter.Get()))
+						return featureMatchesQuery(fCopy, q)
+					}, func() {
+						ui.Column().Style(
+							s.Padding(10, 12),
+							s.Radius(0),
+							s.Background(s.Palette.Surface),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+							s.Gap(8),
+						).Children(func() {
+							ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+									ui.Text(func() string { return fCopy.LocalizedTitle(i18n.IsZH()) }).Style(s.FontWeight(s.Semibold), s.FontSize(12.5))
+									ui.Text(func() string { return fCopy.LocalizedSubtitle(i18n.IsZH()) }).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								})
+								ui.Dynamic(func() {
+									zh := i18n.IsZH()
+									spLabel, enLabel := "Super Panel", "Enabled"
+									if zh {
+										spLabel, enLabel = "超级面板", "启用"
+									}
+									uikit.ToggleSwitch(pinnedSig, "Super Panel "+fCopy.Code, spLabel, nil)
+									uikit.ToggleSwitch(enabledSig, "Enable "+fCopy.Code, enLabel, nil)
+								})
 							})
-							spLabel := "Super Panel"
-							enLabel := "Enabled"
-							if zh {
-								spLabel = "超级面板"
-								enLabel = "启用"
-							}
-							uikit.ToggleSwitch(pinnedSig, "Super Panel "+fCopy.Code, spLabel, nil)
-							uikit.ToggleSwitch(enabledSig, "Enable "+fCopy.Code, enLabel, nil)
-						})
 
-						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-							aliasLbl := "Custom Aliases:"
-							saveLbl := "Save"
-							ph := "Comma-separated keywords (e.g. fmt, j)…"
-							if zh {
-								aliasLbl = "自定义触发词:"
-								saveLbl = "保存"
-								ph = "多个关键字用逗号分隔（如 j, 格式化）…"
-							}
-							ui.Text(aliasLbl).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-							ui.TextInput(aliasSig).
-								Placeholder(ph).
-								OnSubmit(func() {
+							ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+								ui.Text(i18n.TFunc("自定义触发词:", "Custom Aliases:")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+								ui.TextInput(aliasSig).
+									Placeholder(i18n.TFunc("多个关键字用逗号分隔（如 j, 格式化）…", "Comma-separated keywords (e.g. fmt, j)…")).
+									OnSubmit(func() {
+										saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
+										c.Toast(i18n.T("已保存触发词", "Saved aliases"))
+									}).
+									Label("Aliases for "+fCopy.Code).
+									Style(s.Grow(1), uikit.SquareControl)
+								uikit.SecondaryButtonSM(i18n.TFunc("保存", "Save"), func() {
 									saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
 									c.Toast(i18n.T("已保存触发词", "Saved aliases"))
-								}).
-								Label("Aliases for "+fCopy.Code).
-								Style(s.Grow(1), uikit.SquareControl)
-							uikit.SecondaryButtonSM(saveLbl, func() {
-								saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
-								c.Toast(i18n.T("已保存触发词", "Saved aliases"))
+								})
 							})
 						})
 					})
 				}
 			}, s.Gap(10))
-		}
-	})
+		})
+	}
 }
 
 func saveAliases(cs *store.ConfigStore, code, raw string) {
@@ -1165,8 +1210,11 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			})
 			uikit.SecondaryButtonSM(i18n.TFunc("重置使用频率权重", "Reset Frecency"), func() {
 				if sc.hooks.ResetFrecency != nil {
-					_ = sc.hooks.ResetFrecency()
-					c.Toast(i18n.T("已重置历史排序权重", "Reset frecency usage scores"))
+					if err := sc.hooks.ResetFrecency(); err != nil {
+						c.Toast(i18n.T("重置失败: ", "Reset failed: ") + err.Error())
+					} else {
+						c.Toast(i18n.T("已重置历史排序权重", "Reset frecency usage scores"))
+					}
 				}
 			})
 			if sc.hooks.OpenDataDir != nil {
@@ -1225,7 +1273,7 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 						return
 					}
 					if res.RelaunchBin != "" && sc.hooks.QuitApp != nil {
-						if err := updater.SpawnDetachedRelaunchAfterPIDExit(os.Getpid(), res.RelaunchBin, nil); err == nil {
+						if err := updater.SpawnDetachedRelaunchAfterPIDExit(os.Getpid(), res.RelaunchBin, res.RelaunchArgs); err == nil {
 							sc.updStatus.Set(i18n.T("更新已安装，正在自动重启…", "Update installed; relaunching…"))
 							sc.hooks.QuitApp()
 							return
@@ -1304,7 +1352,12 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-			uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), func() {
+			ui.Dynamic(func() {
+				if sc.updBusy.Get() {
+					uikit.LoadingButtonSM(i18n.T("处理中…", "Working…"))
+					return
+				}
+				uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), func() {
 				if sc.updBusy.Peek() {
 					return
 				}
@@ -1349,6 +1402,7 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 						}
 					})
 				}()
+				})
 			})
 
 			ui.Dynamic(func() {
@@ -1376,8 +1430,16 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					sc.updErr.Set(false)
 					sc.updNeedSudo.Set(false)
 					sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + cSnap.Asset.Name + "…")
+					sc.updDlMu.Lock()
+					if sc.updDlCancel != nil {
+						sc.updDlCancel()
+					}
+					dlCtx, dlCancel := context.WithTimeout(context.Background(), 15*time.Minute)
+					sc.updDlCancel = dlCancel
+					sc.updDlMu.Unlock()
 					go func() {
-						upd, err := updater.DownloadAndVerify(context.Background(), rSnap, cSnap, func(p updater.DownloadProgress) {
+						defer dlCancel()
+						upd, err := updater.DownloadAndVerify(dlCtx, rSnap, cSnap, func(p updater.DownloadProgress) {
 							c.Post(func() {
 								if p.Verifying {
 									sc.updStatus.Set(i18n.T("正在校验 SHA-256…", "Verifying SHA-256 checksum…"))
@@ -1424,12 +1486,12 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			}
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 				ui.Text(i18n.TFunc("sudo 密码：", "sudo password:")).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
-				ui.TextInput(sc.updSudoPass).
-					Password(true).
-					Placeholder(i18n.T("输入密码以提权安装", "Enter password to elevate")).
-					OnSubmit(submitSudo).
-					Label("sudo password").
-					Style(s.Width(210), uikit.SquareControl)
+				uikit.PasswordInput(sc.updSudoPass, input.PasswordOptions{
+					Placeholder: i18n.T("输入密码以提权安装", "Enter password to elevate"),
+					Label:       "sudo password",
+					OnSubmit:    submitSudo,
+					OuterStyle:  []s.Attr{s.Width(220), s.Background(s.Palette.Surface)},
+				})
 				uikit.PrimaryButtonSM(i18n.TFunc("使用 sudo 安装", "Install with sudo"), submitSudo)
 				uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
 					sc.updNeedSudo.Set(false)

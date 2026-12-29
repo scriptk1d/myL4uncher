@@ -118,7 +118,7 @@ func TestParseKeyFileFormats(t *testing.T) {
 }
 
 func buildTestDatabase() *Database {
-	db := NewDatabase("myterm-test-vault")
+	db := NewDatabase("myl4uncher-test-vault")
 	db.Description = "Integration test vault"
 	db.CustomData["env"] = "staging"
 
@@ -158,7 +158,7 @@ func buildTestDatabase() *Database {
 
 func assertDatabaseMatches(t *testing.T, got *Database) {
 	t.Helper()
-	if got.Name != "myterm-test-vault" {
+	if got.Name != "myl4uncher-test-vault" {
 		t.Fatalf("unexpected db name: %q", got.Name)
 	}
 	if got.CustomData["env"] != "staging" {

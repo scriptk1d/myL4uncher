@@ -21,7 +21,7 @@ import (
 
 func TestHTTPFileShareBrowseDownloadZipUploadAuthAndTraversal(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "readme.txt"), []byte("hello-myterm-http-share"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "readme.txt"), []byte("hello-myl4uncher-http-share"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	subDir := filepath.Join(root, "firmware")
@@ -64,7 +64,7 @@ func TestHTTPFileShareBrowseDownloadZipUploadAuthAndTraversal(t *testing.T) {
 	}
 	dlBody, _ := io.ReadAll(dlResp.Body)
 	_ = dlResp.Body.Close()
-	if string(dlBody) != "hello-myterm-http-share" {
+	if string(dlBody) != "hello-myl4uncher-http-share" {
 		t.Fatalf("downloaded payload mismatch: %q", string(dlBody))
 	}
 
@@ -157,7 +157,7 @@ func TestHTTPFileShareBrowseDownloadZipUploadAuthAndTraversal(t *testing.T) {
 	}
 	authBody, _ := io.ReadAll(authResp.Body)
 	_ = authResp.Body.Close()
-	if authResp.StatusCode != http.StatusOK || string(authBody) != "hello-myterm-http-share" {
+	if authResp.StatusCode != http.StatusOK || string(authBody) != "hello-myl4uncher-http-share" {
 		t.Fatalf("BasicAuth PIN download failed: status=%d body=%q", authResp.StatusCode, string(authBody))
 	}
 

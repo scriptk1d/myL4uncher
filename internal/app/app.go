@@ -996,7 +996,7 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 	if featureCode == "clipboard.history" {
 		a.syncPendingClipboard()
 	}
-	feat, _, prov, ok := a.registry.LookupFeature(featureCode)
+	_, _, prov, ok := a.registry.LookupFeature(featureCode)
 	if !ok {
 		return
 	}
@@ -1007,7 +1007,7 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 	var toastFn func(string)
 	var closeWin func()
 	sess := prov.OpenSession(core.SessionContext{
-		FeatureCode:    feat.Code,
+		FeatureCode:    featureCode,
 		Query:          "",
 		Payload:        payload,
 		SubInput:       subSig,

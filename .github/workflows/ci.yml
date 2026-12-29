@@ -138,8 +138,22 @@ jobs:
           if violations:
               sys.exit("Hygiene violations:\n" + "\n".join(violations[:20]))
 
+          en_root = pathlib.Path("docs/en")
+          zh_root = pathlib.Path("docs/zh-CN")
+          if en_root.exists() or zh_root.exists():
+              en_set = {p.relative_to(en_root).as_posix() for p in en_root.rglob("*.md")} if en_root.exists() else set()
+              zh_set = {p.relative_to(zh_root).as_posix() for p in zh_root.rglob("*.md")} if zh_root.exists() else set()
+              if en_set != zh_set:
+                  sys.exit(f"Docs EN/zh-CN parity mismatch: only_en={sorted(en_set - zh_set)}, only_zh={sorted(zh_set - en_set)}")
+
           link_re = re.compile(r'!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)|<img[^>]+src="([^"]+)"')
-          md_files = [p for p in [pathlib.Path("README.md")] if p.exists()]
+          md_files = [p for p in [
+              pathlib.Path("README.md"),
+              pathlib.Path("README.zh-CN.md"),
+              pathlib.Path("AGENTS.md"),
+              pathlib.Path("CONTRIBUTING.md"),
+              pathlib.Path("SECURITY.md"),
+          ] if p.exists()]
           if pathlib.Path("docs").exists():
               md_files.extend(sorted(pathlib.Path("docs").rglob("*.md")))
 
@@ -280,7 +294,38 @@ jobs:
                                   sys.exit(f"CJK in Go comment: {p}:{line_no}")
                               line_no += comment.count("\n"); i = end + 2
                           else: i += 1
-          print("Flatpak manifests, version sync, and code/brand hygiene validated cleanly.")
+          en_root = pathlib.Path("docs/en")
+          zh_root = pathlib.Path("docs/zh-CN")
+          if en_root.exists() or zh_root.exists():
+              en_set = {p.relative_to(en_root).as_posix() for p in en_root.rglob("*.md")} if en_root.exists() else set()
+              zh_set = {p.relative_to(zh_root).as_posix() for p in zh_root.rglob("*.md")} if zh_root.exists() else set()
+              assert en_set == zh_set, f"Docs EN/zh-CN parity mismatch: {sorted(en_set ^ zh_set)}"
+          link_re = re.compile(r'!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)|<img[^>]+src="([^"]+)"')
+          md_files = [p for p in [
+              pathlib.Path("README.md"),
+              pathlib.Path("README.zh-CN.md"),
+              pathlib.Path("AGENTS.md"),
+              pathlib.Path("CONTRIBUTING.md"),
+              pathlib.Path("SECURITY.md"),
+          ] if p.exists()]
+          if pathlib.Path("docs").exists():
+              md_files.extend(sorted(pathlib.Path("docs").rglob("*.md")))
+          for md in md_files:
+              in_fence = False
+              for idx, line in enumerate(md.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                  if line.lstrip().startswith("```"):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+                  for m_link in link_re.finditer(line):
+                      raw = m_link.group(1) or m_link.group(2)
+                      if not raw or raw.startswith(("http://", "https://", "mailto:", "#")):
+                          continue
+                      target = raw.split("#", 1)[0].split("?", 1)[0]
+                      if target and not (md.parent / target).resolve().exists():
+                          sys.exit(f"Broken relative docs link: {md}:{idx} -> {raw}")
+          print("Flatpak manifests, version sync, docs parity/links, and code/brand hygiene validated cleanly.")
           PYCHECK
 
       - name: Set up Go toolchain

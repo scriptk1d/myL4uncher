@@ -174,7 +174,12 @@ func (sp *SuperPanelController) View() {
 								}
 								ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
 									ui.Text(cand.Title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
-									ui.Text(cand.Subtitle).Style(s.FontSize(11), s.Opacity(0.82), s.SingleLine(true))
+									ui.Text(cand.Subtitle).Style(s.FontSize(11), s.SingleLine(true), s.Dynamic(func() s.Attr {
+										if r.Selected() {
+											return s.TextColor(s.Palette.AccentText)
+										}
+										return s.TextColor(s.Palette.TextMuted)
+									}))
 								})
 								ui.Text(func() string {
 									idx := r.Index()
@@ -182,7 +187,12 @@ func (sp *SuperPanelController) View() {
 										return fmt.Sprintf("%d", idx+1)
 									}
 									return ""
-								}).Style(s.FontSize(11), s.Opacity(0.72))
+								}).Style(s.FontSize(11), s.Dynamic(func() s.Attr {
+									if r.Selected() {
+										return s.TextColor(s.Palette.AccentText)
+									}
+									return s.TextColor(s.Palette.TextMuted)
+								}))
 							})
 					}).Select(sp.ChosenID).
 						RowHeight(46).

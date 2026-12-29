@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 scriptk1d
+
 /**
  * @file server.go
  * @brief Zero-CGO temporary HTTP Web File Share Server (`pkg/httpfileshare`) supporting responsive browser
@@ -22,6 +25,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+
+	"github.com/scriptk1d/myL4uncher/pkg/sysfallback"
 
 	"path"
 	"path/filepath"
@@ -585,7 +590,7 @@ func (s *Server) signPINCookie(pin string) string {
 	key := s.cookieKey
 	s.mu.RUnlock()
 	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write([]byte("myterm-fileshare:" + pin))
+	_, _ = mac.Write([]byte("myl4uncher-fileshare:" + pin))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -606,7 +611,7 @@ func (s *Server) checkAuthorized(w http.ResponseWriter, r *http.Request) bool {
 		if subtle.ConstantTimeCompare([]byte(qPin), []byte(pin)) == 1 {
 			s.clearPINFailures(r.RemoteAddr)
 			http.SetCookie(w, &http.Cookie{
-				Name:     "myterm_fs_auth",
+				Name:     "myl4uncher_fs_auth",
 				Value:    s.signPINCookie(pin),
 				Path:     "/",
 				HttpOnly: true,
@@ -629,7 +634,7 @@ func (s *Server) checkAuthorized(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	// 2. Check HttpOnly cookie
-	if c, err := r.Cookie("myterm_fs_auth"); err == nil && c.Value != "" {
+	if c, err := r.Cookie("myl4uncher_fs_auth"); err == nil && c.Value != "" {
 		expected := s.signPINCookie(pin)
 		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(expected)) == 1 {
 			return true
@@ -684,7 +689,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.clearPINFailures(r.RemoteAddr)
 		if pin != "" {
 			http.SetCookie(w, &http.Cookie{
-				Name:     "myterm_fs_auth",
+				Name:     "myl4uncher_fs_auth",
 				Value:    s.signPINCookie(pin),
 				Path:     "/",
 				HttpOnly: true,
@@ -713,7 +718,7 @@ func resolveConfinedPath(rootDir, rawURLPath string, mustExist bool) (string, st
 		}
 	}
 	relFromRoot := strings.TrimPrefix(cleanedRel, "/")
-	candidate, err := ConfineLocalPathWithSymlinkCheck(rootDir, relFromRoot, mustExist)
+	candidate, err := sysfallback.ConfineLocalPathWithSymlinkCheck(rootDir, relFromRoot, mustExist)
 	if err != nil {
 		return "", "", err
 	}
@@ -730,7 +735,7 @@ func sanitizeUploadFilename(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	return CoerceSafeSingleFileName(raw, "")
+	return sysfallback.CoerceSafeSingleFileName(raw, "")
 }
 
 func uniqueDestFilePath(dirPath, fileName string) string {
@@ -1197,7 +1202,7 @@ const pinLoginPageHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>myterm HTTP 文件共享 — 访问口令验证</title>
+<title>myL4uncher HTTP 文件共享 — 访问口令验证</title>
 <style>
   body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f111a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}
   .card{width:360px;max-width:90vw;background:#181b28;border:1px solid #2d334a;border-radius:10px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
@@ -1210,7 +1215,7 @@ const pinLoginPageHTML = `<!DOCTYPE html>
 </head>
 <body>
   <form class="card" method="POST" action="/__api/login">
-    <h2>myterm 文件共享验证</h2>
+    <h2>myL4uncher 文件共享验证</h2>
     <p>当前文件共享已开启访问保护，请输入访问口令继续。</p>
     <!--ERR-->
     <input type="password" name="pin" placeholder="输入访问口令…" autofocus required>
@@ -1224,7 +1229,7 @@ var dirBrowseTmpl = template.Must(template.New("fileshare").Parse(`<!DOCTYPE htm
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>myterm 文件共享 — {{.RootName}}</title>
+<title>myL4uncher 文件共享 — {{.RootName}}</title>
 <style>
   :root{--bg:#0f111a;--panel:#171a27;--hover:#1f2436;--border:#2a3045;--accent:#06b6d4;--ok:#10b981;--text:#e2e8f0;--muted:#94a3b8}
   *{box-sizing:border-box}
@@ -1266,7 +1271,7 @@ var dirBrowseTmpl = template.Must(template.New("fileshare").Parse(`<!DOCTYPE htm
   <div class="top">
     <div>
       <div class="brand">
-        <strong style="font-size:16px">myterm 临时文件共享</strong>
+        <strong style="font-size:16px">myL4uncher 临时文件共享</strong>
         {{if .AllowUpload}}<span class="badge">可下载 / 可上传</span>{{else}}<span class="badge ro">只读下载模式</span>{{end}}
       </div>
       <div class="crumbs" style="margin-top:6px">

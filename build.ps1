@@ -2,12 +2,13 @@
 # Copyright (c) 2026 scriptk1d
 $ErrorActionPreference = "Stop"
 
-$ExpectedVersion = "0.2.0"
-
 if (-not (Test-Path "go.mod")) {
     Write-Error "go.mod not found in $(Get-Location). Run this script from the myL4uncher root directory."
     exit 1
 }
+
+$VerMatch = Select-String -Path "internal/app/version.go" -Pattern 'var\s+AppVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
+$ExpectedVersion = if ($VerMatch) { $VerMatch.Matches[0].Groups[1].Value } else { "dev" }
 
 $OutBin = "myl4uncher.exe"
 if (Test-Path $OutBin) {

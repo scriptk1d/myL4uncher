@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 scriptk1d
 
 package updater
 
@@ -8,6 +9,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -15,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/scriptk1d/myL4uncher/pkg/sysfallback"
 	nupdater "github.com/scriptk1d/nothing/updater"
 )
 
@@ -35,7 +38,7 @@ func DownloadAndVerify(
 }
 
 // ApplyUpdate installs a verified DownloadedUpdate with automatic privilege elevation
-// for system packages (.deb / .rpm) and non-writable directories (such as /opt/ or /usr/local/bin/).
+// across Linux (.deb/.rpm/non-writable /opt/), macOS (.app.zip/.dmg/osascript), and Windows (NSIS/MSI/UAC).
 func ApplyUpdate(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
 	if dl.Env.Method == InstallFlatpak {
 		return ApplyResult{}, ErrFlatpakManagedUpdate
@@ -53,7 +56,11 @@ func ApplyUpdate(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (A
 			return ApplyResult{}, errors.New("updater: .deb packages can only be installed on Linux")
 		}
 		script := buildLinuxDEBScript(dl.LocalPath, opts.AllowDowngrade)
-		out, err := RunLinuxPrivilegedScript(ctx, script, opts.SudoPassword)
+		runner := opts.PrivilegedRunner
+		if runner == nil {
+			runner = RunLinuxPrivilegedScript
+		}
+		out, err := runner(ctx, script, opts.SudoPassword)
 		if err != nil {
 			return ApplyResult{}, formatInstallErr("DEB upgrade", out, err)
 		}
@@ -68,7 +75,11 @@ func ApplyUpdate(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (A
 			return ApplyResult{}, errors.New("updater: .rpm packages can only be installed on Linux")
 		}
 		script := buildLinuxRPMScript(dl.LocalPath, opts.AllowDowngrade)
-		out, err := RunLinuxPrivilegedScript(ctx, script, opts.SudoPassword)
+		runner := opts.PrivilegedRunner
+		if runner == nil {
+			runner = RunLinuxPrivilegedScript
+		}
+		out, err := runner(ctx, script, opts.SudoPassword)
 		if err != nil {
 			return ApplyResult{}, formatInstallErr("RPM upgrade", out, err)
 		}
@@ -78,14 +89,23 @@ func ApplyUpdate(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (A
 			Summary:     "RPM package installed (" + filepath.Base(dl.LocalPath) + ")",
 		}, nil
 
-	case FormatDMG:
-		if runtime.GOOS == "darwin" {
-			if err := exec.Command("open", dl.LocalPath).Start(); err != nil {
-				return ApplyResult{}, err
-			}
-			return ApplyResult{ExternalAsync: true, Summary: "DMG opened"}, nil
+	case FormatMacAppZip:
+		if runtime.GOOS != "darwin" {
+			return ApplyResult{}, errors.New("updater: .app.zip bundles can only be installed on macOS")
 		}
-		return ApplyResult{}, errors.New("updater: cannot open .dmg on non-macOS platform")
+		return applyMacAppZip(ctx, dl)
+
+	case FormatDMG:
+		if runtime.GOOS != "darwin" {
+			return ApplyResult{}, errors.New("updater: cannot open .dmg on non-macOS platform")
+		}
+		return applyMacDMG(ctx, dl)
+
+	case FormatWinSetup, FormatWinMSI:
+		if runtime.GOOS != "windows" {
+			return ApplyResult{}, errors.New("updater: Windows installer can only run on Windows")
+		}
+		return applyWindowsInstaller(dl, opts)
 
 	case FormatPortableTar, FormatStandaloneTar:
 		targetExe := CleanExecutablePath(dl.Env.ExecutablePath)
@@ -124,6 +144,191 @@ func ApplyUpdate(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (A
 		}
 		return nupdater.ApplyUpdate(ctx, dl, opts)
 	}
+}
+
+func findAppBundleInDir(dir string) (string, error) {
+	for _, name := range []string{DefaultRepo + ".app", DefaultBinaryName + ".app"} {
+		cand := filepath.Join(dir, name)
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			return cand, nil
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, ent := range entries {
+		if ent.IsDir() && strings.HasSuffix(strings.ToLower(ent.Name()), ".app") {
+			return filepath.Join(dir, ent.Name()), nil
+		}
+	}
+	return "", errors.New("updater: no .app bundle found in extracted archive")
+}
+
+func applyMacAppZip(ctx context.Context, dl DownloadedUpdate) (ApplyResult, error) {
+	extractDir, err := os.MkdirTemp(filepath.Dir(dl.LocalPath), "mac-app-*")
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(extractDir) }()
+
+	dittoBin, ok := sysfallback.LookupHostBinary("ditto")
+	if !ok {
+		return ApplyResult{}, errors.New("updater: macOS ditto utility unavailable")
+	}
+	cmd := exec.CommandContext(ctx, dittoBin, "-x", "-k", dl.LocalPath, extractDir)
+	sysfallback.HideSubprocessWindow(cmd)
+	if out, dErr := cmd.CombinedOutput(); dErr != nil {
+		return ApplyResult{}, fmt.Errorf("updater: ditto extract .app.zip: %s (%w)", strings.TrimSpace(string(out)), dErr)
+	}
+
+	stagedApp, err := findAppBundleInDir(extractDir)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if xattrBin, ok := sysfallback.LookupHostBinary("xattr"); ok {
+		xCmd := exec.CommandContext(ctx, xattrBin, "-dr", "com.apple.quarantine", stagedApp)
+		sysfallback.HideSubprocessWindow(xCmd)
+		_ = xCmd.Run()
+	}
+
+	destApp := dl.Env.AppBundlePath
+	if destApp == "" {
+		destApp = "/Applications/" + DefaultRepo + ".app"
+	}
+	if err := replaceMacAppBundle(ctx, stagedApp, destApp, dl.Env.DirWritable); err != nil {
+		return ApplyResult{}, err
+	}
+	openBin, _ := sysfallback.LookupHostBinary("open")
+	if openBin == "" {
+		openBin = "/usr/bin/open"
+	}
+	return ApplyResult{
+		RelaunchBin:  openBin,
+		RelaunchArgs: []string{"-n", destApp},
+		Summary:      "Updated " + destApp,
+	}, nil
+}
+
+func applyMacDMG(ctx context.Context, dl DownloadedUpdate) (ApplyResult, error) {
+	if dl.Env.AppBundlePath == "" {
+		if err := sysfallback.OpenHostURLOrFile(dl.LocalPath); err != nil {
+			return ApplyResult{}, err
+		}
+		return ApplyResult{
+			ExternalAsync: true,
+			Summary:       "Opened macOS disk image " + filepath.Base(dl.LocalPath),
+		}, nil
+	}
+
+	mntDir, err := os.MkdirTemp(filepath.Dir(dl.LocalPath), "dmg-mnt-*")
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(mntDir) }()
+
+	hdiBin, ok := sysfallback.LookupHostBinary("hdiutil")
+	if !ok {
+		return ApplyResult{}, errors.New("updater: hdiutil not found on macOS")
+	}
+	attachCmd := exec.CommandContext(ctx, hdiBin, "attach", "-nobrowse", "-readonly", "-mountpoint", mntDir, dl.LocalPath)
+	sysfallback.HideSubprocessWindow(attachCmd)
+	if out, aErr := attachCmd.CombinedOutput(); aErr != nil {
+		return ApplyResult{}, fmt.Errorf("updater: mount .dmg failed: %s (%w)", strings.TrimSpace(string(out)), aErr)
+	}
+	defer func() {
+		detCmd := exec.Command(hdiBin, "detach", "-quiet", mntDir)
+		sysfallback.HideSubprocessWindow(detCmd)
+		_ = detCmd.Run()
+	}()
+
+	srcApp, err := findAppBundleInDir(mntDir)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if err := replaceMacAppBundle(ctx, srcApp, dl.Env.AppBundlePath, dl.Env.DirWritable); err != nil {
+		return ApplyResult{}, err
+	}
+	openBin, _ := sysfallback.LookupHostBinary("open")
+	if openBin == "" {
+		openBin = "/usr/bin/open"
+	}
+	return ApplyResult{
+		RelaunchBin:  openBin,
+		RelaunchArgs: []string{"-n", dl.Env.AppBundlePath},
+		Summary:      "Updated " + dl.Env.AppBundlePath + " from DMG",
+	}, nil
+}
+
+func replaceMacAppBundle(ctx context.Context, srcApp, destApp string, dirWritable bool) error {
+	if dirWritable {
+		stageCopy := destApp + ".update-new"
+		oldCopy := destApp + ".update-old"
+		_ = os.RemoveAll(stageCopy)
+		_ = os.RemoveAll(oldCopy)
+		dittoBin, _ := sysfallback.LookupHostBinary("ditto")
+		if dittoBin == "" {
+			dittoBin = "/usr/bin/ditto"
+		}
+		dittoCmd := exec.CommandContext(ctx, dittoBin, srcApp, stageCopy)
+		sysfallback.HideSubprocessWindow(dittoCmd)
+		if out, err := dittoCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("updater: copy app bundle: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+		if _, err := os.Stat(destApp); err == nil {
+			if err := os.Rename(destApp, oldCopy); err != nil {
+				_ = os.RemoveAll(stageCopy)
+				return err
+			}
+		}
+		if err := os.Rename(stageCopy, destApp); err != nil {
+			_ = os.Rename(oldCopy, destApp)
+			return err
+		}
+		_ = os.RemoveAll(oldCopy)
+		return nil
+	}
+
+	osaBin, ok := sysfallback.LookupHostBinary("osascript")
+	if !ok {
+		return fmt.Errorf("%w: osascript unavailable for /Applications elevation", ErrElevationRequired)
+	}
+	shCmd := fmt.Sprintf("rm -rf %s && /usr/bin/ditto %s %s && /usr/bin/xattr -dr com.apple.quarantine %s || true",
+		sysfallback.ShellSingleQuote(destApp),
+		sysfallback.ShellSingleQuote(srcApp),
+		sysfallback.ShellSingleQuote(destApp),
+		sysfallback.ShellSingleQuote(destApp),
+	)
+	appleScript := fmt.Sprintf("do shell script %q with administrator privileges", shCmd)
+	osaCmd := exec.CommandContext(ctx, osaBin, "-e", appleScript)
+	sysfallback.HideSubprocessWindow(osaCmd)
+	out, err := osaCmd.CombinedOutput()
+	if err != nil {
+		return formatInstallErr("macOS authorization", string(out), err)
+	}
+	return nil
+}
+
+func applyWindowsInstaller(dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	pid := os.Getpid()
+	relaunchExe := CleanExecutablePath(dl.Env.ExecutablePath)
+	targetDir := strings.TrimSpace(opts.TargetInstallDir)
+	if targetDir == "" {
+		targetDir = dl.Env.TargetDir
+	}
+	psScript := BuildWindowsInstallerPowerShell(pid, dl.Format, dl.LocalPath, targetDir, opts.InteractiveSetup, relaunchExe)
+	if psBin, ok := sysfallback.ResolveHostPowerShell(); ok {
+		enc := sysfallback.EncodePowerShellUTF16LEBase64(psScript)
+		cmd := exec.Command(psBin, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc)
+		sysfallback.HideSubprocessWindow(cmd)
+		if err := cmd.Start(); err == nil {
+			return ApplyResult{
+				ExternalAsync: true,
+				Summary:       "Launched Windows installer " + filepath.Base(dl.LocalPath),
+			}, nil
+		}
+	}
+	return nupdater.ApplyUpdate(context.Background(), dl, opts)
 }
 
 // SpawnDetachedRelaunchAfterPIDExit relaunches binPath after the current process exits.

@@ -201,7 +201,7 @@ func (cs *clipSession) Actions() []core.ActionItem {
 				cs.clipStore.TogglePin(e.ID)
 			}
 		}},
-		{ID: "to-json", Title: i18n.T("发送到 JSON 格式化工作台", "Send to JSON Workbench"), Run: func() { cs.pipeSelectedTo("codec.json") }},
+		{ID: "to-json", Title: i18n.T("发送到 JSON 格式化工作台", "Send to JSON Workbench"), Run: func() { cs.pipeSelectedTo("crypto.json") }},
 		{ID: "to-note", Title: i18n.T("转存到随手记便签", "Save to Quick Scratchpad"), Run: func() { cs.pipeSelectedTo("notes.scratchpad") }},
 		{ID: "to-image", Title: i18n.T("发送到图片信息与主色提取", "Inspect Image & Palette"), Run: func() { cs.pipeSelectedTo("color.image_info") }},
 		{ID: "delete", Title: i18n.T("删除当前记录", "Delete Selected Entry"), Destructive: true, Run: func() {
@@ -296,7 +296,7 @@ func (cs *clipSession) Render() {
 				}
 			})
 			ui.Spacer()
-			ui.Button(i18n.TFunc("清空未固定", "Clear Unpinned")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("清空未固定", "Clear Unpinned"), func() {
 				cs.clipStore.ClearUnpinned()
 			})
 		})
@@ -331,7 +331,7 @@ func (cs *clipSession) moveSelection(delta int) {
 
 var (
 	clipRowBase   = s.Of(s.Direction(s.Horizontal), s.Height(50), s.Padding(0, 10), s.Gap(8), s.Align(s.Center), s.Radius(0), s.Width(s.Fill))
-	clipRowChosen = s.Of(clipRowBase, s.Background(s.Palette.Accent.Alpha(0.88)), s.TextColor(s.Palette.AccentText))
+	clipRowChosen = uikit.SelectedRowStyle(clipRowBase)
 )
 
 func (cs *clipSession) renderListPane() {
@@ -365,7 +365,7 @@ func (cs *clipSession) renderListPane() {
 							m.Separator()
 							m.Item(i18n.T("发送至 JSON 工作台", "Send to JSON Studio")).OnClick(func() {
 								cs.chosenID.Set(eCopy.ID)
-								cs.pipeSelectedTo("codec.json")
+								cs.pipeSelectedTo("crypto.json")
 							})
 							m.Item(i18n.T("发送至随手记便签", "Send to Markdown Notes")).OnClick(func() {
 								cs.chosenID.Set(eCopy.ID)
@@ -393,7 +393,12 @@ func (cs *clipSession) renderListPane() {
 						}
 						ui.Text(prefix+e.Summary).Style(s.SingleLine(true), s.FontSize(13))
 						meta := fmt.Sprintf("%s · %s", strings.ToUpper(string(e.Kind)), relativeTime(e.UpdatedAt))
-						ui.Text(meta).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
+						ui.Text(meta).Style(s.FontSize(11), s.SingleLine(true), s.Dynamic(func() s.Attr {
+							if r.Selected() {
+								return s.TextColor(s.Palette.AccentText)
+							}
+							return s.TextColor(s.Palette.TextMuted)
+						}))
 					})
 				})
 			}).Select(cs.chosenID).
@@ -425,11 +430,11 @@ func (cs *clipSession) renderPreviewPane() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center)).Children(func() {
 					ui.Text(fmt.Sprintf("%s · %d B", strings.ToUpper(string(entry.Kind)), entry.ByteSize)).Style(uikit.SectionHeading, s.Grow(1))
 					if entry.Kind == store.ClipText && cs.ctx.SwitchFeature != nil {
-						ui.Button("→ JSON").Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("codec.json") })
-						ui.Button(i18n.T("→ 随手记", "→ Note")).Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("notes.scratchpad") })
+						uikit.SecondaryButtonSM("→ JSON", func() { cs.pipeSelectedTo("crypto.json") })
+						uikit.SecondaryButtonSM(i18n.T("→ 随手记", "→ Note"), func() { cs.pipeSelectedTo("notes.scratchpad") })
 					}
 					if entry.Kind == store.ClipImage && cs.ctx.SwitchFeature != nil {
-						ui.Button(i18n.T("→ 取色", "→ Palette")).Style(uikit.SquareControl).OnClick(func() { cs.pipeSelectedTo("color.image_info") })
+						uikit.SecondaryButtonSM(i18n.T("→ 取色", "→ Palette"), func() { cs.pipeSelectedTo("color.image_info") })
 					}
 					pinLabel := "Pin"
 					if zh {
@@ -442,9 +447,9 @@ func (cs *clipSession) renderPreviewPane() {
 							pinLabel = "Unpin"
 						}
 					}
-					ui.Button(pinLabel).Style(uikit.SquareControl).OnClick(func() { cs.clipStore.TogglePin(entry.ID) })
-					ui.Button(i18n.T("删除", "Delete")).Style(uikit.SquareControl).OnClick(func() { cs.clipStore.Delete(entry.ID) })
-					ui.PrimaryButton(i18n.T("复制", "Copy")).Style(uikit.SquareControl).OnClick(cs.restoreSelected)
+					uikit.SecondaryButtonSM(pinLabel, func() { cs.clipStore.TogglePin(entry.ID) })
+					uikit.DangerButtonSM(i18n.T("删除", "Delete"), func() { cs.clipStore.Delete(entry.ID) })
+					uikit.PrimaryButtonSM(i18n.T("复制", "Copy"), cs.restoreSelected)
 				})
 
 				switch entry.Kind {
@@ -465,7 +470,7 @@ func (cs *clipSession) renderPreviewPane() {
 							ui.Row().Style(uikit.CardRow).Children(func() {
 								ui.Icon(uikit.IconFolder)
 								ui.Text(pCopy).Style(s.Grow(1), s.SingleLine(true), s.FontSize(12))
-								ui.Button(i18n.T("定位", "Reveal")).Style(uikit.SquareControl).OnClick(func() { _ = mygo.Shell.RevealItem(pCopy) })
+								uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() { _ = mygo.Shell.RevealItem(pCopy) })
 							})
 						}
 					})
@@ -483,7 +488,10 @@ func (cs *clipSession) loadBitmap(entry store.ClipEntry) *ui.Bitmap {
 	if err != nil {
 		return nil
 	}
-	bmp, _ := ui.DecodeBitmap(data)
+	bmp, err := ui.DecodeBitmap(data)
+	if err != nil || bmp == nil {
+		return nil
+	}
 	cs.bitmaps[entry.ID] = bmp
 	return bmp
 }

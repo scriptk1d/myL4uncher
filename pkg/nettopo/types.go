@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MIT-No-Anthropic AND LicenseRef-MITNC-1.1
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 scriptk1d
 
 /**
@@ -252,6 +252,7 @@ type TreeNode struct {
 	L7Proto    string
 	Exposure   ExposureScope
 	NICRef     *NICInfo
+	GroupedListeners []SocketListener
 	Conns      []SocketConn
 	Listener   *SocketListener
 

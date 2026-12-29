@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 myterm contributors
+// Copyright (c) 2026 scriptk1d
 // MIT NO Anthropic License
 
 /**

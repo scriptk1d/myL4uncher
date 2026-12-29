@@ -3,11 +3,14 @@
 # Copyright (c) 2026 scriptk1d
 set -eu
 
-EXPECTED_VERSION="0.2.0"
-
 if [ ! -f "go.mod" ]; then
     echo "ERROR: go.mod not found in $(pwd). Run this script from the myL4uncher root directory." >&2
     exit 1
+fi
+
+EXPECTED_VERSION="$(sed -n 's/.*var AppVersion = "\([^"]*\)".*/\1/p' internal/app/version.go | head -n 1)"
+if [ -z "$EXPECTED_VERSION" ]; then
+    EXPECTED_VERSION="dev"
 fi
 
 OUT_BIN="myl4uncher"

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -16,6 +17,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/explorer"
 )
 
 // Provider handles filesystem path browsing, file quick actions, URL opening, and Web Search Bangs.
@@ -348,7 +350,16 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		dir:        ui.NewSignal(startDir),
 		showHidden: ui.NewSignal(false),
 		rev:        ui.NewSignal(0),
+		entriesSig: ui.NewSignalFunc([]navDirEntry(nil), nil),
+		readErrSig: ui.NewSignal(""),
 	}
+}
+
+type navDirEntry struct {
+	name  string
+	full  string
+	meta  string
+	isDir bool
 }
 
 type fileSession struct {
@@ -357,6 +368,60 @@ type fileSession struct {
 	dir        *ui.Signal[string]
 	showHidden *ui.Signal[bool]
 	rev        *ui.Signal[int]
+	entriesSig *ui.Signal[[]navDirEntry]
+	readErrSig *ui.Signal[string]
+	loadGen    atomic.Uint64
+}
+
+func (fs *fileSession) reloadDirAsync(c *ui.Context, targetDir string) {
+	gen := fs.loadGen.Add(1)
+	go func() {
+		entries, err := os.ReadDir(targetDir)
+		if fs.loadGen.Load() != gen {
+			return
+		}
+		if err != nil {
+			post := func() {
+				if fs.loadGen.Load() != gen {
+					return
+				}
+				fs.entriesSig.Set(nil)
+				fs.readErrSig.Set("Unable to read directory: " + err.Error())
+			}
+			if c != nil {
+				c.Post(post)
+			} else {
+				post()
+			}
+			return
+		}
+		out := make([]navDirEntry, 0, len(entries))
+		for _, ent := range entries {
+			name := ent.Name()
+			full := filepath.Join(targetDir, name)
+			meta := full
+			if info, iErr := ent.Info(); iErr == nil {
+				if ent.IsDir() {
+					meta = fmt.Sprintf("DIR  ·  %s", info.ModTime().Format("2006-01-02 15:04"))
+				} else {
+					meta = fmt.Sprintf("%s  ·  %s", explorer.FormatSize(info.Size()), info.ModTime().Format("2006-01-02 15:04"))
+				}
+			}
+			out = append(out, navDirEntry{name: name, full: full, meta: meta, isDir: ent.IsDir()})
+		}
+		post := func() {
+			if fs.loadGen.Load() != gen {
+				return
+			}
+			fs.readErrSig.Set("")
+			fs.entriesSig.Set(out)
+		}
+		if c != nil {
+			c.Post(post)
+		} else {
+			post()
+		}
+	}()
 }
 
 func (fs *fileSession) ManifestID() string   { return "navigator" }
@@ -397,13 +462,13 @@ func (fs *fileSession) Actions() []core.ActionItem {
 		items = append(items, core.ActionItem{
 			ID:    "pipe-hash",
 			Title: i18n.T("发送到哈希校验生成器", "Compute File Checksum (Hash)"),
-			Run:   func() { fs.ctx.SwitchFeature("codec.hash", core.InspectFiles(fs.files)) },
+			Run:   func() { fs.ctx.SwitchFeature("crypto.hash", core.InspectFiles(fs.files)) },
 		})
 		if len(fs.files) == 2 {
 			items = append(items, core.ActionItem{
 				ID:    "pipe-diff",
 				Title: i18n.T("使用 Diff 对比这两个文件", "Compare These Two Files in Diff"),
-				Run:   func() { fs.ctx.SwitchFeature("codec.diff", core.InspectFiles(fs.files)) },
+				Run:   func() { fs.ctx.SwitchFeature("crypto.diff", core.InspectFiles(fs.files)) },
 			})
 		}
 	}
@@ -411,33 +476,41 @@ func (fs *fileSession) Actions() []core.ActionItem {
 }
 
 func (fs *fileSession) Render() {
+	c := ui.Current()
 	ui.Shortcut(ui.Alt, ui.KeyUp, fs.goParent)
 
-	if len(fs.files) == 0 && fs.ctx.SubInput != nil {
-		ui.Watch(fs.ctx.SubInput.Get, func(v, _ string) {
-			trimmed := strings.TrimSpace(v)
-			if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "~") || (len(trimmed) >= 3 && trimmed[1] == ':') {
-				exp := core.ExpandUserPath(trimmed)
-				if st, err := os.Stat(exp); err == nil && st.IsDir() {
-					fs.dir.Set(exp)
-				}
-			}
+	if len(fs.files) == 0 {
+		ui.Effect(func() {
+			curDir := fs.dir.Get()
+			_ = fs.rev.Get()
+			fs.reloadDirAsync(c, curDir)
 		})
+		if fs.ctx.SubInput != nil {
+			ui.Watch(fs.ctx.SubInput.Get, func(v, _ string) {
+				trimmed := strings.TrimSpace(v)
+				if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "~") || (len(trimmed) >= 3 && trimmed[1] == ':') {
+					exp := core.ExpandUserPath(trimmed)
+					if st, err := os.Stat(exp); err == nil && st.IsDir() {
+						fs.dir.Set(exp)
+					}
+				}
+			})
+		}
 	}
 
 	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(8)).Children(func() {
 		ui.Dynamic(func() {
-			_ = fs.rev.Get()
 			if len(fs.files) > 0 {
+				_ = fs.rev.Get()
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Text(fmt.Sprintf(i18n.T("已选中的文件 (%d)", "Selected Files (%d)"), len(fs.files))).Style(uikit.SectionHeading, s.Grow(1))
 					if fs.ctx.SwitchFeature != nil {
 						uikit.SecondaryButtonSM(i18n.T("→ 哈希校验", "→ Hash"), func() {
-							fs.ctx.SwitchFeature("codec.hash", core.InspectFiles(fs.files))
+							fs.ctx.SwitchFeature("crypto.hash", core.InspectFiles(fs.files))
 						})
 						if len(fs.files) == 2 {
 							uikit.SecondaryButtonSM("→ Diff", func() {
-								fs.ctx.SwitchFeature("codec.diff", core.InspectFiles(fs.files))
+								fs.ctx.SwitchFeature("crypto.diff", core.InspectFiles(fs.files))
 							})
 						}
 					}
@@ -448,7 +521,7 @@ func (fs *fileSession) Render() {
 					isDir := st != nil && st.IsDir()
 					meta := pCopy
 					if st != nil && !isDir {
-						meta = fmt.Sprintf("%s  ·  %s", formatBytes(st.Size()), pCopy)
+						meta = fmt.Sprintf("%s  ·  %s", explorer.FormatSize(st.Size()), pCopy)
 					}
 					fs.renderFileRow(filepath.Base(pCopy), pCopy, meta, isDir)
 				}
@@ -457,6 +530,8 @@ func (fs *fileSession) Render() {
 
 			curDir := fs.dir.Get()
 			showDots := fs.showHidden.Get()
+			entries := fs.entriesSig.Get()
+			readErr := fs.readErrSig.Get()
 			filterTerm := ""
 			if fs.ctx.SubInput != nil {
 				rawSub := strings.TrimSpace(fs.ctx.SubInput.Get())
@@ -474,30 +549,19 @@ func (fs *fileSession) Render() {
 				})
 			})
 
-			entries, err := os.ReadDir(curDir)
-			if err != nil {
-				ui.Text("Unable to read directory: " + err.Error()).Style(s.TextColor(s.Palette.Danger))
+			if readErr != "" {
+				ui.Text(readErr).Style(s.TextColor(s.Palette.Danger))
 				return
 			}
 			shown := 0
 			for _, ent := range entries {
-				name := ent.Name()
-				if !showDots && strings.HasPrefix(name, ".") {
+				if !showDots && strings.HasPrefix(ent.name, ".") {
 					continue
 				}
-				if filterTerm != "" && !strings.Contains(strings.ToLower(name), filterTerm) {
+				if filterTerm != "" && !strings.Contains(strings.ToLower(ent.name), filterTerm) {
 					continue
 				}
-				full := filepath.Join(curDir, name)
-				meta := full
-				if info, err := ent.Info(); err == nil {
-					if ent.IsDir() {
-						meta = fmt.Sprintf("DIR  ·  %s", info.ModTime().Format("2006-01-02 15:04"))
-					} else {
-						meta = fmt.Sprintf("%s  ·  %s", formatBytes(info.Size()), info.ModTime().Format("2006-01-02 15:04"))
-					}
-				}
-				fs.renderFileRow(name, full, meta, ent.IsDir())
+				fs.renderFileRow(ent.name, ent.full, ent.meta, ent.isDir)
 				shown++
 				if shown >= 100 {
 					break
@@ -509,13 +573,17 @@ func (fs *fileSession) Render() {
 
 func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 	ui.Row().Style(uikit.CardRow).Children(func() {
-		ui.Icon(uikit.IconFolder)
+		ic := uikit.IconFile
+		if isDir {
+			ic = uikit.IconFolder
+		}
+		ui.Icon(ic).Style(s.Width(15), s.Height(15), s.NoShrink(true))
 		ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
 			ui.Text(name).Style(s.SingleLine(true), s.FontSize(13), s.FontWeight(s.Bold))
 			ui.Text(meta).Style(s.SingleLine(true), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		})
 		if isDir {
-			ui.Button(i18n.T("进入", "Browse")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.T("进入", "Browse"), func() {
 				fs.dir.Set(fullPath)
 				if fs.ctx.SubInput != nil {
 					fs.ctx.SubInput.Set("")
@@ -523,11 +591,11 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 			})
 		}
 		if runtime.GOOS == "darwin" {
-			ui.Button("Quick Look").Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM("Quick Look", func() {
 				_ = mygo.Shell.PreviewItem(fullPath)
 			})
 		}
-		ui.Button(i18n.T("复制路径", "Copy Path")).Style(uikit.SquareControl).OnClick(func() {
+		uikit.SecondaryButtonSM(i18n.T("复制路径", "Copy Path"), func() {
 			if fs.ctx.CopyText != nil {
 				fs.ctx.CopyText(fullPath)
 			}
@@ -535,10 +603,10 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 				fs.ctx.Toast(i18n.T("已复制路径", "Copied path"))
 			}
 		})
-		ui.Button(i18n.T("定位", "Reveal")).Style(uikit.SquareControl).OnClick(func() {
+		uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() {
 			_ = mygo.Shell.RevealItem(fullPath)
 		})
-		ui.Button(i18n.T("回收站", "Trash")).Style(uikit.SquareControl).OnClick(func() {
+		uikit.DangerButtonSM(i18n.T("回收站", "Trash"), func() {
 			if err := mygo.Shell.TrashItem(fullPath); err == nil {
 				fs.rev.Set(fs.rev.Peek() + 1)
 				if fs.ctx.Toast != nil {
@@ -548,7 +616,7 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 				fs.ctx.Toast("Trash failed: " + err.Error())
 			}
 		})
-		ui.PrimaryButton(i18n.T("打开", "Open")).Style(uikit.SquareControl).OnClick(func() {
+		uikit.PrimaryButtonSM(i18n.T("打开", "Open"), func() {
 			if fs.ctx.RequestHide != nil {
 				fs.ctx.RequestHide()
 			}
@@ -558,16 +626,7 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 }
 
 func formatBytes(b int64) string {
-	switch {
-	case b >= 1<<30:
-		return fmt.Sprintf("%.2f GiB", float64(b)/(1<<30))
-	case b >= 1<<20:
-		return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20))
-	case b >= 1<<10:
-		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
-	default:
-		return fmt.Sprintf("%d B", b)
-	}
+	return explorer.FormatSize(b)
 }
 
 func (p *Provider) webBangs() []store.WebBang {
