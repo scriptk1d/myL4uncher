@@ -22,6 +22,10 @@ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZb
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/scriptk1d/nothing v0.1.0 h1:bC44cwjyVVbk2OMAlnbxYIRAvHI6iZYq4N1JQgZ+L7M=
 github.com/scriptk1d/nothing v0.1.0/go.mod h1:aEnqMRrzrdCNT/kNu+4gO2y+ZopDacpRRl8DntocqsY=
+github.com/scriptk1d/nothing v0.5.2-0.20261229090954-b79f5f87f9a5 h1:KRFmufiVmF0R0HmPvmmL6VItU0Q3qgjGontBAauYhcI=
+github.com/scriptk1d/nothing v0.5.2-0.20261229090954-b79f5f87f9a5/go.mod h1:gt7GJxShlumaMPhpOu6uFN/jilA1oHHLvltbhvlvMBg=
+github.com/scriptk1d/nothing v0.5.2-0.20261229093655-16be48fe54c5 h1:EyV0dk0bDR48WHCcg6Io5xLPhAqSp6WqKUYhNs7/JQM=
+github.com/scriptk1d/nothing v0.5.2-0.20261229093655-16be48fe54c5/go.mod h1:gt7GJxShlumaMPhpOu6uFN/jilA1oHHLvltbhvlvMBg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/ulikunitz/xz v0.5.15 h1:9DNdB5s+SgV3bQ2ApL10xRc35ck0DuIX/isZvIk+ubY=

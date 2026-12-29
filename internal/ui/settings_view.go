@@ -2,8 +2,10 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,12 +99,17 @@ type SettingsController struct {
 	oss        ossSettingsState
 
 	// Online Update signals
-	updChannel *ui.Signal[string]
-	updStatus  *ui.Signal[string]
-	updDetail  *ui.Signal[string]
-	updErr     *ui.Signal[bool]
-	updBusy    *ui.Signal[bool]
-	updResult  *ui.Signal[*updater.Result]
+	updChannel    *ui.Signal[string]
+	updStatus     *ui.Signal[string]
+	updDetail     *ui.Signal[string]
+	updErr        *ui.Signal[bool]
+	updBusy       *ui.Signal[bool]
+	updResult     *ui.Signal[*updater.Result]
+	updCand       *ui.Signal[updater.CandidateAsset]
+	updDownloaded *ui.Signal[*updater.DownloadedUpdate]
+	updNeedSudo   *ui.Signal[bool]
+	updSudoPass   *ui.Signal[string]
+	updEnv        *ui.Signal[updater.RuntimeEnv]
 
 	suppressLoginWatch bool
 	suppressPosWatch   bool
@@ -199,6 +206,11 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		updErr:         ui.NewSignal(false),
 		updBusy:        ui.NewSignal(false),
 		updResult:      ui.NewSignal[*updater.Result](nil),
+		updCand:       ui.NewSignalFunc(updater.CandidateAsset{}, nil),
+		updDownloaded: ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
+		updNeedSudo:   ui.NewSignal(false),
+		updSudoPass:   ui.NewSignal(""),
+		updEnv:        ui.NewSignalFunc(updater.DetectRuntimeEnvironment(), nil),
 		bangPrefix:     ui.NewSignal(""),
 		bangName:       ui.NewSignal(""),
 		bangURL:        ui.NewSignal(""),
@@ -1168,10 +1180,86 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 		curVer = "dev"
 	}
 	uikit.Card(func() {
+		runApply := func(upd updater.DownloadedUpdate, sudoPass string) {
+			sc.updBusy.Set(true)
+			sc.updErr.Set(false)
+			if sudoPass != "" {
+				sc.updStatus.Set(i18n.T("正在使用 sudo 提权安装更新…", "Installing update with sudo…"))
+			} else if updater.RequiresElevation(upd.Env, upd.Format) {
+				sc.updStatus.Set(i18n.T("正在请求管理员权限安装更新（如系统弹窗请授权）…", "Requesting administrator privileges to install update…"))
+			} else {
+				sc.updStatus.Set(i18n.T("校验通过，正在安装更新…", "Verified; applying update…"))
+			}
+			go func() {
+				res, aErr := updater.ApplyUpdate(context.Background(), upd, updater.ApplyOptions{
+					BinaryName:   updater.DefaultBinaryName,
+					SudoPassword: sudoPass,
+				})
+				c.Post(func() {
+					sc.updBusy.Set(false)
+					sc.updSudoPass.Set("")
+					if aErr != nil {
+						if errors.Is(aErr, updater.ErrElevationRequired) {
+							sc.updNeedSudo.Set(true)
+							sc.updErr.Set(true)
+							if sudoPass != "" {
+								sc.updStatus.Set(i18n.T("sudo 认证失败或权限不足，请重新输入密码重试。", "sudo authentication failed or was denied; enter your password to retry."))
+							} else {
+								sc.updStatus.Set(i18n.T("需要管理员权限安装更新（例如写入 /opt/ 或安装 .deb/.rpm）。请输入当前用户 sudo 密码继续。", "Administrator privileges are required to install this update (e.g. /opt/ or .deb/.rpm). Enter your sudo password to continue."))
+							}
+							return
+						}
+						sc.updNeedSudo.Set(false)
+						sc.updErr.Set(true)
+						sc.updStatus.Set(i18n.T("安装失败: ", "Install failed: ") + aErr.Error())
+						return
+					}
+					sc.updNeedSudo.Set(false)
+					sc.updDownloaded.Set(nil)
+					sc.updErr.Set(false)
+					if res.ExternalAsync {
+						sc.updStatus.Set(i18n.T("安装程序已启动，即将退出以完成更新…", "Installer launched; exiting to complete update…"))
+						if sc.hooks.QuitApp != nil {
+							sc.hooks.QuitApp()
+						}
+						return
+					}
+					if res.RelaunchBin != "" && sc.hooks.QuitApp != nil {
+						if err := updater.SpawnDetachedRelaunchAfterPIDExit(os.Getpid(), res.RelaunchBin, nil); err == nil {
+							sc.updStatus.Set(i18n.T("更新已安装，正在自动重启…", "Update installed; relaunching…"))
+							sc.hooks.QuitApp()
+							return
+						}
+					}
+					sc.updStatus.Set(i18n.T("更新完成，重启应用后生效。", "Update installed; restart to apply."))
+				})
+			}()
+		}
+
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Text(i18n.TFunc("在线更新（GitHub Releases）", "Online Updates (GitHub Releases)")).
 				Style(uikit.SectionHeading, s.Grow(1))
 			uikit.StatusBadge("v"+updater.NormalizeVersion(curVer), components.ToneAccent)
+		})
+
+		// Detected installation environment badge row
+		ui.Dynamic(func() {
+			env := sc.updEnv.Get()
+			method := updater.DescribeInstallMethod(env)
+			perm := i18n.T("可写", "writable")
+			if !env.DirWritable || env.Method == updater.InstallDEB || env.Method == updater.InstallRPM {
+				if env.Method != updater.InstallFlatpak {
+					perm = i18n.T("需提权 (sudo/pkexec)", "elevation required")
+				} else {
+					perm = i18n.T("由 Flatpak 托管", "managed by Flatpak")
+				}
+			}
+			dirLabel := env.TargetDir
+			if dirLabel == "" {
+				dirLabel = "-"
+			}
+			ui.Text(fmt.Sprintf("%s/%s · %s · %s · %s", env.GOOS, env.GOARCH, method, dirLabel, perm)).
+				Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -1189,6 +1277,32 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			})
 		})
 
+		// Candidate package selector when multiple compatible formats exist
+		ui.Dynamic(func() {
+			res := sc.updResult.Get()
+			if res == nil || res.Status != updater.StatusUpdateAvailable || len(res.Candidates) <= 1 {
+				return
+			}
+			curCand := sc.updCand.Get()
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.TFunc("安装包格式：", "Package:")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				for _, cand := range res.Candidates {
+					candCopy := cand
+					lbl := strings.ToUpper(string(candCopy.Format))
+					if candCopy.Recommended {
+						lbl += i18n.T(" (推荐)", " (Rec)")
+					}
+					active := curCand.Asset.Name == candCopy.Asset.Name
+					uikit.ChipButton(lbl, candCopy.Asset.Name, active, func() {
+						sc.updCand.Set(candCopy)
+						sc.updDownloaded.Set(nil)
+						sc.updNeedSudo.Set(false)
+						sc.updDetail.Set(fmt.Sprintf("%s (%s)", candCopy.Asset.Name, updater.FormatByteSize(candCopy.Asset.Size)))
+					})
+				}
+			})
+		})
+
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 			uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), func() {
 				if sc.updBusy.Peek() {
@@ -1197,6 +1311,8 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 				ch := updater.NormalizeChannel(sc.updChannel.Peek())
 				sc.updBusy.Set(true)
 				sc.updErr.Set(false)
+				sc.updNeedSudo.Set(false)
+				sc.updDownloaded.Set(nil)
 				sc.updStatus.Set(i18n.T("正在检查 GitHub Releases…", "Checking GitHub Releases…"))
 				sc.updDetail.Set("")
 				go func() {
@@ -1206,13 +1322,20 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					c.Post(func() {
 						sc.updBusy.Set(false)
 						rCopy := res
+						sc.updEnv.Set(res.Env)
 						sc.updResult.Set(&rCopy)
+						if len(res.Candidates) > 0 {
+							sc.updCand.Set(res.Candidates[0])
+						} else {
+							sc.updCand.Set(updater.CandidateAsset{})
+						}
 						switch res.Status {
 						case updater.StatusUpdateAvailable:
 							sc.updErr.Set(false)
 							sc.updStatus.Set(fmt.Sprintf(i18n.T("发现新版本 v%s（当前 v%s）· 检查时间 %s", "Update available: v%s (current v%s) · checked %s"), res.LatestVersion, res.CurrentVersion, res.CheckedAt))
-							if res.AssetName != "" {
-								sc.updDetail.Set(fmt.Sprintf(i18n.T("推荐安装包: %s (%.1f MiB)", "Recommended asset: %s (%.1f MiB)"), res.AssetName, float64(res.AssetSize)/(1024*1024)))
+							if len(res.Candidates) > 0 {
+								c0 := res.Candidates[0]
+								sc.updDetail.Set(fmt.Sprintf("%s (%s)", c0.Asset.Name, updater.FormatByteSize(c0.Asset.Size)))
 							}
 						case updater.StatusUpToDate:
 							sc.updErr.Set(false)
@@ -1231,7 +1354,14 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			ui.Dynamic(func() {
 				res := sc.updResult.Get()
 				busy := sc.updBusy.Get()
-				if res == nil || res.Status != updater.StatusUpdateAvailable || res.DownloadURL == "" || busy {
+				cand := sc.updCand.Get()
+				if res == nil || res.Status != updater.StatusUpdateAvailable || cand.Asset.DownloadURL == "" || busy {
+					return
+				}
+				if dl := sc.updDownloaded.Get(); dl != nil && dl.Asset.Name == cand.Asset.Name {
+					uikit.PrimaryButtonSM(i18n.T("重试安装 v"+res.LatestVersion, "Retry Install v"+res.LatestVersion), func() {
+						runApply(*dl, "")
+					})
 					return
 				}
 				uikit.PrimaryButtonSM(i18n.T("下载并安装 v"+res.LatestVersion, "Download & Install v"+res.LatestVersion), func() {
@@ -1241,16 +1371,18 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 						return
 					}
 					rSnap := *res
+					cSnap := cand
 					sc.updBusy.Set(true)
 					sc.updErr.Set(false)
-					sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + rSnap.AssetName + "…")
+					sc.updNeedSudo.Set(false)
+					sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + cSnap.Asset.Name + "…")
 					go func() {
-						upd, err := updater.DownloadAndVerify(context.Background(), rSnap, func(p updater.DownloadProgress) {
+						upd, err := updater.DownloadAndVerify(context.Background(), rSnap, cSnap, func(p updater.DownloadProgress) {
 							c.Post(func() {
 								if p.Verifying {
 									sc.updStatus.Set(i18n.T("正在校验 SHA-256…", "Verifying SHA-256 checksum…"))
 								} else {
-									sc.updStatus.Set(fmt.Sprintf(i18n.T("下载中 %.0f%% (%.1f / %.1f MiB)", "Downloading %.0f%% (%.1f / %.1f MiB)"), p.Percent, float64(p.Downloaded)/(1024*1024), float64(p.Total)/(1024*1024)))
+									sc.updStatus.Set(fmt.Sprintf(i18n.T("下载中 %.0f%% (%s / %s)", "Downloading %.0f%% (%s / %s)"), p.Percent, updater.FormatByteSize(p.Downloaded), updater.FormatByteSize(p.Total)))
 								}
 							})
 						})
@@ -1263,23 +1395,9 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 							return
 						}
 						c.Post(func() {
-							sc.updStatus.Set(i18n.T("校验通过，正在安装更新…", "Verified; applying update…"))
-						})
-						shouldQuit, aErr := updater.ApplyUpdate(upd, rSnap.Env)
-						c.Post(func() {
-							sc.updBusy.Set(false)
-							if aErr != nil {
-								sc.updErr.Set(true)
-								sc.updStatus.Set(i18n.T("安装失败: ", "Install failed: ") + aErr.Error())
-								return
-							}
-							sc.updErr.Set(false)
-							if shouldQuit && sc.hooks.QuitApp != nil {
-								sc.updStatus.Set(i18n.T("更新已就绪，正在重启…", "Update ready; relaunching…"))
-								sc.hooks.QuitApp()
-							} else {
-								sc.updStatus.Set(i18n.T("更新完成，重启应用后生效。", "Update installed; restart to apply."))
-							}
+							updCopy := upd
+							sc.updDownloaded.Set(&updCopy)
+							runApply(updCopy, "")
 						})
 					}()
 				})
@@ -1291,6 +1409,32 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					url = r.HTMLURL
 				}
 				_ = mygo.Shell.OpenExternal(url)
+			})
+		})
+
+		// Inline sudo password elevation prompt (used when pkexec is unavailable/cancelled or /opt/ requires root)
+		ui.Show(func() bool { return sc.updNeedSudo.Get() && !sc.updBusy.Get() }, func() {
+			submitSudo := func() {
+				dl := sc.updDownloaded.Peek()
+				pw := sc.updSudoPass.Peek()
+				if dl == nil || pw == "" {
+					return
+				}
+				runApply(*dl, pw)
+			}
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.TFunc("sudo 密码：", "sudo password:")).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+				ui.TextInput(sc.updSudoPass).
+					Password(true).
+					Placeholder(i18n.T("输入密码以提权安装", "Enter password to elevate")).
+					OnSubmit(submitSudo).
+					Label("sudo password").
+					Style(s.Width(210), uikit.SquareControl)
+				uikit.PrimaryButtonSM(i18n.TFunc("使用 sudo 安装", "Install with sudo"), submitSudo)
+				uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
+					sc.updNeedSudo.Set(false)
+					sc.updSudoPass.Set("")
+				})
 			})
 		})
 
