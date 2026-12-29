@@ -102,7 +102,7 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           sed -i "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" internal/app/version.go
-          go tool mygo build \
+          go run github.com/egoist/mygo/cmd/mygo build \
             -platform "linux/${MATRIX_ARCH}" \
             -version "${PREP_VERSION}" \
             -o dist
@@ -257,7 +257,7 @@ jobs:
 
           foreach ($arch in @("amd64", "arm64")) {
             Write-Host "=== Building windows/$arch ==="
-            go tool mygo build -platform "windows/$arch" -version "$ver" -o dist
+            go run github.com/egoist/mygo/cmd/mygo build -platform "windows/$arch" -version "$ver" -o dist
 
             $outDir = "dist/windows-$arch"
             Get-ChildItem -Path $outDir -Filter "*setup*.exe" | ForEach-Object {
@@ -306,7 +306,7 @@ jobs:
 
           for ARCH in arm64 amd64 universal; do
             echo "=== Building darwin/${ARCH} ==="
-            go tool mygo build \
+            go run github.com/egoist/mygo/cmd/mygo build \
               -platform "darwin/${ARCH}" \
               -version "${PREP_VERSION}" \
               -sign "-" \

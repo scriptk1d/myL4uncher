@@ -1,8 +1,15 @@
 # Release Highlights
 
-Detailed changelog and architectural highlights across `myL4uncher` releases.
+Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
+
+## v0.4.2 -- Instant Zero-Flash Top Panel Positioning, Redesigned App Icon, User-First Manuals & `nothing` v0.8.0 Alignment
+
+- **Instant Top-Position Summon (Zero Center Flash)**: Summoning the search bar or quick-action panel when anchored near the top of the screen now opens directly at its target position without flashing or jumping from screen center across Linux (X11 and Wayland on KDE Plasma, Hyprland, and Sway), Windows, and macOS. Pre-summon state reset ensures previous expanded result heights never shift initial placement, and the top vertical offset range now reaches down to `1%` (`1% - 75%`).
+- **Redesigned Application Icon**: Replaced the old window-chrome icon with a clean, purpose-built launcher badge across desktop docks, taskbars, system trays, installers, and application switchers on Windows, macOS, and Linux.
+- **User-Focused READMEs & Bilingual Manuals**: Refreshed `README.md`, `README.zh-CN.md`, and all 24 English and Simplified Chinese user guide pages to focus purely on everyday workflows, keyboard shortcuts, and clear feature walkthroughs while keeping developer architecture notes strictly in dedicated technical docs.
+- **Standalone `nothing` v0.8.0 Platform Alignment**: Unified all desktop windowing, styling, editor, markdown, and UI components exclusively on `github.com/scriptk1d/nothing` `v0.8.0` with permanent CI dependency-purity and positioning regression checks.
 
 ## v0.4.1 -- Deep Codebase Audit, Full `nothing` v0.6.0 & `sysfallback` Reuse & Bilingual Documentation Suite
 

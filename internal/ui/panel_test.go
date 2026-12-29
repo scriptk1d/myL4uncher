@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/calc"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/clipboard"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/codec"
@@ -18,6 +17,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 func buildTestRegistry(t *testing.T) (*store.ConfigStore, *store.ClipboardStore, *core.Registry) {
@@ -698,7 +698,6 @@ func TestPanelOmniBarTopYNeverJumpsAcrossResultHeights(t *testing.T) {
 		t.Fatal("expected OnResizeHeight notifications")
 	}
 }
-
 
 func TestAllDetachedWorkbenchesAndOSSSettingsZeroUntracked(t *testing.T) {
 	cfgStore, _, reg := buildTestRegistry(t)

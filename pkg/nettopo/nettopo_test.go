@@ -226,7 +226,6 @@ func TestCollapsibleTreeAndFocusModes(t *testing.T) {
 	}
 }
 
-
 func TestDenseHostZeroOverlapAndUniqueDualStackIDs(t *testing.T) {
 	snap := HostTopologySnapshot{
 		Hostname: "FakeServer",
@@ -296,7 +295,6 @@ func TestDenseHostZeroOverlapAndUniqueDualStackIDs(t *testing.T) {
 		}
 	}
 }
-
 
 func TestProcFallbackNetstatAndInboundAttachedToListener(t *testing.T) {
 	// Simulate the exact scenario from user feedback:

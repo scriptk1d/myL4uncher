@@ -4,61 +4,42 @@ import (
 	"log"
 	"os"
 
-	"github.com/egoist/mygo"
 	"github.com/scriptk1d/myL4uncher/internal/app"
-	"github.com/scriptk1d/myL4uncher/internal/platformfx"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
-// transparentCanvasGTKCSS overrides desktop user GTK4 stylesheets (such as KDE
-// Plasma's ~/.config/gtk-4.0/gtk.css at GTK_STYLE_PROVIDER_PRIORITY_USER) so
-// fixed-canvas Wayland panel windows never paint a GTK theme background outside
-// the active opaque launcher bar.
-const transparentCanvasGTKCSS = `
-window.mygo-transparent,
-window.mygo-transparent.background,
-window.mygo-transparent.csd,
-window.mygo-transparent.solid-csd,
-window.mygo-transparent > contents,
-window.mygo-transparent > box,
-window.mygo-transparent box,
-window.mygo-transparent graphicsoffload,
-window.mygo-transparent widget {
-	background: none;
-	background-color: transparent;
-	background-image: none;
-	box-shadow: none;
-	border: none;
-	outline: none;
-	border-radius: 0;
-}
-`
-
 func main() {
-	platformfx.PrepareLinuxRuntime()
+	desktop.PrepareLinuxRuntime(desktop.LinuxDesktopEntryOptions{
+		Slug:        "myl4uncher",
+		Name:        "myL4uncher",
+		GenericName: "Productivity Launcher & Developer Workbench",
+		Comment:     "Desktop Launcher, Calculator, Clipboard History, Password Vault, Notes, and LAN File Sharing",
+		Categories:  "Utility;Development;System;Network;",
+	})
 
-	mygo.App.SetName("myL4uncher")
-	_ = mygo.Theme.SetGTKCSS(transparentCanvasGTKCSS)
-	if !mygo.App.RequestSingleInstanceLock() {
+	desktop.App.SetName("myL4uncher")
+	_ = desktop.ApplyTransparentCanvasGTKCSS()
+	if !desktop.App.RequestSingleInstanceLock() {
 		return
 	}
 
-	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
-	mygo.App.OnWindowAllClosed(func() {}) // Keep running as background tray launcher
+	desktop.App.SetActivationPolicy(desktop.ActivationPolicyAccessory)
+	desktop.App.OnWindowAllClosed(func() {}) // Keep running as background tray launcher
 
 	launcher := app.New()
 	launcher.ApplyEarlyTheme()
 
-	mygo.App.OnSecondInstance(func(args []string, _ string) {
+	desktop.App.OnSecondInstance(func(args []string, _ string) {
 		launcher.HandleCommandArgs(args)
 	})
-	mygo.App.WhenReady(func() {
+	desktop.App.WhenReady(func() {
 		launcher.Ready()
 		if len(os.Args) > 1 {
 			launcher.HandleStartupArgs(os.Args[1:])
 		}
 	})
 
-	if err := mygo.App.Run(); err != nil {
+	if err := desktop.App.Run(); err != nil {
 		log.Fatal(err)
 	}
 }

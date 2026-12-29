@@ -9,15 +9,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
-	"github.com/egoist/mygo/ui/markdown"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/code"
+	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/markdown"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 type notesSession struct {
@@ -46,8 +46,8 @@ type notesSession struct {
 
 	viewMode   *ui.Signal[int] // 0: Edit, 1: Split, 2: Preview
 	splitRatio *ui.Signal[float32]
-	buf        *editor.Buffer
-	edState    *editor.State
+	buf        *code.Buffer
+	edState    *code.State
 	mdText     *ui.Signal[string]
 	switching  bool
 }
@@ -86,8 +86,8 @@ func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, 
 		initText = initialNote.Content
 	}
 
-	buf := editor.NewBuffer(initText)
-	buf.SetLanguage(editor.LanguageFor("note.md"))
+	buf := code.NewBuffer(initText)
+	buf.SetLanguage(code.LanguageFor("note.md"))
 
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T("过滤文件树中的分类与 Markdown 笔记…", "Filter folders & Markdown notes…"))
@@ -121,16 +121,16 @@ func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, 
 		splitRatio:      ui.NewSignal[float32](52),
 		buf:             buf,
 		// NoAutoClose strictly disables bracket/quote/backtick auto-pairing so typing ``` code blocks never inserts extra symbols.
-		edState: &editor.State{
+		edState: &code.State{
 			Buffer:      buf,
 			NoAutoClose: true,
 			SoftWrap:    true,
-			Theme:       &editor.Theme{Transparent: true},
+			Theme:       &code.Theme{Transparent: true},
 		},
 		mdText: ui.NewSignal(initText),
 	}
 
-	buf.OnEdit(func(_, _ editor.Snapshot, _ []editor.Change) {
+	buf.OnEdit(func(_, _ code.Snapshot, _ []code.Change) {
 		if ns.switching {
 			return
 		}
@@ -147,9 +147,11 @@ func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, 
 	return ns
 }
 
-func (ns *notesSession) ManifestID() string   { return "color_notes" }
-func (ns *notesSession) FeatureCode() string  { return "notes.scratchpad" }
-func (ns *notesSession) Title() string        { return i18n.T("随手记 · Markdown 笔记", "Markdown Notes") }
+func (ns *notesSession) ManifestID() string  { return "color_notes" }
+func (ns *notesSession) FeatureCode() string { return "notes.scratchpad" }
+func (ns *notesSession) Title() string {
+	return i18n.T("随手记 · Markdown 笔记", "Markdown Notes")
+}
 func (ns *notesSession) Icon() *ui.SVG        { return uikit.IconNote }
 func (ns *notesSession) PreferredWidth() int  { return 1080 }
 func (ns *notesSession) PreferredHeight() int { return 660 }
@@ -416,7 +418,7 @@ func (ns *notesSession) confirmEncryptActiveNote() {
 	ns.encryptPass.Set("")
 	ns.refreshSignalsKeepSelection(updated.RelPath)
 	ns.selectNote(updated.RelPath)
-	ns.toast(i18n.T("已使用 AES-256-GCM 加密落盘: ", "Encrypted with AES-256-GCM: ") + updated.RelPath)
+	ns.toast(i18n.T("已加密保存笔记: ", "Note encrypted and saved: ") + updated.RelPath)
 }
 
 func (ns *notesSession) unlockActiveNote() {
@@ -463,7 +465,7 @@ func (ns *notesSession) removeEncryptionFromActiveNote() {
 	}
 	ns.refreshSignalsKeepSelection(plain.RelPath)
 	ns.selectNote(plain.RelPath)
-	ns.toast(i18n.T("已解除加密并恢复为原生 .md 文件", "Restored native plaintext .md file"))
+	ns.toast(i18n.T("已解除密码保护", "Removed password protection"))
 }
 
 func (ns *notesSession) openOSSSettings() {
@@ -488,7 +490,7 @@ func (ns *notesSession) triggerOSSSync() {
 		ns.toast(i18n.T("已打开设置 -> 便签与 OSS 同步，请启用并填写 OSS 配置", "Opened Settings -> Notes & OSS Sync; enable and configure OSS"))
 		return
 	}
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
@@ -520,14 +522,14 @@ func (ns *notesSession) exportNoteByPath(relPath string) {
 	if !ok || (cur.Encrypted && !cur.Unlocked) {
 		return
 	}
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	defaultName := cur.Title + ".md"
 	content := cur.Content
 	if relPath == ns.activePath.Peek() {
 		content = ns.buf.String()
 	}
 	go func() {
-		outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		outPath, err := desktop.Dialog.Save(desktop.SaveDialogOptions{
 			Parent:      win,
 			DefaultPath: defaultName,
 		})
@@ -551,10 +553,10 @@ func (ns *notesSession) exportToFile() {
 }
 
 func (ns *notesSession) importFromFile() {
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	folder := ns.selFolder.Peek()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Import Markdown File"})
+		paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{Parent: win, Title: "Import Markdown File"})
 		if err != nil || len(paths) == 0 {
 			return
 		}
@@ -577,7 +579,7 @@ func (ns *notesSession) importFromFile() {
 
 func (ns *notesSession) openNotesDirectory() {
 	if dir := ns.store.RootDir(); dir != "" {
-		_ = mygo.Shell.OpenPath(dir)
+		_ = desktop.Shell.OpenPath(dir)
 	}
 }
 
@@ -589,7 +591,7 @@ func (ns *notesSession) rescanFromDisk() {
 	if cur != "" {
 		ns.selectNote(cur)
 	}
-	ns.toast(i18n.T("已刷新本地 Markdown 目录树", "Rescanned native Markdown directory tree"))
+	ns.toast(i18n.T("已刷新笔记列表", "Refreshed notes list"))
 }
 
 func (ns *notesSession) toast(msg string) {
@@ -625,7 +627,7 @@ func (ns *notesSession) Render() {
 	ui.Shortcut(ui.Cmd, ui.KeyN, ns.createNewNote)
 	ui.Shortcut(ui.Cmd, ui.KeyS, func() {
 		ns.store.Flush()
-		ns.toast(i18n.T("已落盘保存", "Saved to disk"))
+		ns.toast(i18n.T("已保存", "Saved"))
 	})
 	uikit.WatchChange(ns.folderDraft, func(_ string) {
 		ns.applyNoteRenameOrMove()
@@ -1022,7 +1024,7 @@ func (ns *notesSession) renderRightWorkspace() {
 				}, func() {
 					ns.showEncryptPass.Set(!ns.showEncryptPass.Peek())
 				})
-				uikit.PrimaryButtonSM(i18n.TFunc("确认加密落盘", "Encrypt Now"), ns.confirmEncryptActiveNote)
+				uikit.PrimaryButtonSM(i18n.TFunc("确认加密", "Encrypt Note"), ns.confirmEncryptActiveNote)
 				uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
 					ns.showEncryptBar.Set(false)
 					ns.encryptPass.Set("")
@@ -1105,11 +1107,11 @@ func (ns *notesSession) renderRightWorkspace() {
 				}
 				switch mode {
 				case 0:
-					editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
+					code.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
 				case 1:
 					ui.SplitPercent(ns.splitRatio,
 						func() {
-							editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
+							code.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
 						},
 						func() {
 							ui.ScrollView().Style(
@@ -1120,13 +1122,41 @@ func (ns *notesSession) renderRightWorkspace() {
 								s.BorderWidth(0, 0, 0, 1),
 								s.BorderColor(s.Palette.Border),
 							).Children(func() {
-								markdown.View(ns.mdText, nil)
+								ui.Dynamic(func() {
+									markdown.RenderView(ns.mdText.Get(), markdown.ViewOptions{
+										Chromeless: true,
+										OnLinkClick: func(url, _ string) {
+											if strings.TrimSpace(url) != "" {
+												_ = desktop.Shell.OpenExternal(url)
+											}
+										},
+										OnToggleTask: func(sourceLine int, _ bool) {
+											if updated, ok := markdown.ToggleTaskLine(ns.buf.String(), sourceLine); ok && updated != ns.buf.String() {
+												ns.buf.Set(updated)
+											}
+										},
+									})
+								})
 							})
 						},
 					).Style(s.Width(s.Fill), s.Height(s.Fill))
 				default:
 					ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16, 22), s.Background(s.Palette.Surface)).Children(func() {
-						markdown.View(ns.mdText, nil)
+						ui.Dynamic(func() {
+							markdown.RenderView(ns.mdText.Get(), markdown.ViewOptions{
+								Chromeless: true,
+								OnLinkClick: func(url, _ string) {
+									if strings.TrimSpace(url) != "" {
+										_ = desktop.Shell.OpenExternal(url)
+									}
+								},
+								OnToggleTask: func(sourceLine int, _ bool) {
+									if updated, ok := markdown.ToggleTaskLine(ns.buf.String(), sourceLine); ok && updated != ns.buf.String() {
+										ns.buf.Set(updated)
+									}
+								},
+							})
+						})
 					})
 				}
 			})

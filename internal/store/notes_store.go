@@ -118,9 +118,9 @@ func NewNotesStore(rootOrLegacyPath string) *NotesStore {
 
 	if empty {
 		welcome := "# 随手记 (Markdown Notes)\n\n" +
-			"- 左侧支持多级分类文件夹树管理，所有笔记以原生 `.md` 文件直接落盘。\n" +
-			"- 编辑器已禁用括号与反引号自动补全，可直接顺畅输入 ```` ``` ```` 代码块。\n" +
-			"- 支持单篇笔记 **AES-256-GCM 密码加密存储**（`.md.enc`）以及窗口自由缩放与 **常显示（置顶）**。\n"
+			"- 左侧支持多级文件夹整理，所有笔记保存为本地标准 `.md` 文件，随时可用其他编辑器打开。\n" +
+			"- 支持单篇笔记独立设置密码加锁，保护私密内容。\n" +
+			"- 按 `Cmd/Ctrl + D` 可弹出为独立窗口并开启窗口置顶。\n"
 		_, _ = ns.CreateNote("", "Scratchpad", welcome)
 	}
 	return ns

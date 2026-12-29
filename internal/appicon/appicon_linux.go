@@ -7,37 +7,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 
-	"github.com/ebitengine/purego"
-	"github.com/egoist/mygo"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
 const (
 	linuxAppSlug      = "myl4uncher"
 	linuxAppReverseID = "io.github.scriptk1d.myl4uncher"
 )
-
-var (
-	gtkIconOnce   sync.Once
-	seededThemeMu sync.RWMutex
-	seededTheme   string
-
-	fnGdkDisplayGetDefault      func() uintptr
-	fnGtkIconThemeGetForDisplay func(display uintptr) uintptr
-	fnGtkIconThemeAddSearchPath func(theme uintptr, path *byte)
-	fnGtkWindowSetDefaultIcon   func(name *byte)
-	fnGtkWindowSetIconName      func(win uintptr, name *byte)
-)
-
-func cStrBytes(s string) []byte {
-	b := make([]byte, len(s)+1)
-	copy(b, s)
-	return b
-}
 
 func sanitizeDesktopSingleLine(s string) string {
 	return strings.Map(func(r rune) rune {
@@ -138,7 +117,7 @@ func SeedXDGIconAndDesktopEntry(dataHome, execPath string) (iconsRoot string, er
 			"Version=1.0",
 			"Name=myL4uncher",
 			"GenericName=Productivity Launcher & Developer Workbench",
-			"Comment=Pure-Go Desktop Launcher, Crypto Workbench, KeePass Vault, HTTP File Share, Network Topology & Encrypted Markdown Notes",
+			"Comment=Desktop Launcher, Calculator, Clipboard History, Password Vault, Notes, and LAN File Sharing",
 			"Exec=" + quotedExec,
 			"Icon=" + linuxAppSlug,
 			"Terminal=false",
@@ -154,25 +133,6 @@ func SeedXDGIconAndDesktopEntry(dataHome, execPath string) (iconsRoot string, er
 	return iconsRoot, nil
 }
 
-func ensureGTK4IconBindings() {
-	gtkIconOnce.Do(func() {
-		lib, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil || lib == 0 {
-			return
-		}
-		bindOpt := func(fnPtr any, sym string) {
-			if addr, sErr := purego.Dlsym(lib, sym); sErr == nil && addr != 0 {
-				purego.RegisterFunc(fnPtr, addr)
-			}
-		}
-		bindOpt(&fnGdkDisplayGetDefault, "gdk_display_get_default")
-		bindOpt(&fnGtkIconThemeGetForDisplay, "gtk_icon_theme_get_for_display")
-		bindOpt(&fnGtkIconThemeAddSearchPath, "gtk_icon_theme_add_search_path")
-		bindOpt(&fnGtkWindowSetDefaultIcon, "gtk_window_set_default_icon_name")
-		bindOpt(&fnGtkWindowSetIconName, "gtk_window_set_icon_name")
-	})
-}
-
 func bootstrapPlatformAppIcon() {
 	exe, _ := os.Executable()
 	resolvedRoot := ""
@@ -183,43 +143,9 @@ func bootstrapPlatformAppIcon() {
 			resolvedRoot = root2
 		}
 	}
-	seededThemeMu.Lock()
-	seededTheme = resolvedRoot
-	seededThemeMu.Unlock()
-
-	mygo.RunOnMain(func() {
-		ensureGTK4IconBindings()
-		seededThemeMu.RLock()
-		themeDir := seededTheme
-		seededThemeMu.RUnlock()
-		if themeDir != "" && fnGdkDisplayGetDefault != nil && fnGtkIconThemeGetForDisplay != nil && fnGtkIconThemeAddSearchPath != nil {
-			if disp := fnGdkDisplayGetDefault(); disp != 0 {
-				if theme := fnGtkIconThemeGetForDisplay(disp); theme != 0 {
-					pBuf := cStrBytes(themeDir)
-					fnGtkIconThemeAddSearchPath(theme, &pBuf[0])
-					runtime.KeepAlive(pBuf)
-				}
-			}
-		}
-		if fnGtkWindowSetDefaultIcon != nil {
-			nameBuf := cStrBytes(linuxAppSlug)
-			fnGtkWindowSetDefaultIcon(&nameBuf[0])
-			runtime.KeepAlive(nameBuf)
-		}
-	})
+	desktop.RegisterLinuxIconTheme(resolvedRoot, linuxAppSlug)
 }
 
-func applyPlatformWindowIcon(win *mygo.Window) {
-	if win == nil {
-		return
-	}
-	mygo.RunOnMain(func() {
-		ensureGTK4IconBindings()
-		h := win.NativeHandle()
-		if h != 0 && fnGtkWindowSetIconName != nil {
-			nameBuf := cStrBytes(linuxAppSlug)
-			fnGtkWindowSetIconName(h, &nameBuf[0])
-			runtime.KeepAlive(nameBuf)
-		}
-	})
+func applyPlatformWindowIcon(win *desktop.Window) {
+	desktop.SetWindowIconName(win, linuxAppSlug)
 }

@@ -7,14 +7,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/desktop"
 	"github.com/scriptk1d/nothing/input"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 type ossSettingsState struct {
@@ -120,9 +120,9 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 				Label("Notes directory").
 				Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
 			uikit.SecondaryButtonSM(i18n.TFunc("选择目录…", "Browse…"), func() {
-				win := mygo.CurrentWindow()
+				win := desktop.CurrentWindow()
 				go func() {
-					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+					paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{
 						Parent:            win,
 						Title:             "Select Markdown Notes Directory",
 						Directory:         true,
@@ -140,7 +140,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			uikit.SecondaryButtonSM(i18n.TFunc("打开目录", "Reveal"), func() {
 				dir := core.ExpandUserPath(strings.TrimSpace(sc.oss.notesDir.Peek()))
 				if dir != "" {
-					_ = mygo.Shell.OpenPath(dir)
+					_ = desktop.Shell.OpenPath(dir)
 				} else if sc.hooks.OpenDataDir != nil {
 					sc.hooks.OpenDataDir()
 				}
@@ -230,7 +230,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			uikit.ToggleSwitch(sc.oss.pathStyle, "Path Style", i18n.T("使用 Path-Style 路径寻址（MinIO / 内网 IP 开启；阿里云 OSS / 腾讯云 COS 保持关闭）", "Use Path-Style Addressing (Enable for MinIO/IP; keep OFF for Aliyun OSS / Tencent COS)"), func(_ bool) {
 				sc.saveOSSConfig()
 			})
-			uikit.ToggleSwitch(sc.oss.autoSync, "Auto Sync", i18n.T("笔记变更后自动触发同步队列", "Automatically enqueue sync after note edits"), func(_ bool) {
+			uikit.ToggleSwitch(sc.oss.autoSync, "Auto Sync", i18n.T("修改笔记后自动同步", "Sync automatically after editing notes"), func(_ bool) {
 				sc.saveOSSConfig()
 			})
 		})
@@ -250,7 +250,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 				sc.oss.statusText.Set(i18n.T("已保存 OSS 同步配置", "Saved OSS synchronization settings"))
 				c.Toast(i18n.T("已保存 OSS 配置", "Saved OSS settings"))
 			})
-			uikit.SecondaryButtonSM(i18n.TFunc("校验参数与测试预留接口", "Validate & Test Sync Hook"), func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("测试连接配置", "Test Connection"), func() {
 				ossCfg := sc.saveOSSConfig()
 				sc.oss.statusErr.Set(false)
 				sc.oss.statusText.Set(i18n.T("正在校验 OSS 参数…", "Validating OSS configuration…"))

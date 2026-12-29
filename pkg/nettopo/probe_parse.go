@@ -2310,12 +2310,17 @@ func BuildHostTopologyTree(snap HostTopologySnapshot, opts TreeFilterOptions) Tr
 	hostID := "host:root"
 	hostCollapsed := opts.Collapsed[hostID]
 	hostNode := &TreeNode{
-		ID:          hostID,
-		Level:       0,
-		Kind:        NodeKindHost,
-		Title:       snap.Hostname,
-		Subtitle:    fmt.Sprintf("%s@%s", snap.Username, firstNonEmpty(snap.HostAddr, snap.Hostname)),
-		MetaLine:    func() string { if snap.HostAddr == "127.0.0.1" || snap.HostAddr == "localhost" { return fmt.Sprintf("Local · %d NICs", len(snap.NICs)) }; return fmt.Sprintf("SSH · %d NICs", len(snap.NICs)) }(),
+		ID:       hostID,
+		Level:    0,
+		Kind:     NodeKindHost,
+		Title:    snap.Hostname,
+		Subtitle: fmt.Sprintf("%s@%s", snap.Username, firstNonEmpty(snap.HostAddr, snap.Hostname)),
+		MetaLine: func() string {
+			if snap.HostAddr == "127.0.0.1" || snap.HostAddr == "localhost" {
+				return fmt.Sprintf("Local · %d NICs", len(snap.NICs))
+			}
+			return fmt.Sprintf("SSH · %d NICs", len(snap.NICs))
+		}(),
 		Badge:       "HOST",
 		AccentKind:  "host",
 		Collapsible: len(snap.NICs) > 0,
@@ -2472,22 +2477,22 @@ func BuildHostTopologyTree(snap HostTopologySnapshot, opts TreeFilterOptions) Tr
 			nicCollapsed := opts.Collapsed[nicID]
 			rateStr := formatRateCompact(nic.RxRateBps, nic.TxRateBps)
 			nicNode := &TreeNode{
-				ID:             nicID,
-				ParentID:       hostID,
-				Level:          1,
-				Kind:           NodeKindNIC,
-				Title:          nic.Name,
-				Subtitle:       firstNonEmpty(nic.PrimaryCIDR(), nic.MAC),
-				MetaLine:       rateStr,
-				Badge:          strings.ToUpper(string(nic.Type)),
-				AccentKind:     string(nic.Type),
-				Collapsible:    childCount > 0,
-				Collapsed:      nicCollapsed,
-				NICName:        nic.Name,
-				NICRef:         &nicCopy,
-				Conns:          nicConns,
-				W:              214,
-				H:              68,
+				ID:          nicID,
+				ParentID:    hostID,
+				Level:       1,
+				Kind:        NodeKindNIC,
+				Title:       nic.Name,
+				Subtitle:    firstNonEmpty(nic.PrimaryCIDR(), nic.MAC),
+				MetaLine:    rateStr,
+				Badge:       strings.ToUpper(string(nic.Type)),
+				AccentKind:  string(nic.Type),
+				Collapsible: childCount > 0,
+				Collapsed:   nicCollapsed,
+				NICName:     nic.Name,
+				NICRef:      &nicCopy,
+				Conns:       nicConns,
+				W:           214,
+				H:           68,
 			}
 			allNodes = append(allNodes, nicNode)
 			childrenOf[hostID] = append(childrenOf[hostID], nicNode)
@@ -2760,21 +2765,21 @@ func BuildHostTopologyTree(snap HostTopologySnapshot, opts TreeFilterOptions) Tr
 					grpTitle = fmt.Sprintf("Idle LISTEN · %d Ports", len(idleListeners))
 				}
 				grpNode := &TreeNode{
-					ID:             grpID,
-					ParentID:       nicID,
-					Level:          2,
-					Kind:           NodeKindListener,
-					Title:          grpTitle,
-					Subtitle:       sub,
-					MetaLine:       nic.Name + " · TCP/UDP",
-					Badge:          "LISTEN",
-					AccentKind:     "listener",
-					Dashed:         true,
-					Collapsible:    true,
-					Collapsed:      grpCollapsed,
-					HiddenChildren: len(idleListeners),
-					NICName:        nic.Name,
-					Direction:      DirListening,
+					ID:               grpID,
+					ParentID:         nicID,
+					Level:            2,
+					Kind:             NodeKindListener,
+					Title:            grpTitle,
+					Subtitle:         sub,
+					MetaLine:         nic.Name + " · TCP/UDP",
+					Badge:            "LISTEN",
+					AccentKind:       "listener",
+					Dashed:           true,
+					Collapsible:      true,
+					Collapsed:        grpCollapsed,
+					HiddenChildren:   len(idleListeners),
+					NICName:          nic.Name,
+					Direction:        DirListening,
 					NICRef:           &nicCopy,
 					GroupedListeners: append([]SocketListener(nil), idleListeners...),
 					W:                202,

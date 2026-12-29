@@ -10,14 +10,14 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/desktop"
 	"github.com/scriptk1d/nothing/explorer"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Provider handles filesystem path browsing, file quick actions, URL opening, and Web Search Bangs.
@@ -108,7 +108,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 							if host.HideLauncher != nil {
 								host.HideLauncher()
 							}
-							_ = mygo.Shell.OpenExternal(targetURL)
+							_ = desktop.Shell.OpenExternal(targetURL)
 						},
 					})
 				}
@@ -139,7 +139,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 				if host.HideLauncher != nil {
 					host.HideLauncher()
 				}
-				_ = mygo.Shell.OpenExternal(targetURL)
+				_ = desktop.Shell.OpenExternal(targetURL)
 			},
 		})
 	}
@@ -178,7 +178,7 @@ func buildPathCandidates(raw, expanded string, zh bool) []core.Candidate {
 				if host.HideLauncher != nil {
 					host.HideLauncher()
 				}
-				_ = mygo.Shell.OpenPath(pCopy)
+				_ = desktop.Shell.OpenPath(pCopy)
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
 				return fileActionItems(pCopy, host)
@@ -236,7 +236,7 @@ func buildPathCandidates(raw, expanded string, zh bool) []core.Candidate {
 				if host.HideLauncher != nil {
 					host.HideLauncher()
 				}
-				_ = mygo.Shell.OpenPath(full)
+				_ = desktop.Shell.OpenPath(full)
 			},
 			SecondaryActions: func(host core.HostContext) []core.ActionItem {
 				return fileActionItems(full, host)
@@ -260,13 +260,13 @@ func fileActionItems(path string, host core.HostContext) []core.ActionItem {
 			if host.HideLauncher != nil {
 				host.HideLauncher()
 			}
-			_ = mygo.Shell.OpenPath(path)
+			_ = desktop.Shell.OpenPath(path)
 		}},
 		{ID: "reveal", Title: revLbl, Detail: path, Run: func() {
 			if host.HideLauncher != nil {
 				host.HideLauncher()
 			}
-			_ = mygo.Shell.RevealItem(path)
+			_ = desktop.Shell.RevealItem(path)
 		}},
 		{ID: "copy-path", Title: cpLbl, Detail: path, Run: func() {
 			if host.CopyText != nil {
@@ -280,13 +280,13 @@ func fileActionItems(path string, host core.HostContext) []core.ActionItem {
 	if runtime.GOOS == "darwin" {
 		items = append(items, core.ActionItem{
 			ID: "quicklook", Title: "Quick Look Preview", Run: func() {
-				_ = mygo.Shell.PreviewItem(path)
+				_ = desktop.Shell.PreviewItem(path)
 			},
 		})
 	}
 	items = append(items, core.ActionItem{
 		ID: "trash", Title: trashLbl, Destructive: true, Run: func() {
-			if err := mygo.Shell.TrashItem(path); err == nil {
+			if err := desktop.Shell.TrashItem(path); err == nil {
 				if host.Toast != nil {
 					host.Toast(i18n.T("已移入回收站", "Moved to Trash"))
 				}
@@ -314,14 +314,14 @@ func (p *Provider) ExecuteInstant(featureCode string, query string, payload core
 		host.HideLauncher()
 	}
 	if payload.HasTag(core.PayloadURL) {
-		_ = mygo.Shell.OpenExternal(normalizeURL(raw))
+		_ = desktop.Shell.OpenExternal(normalizeURL(raw))
 	} else {
 		bangs := p.webBangs()
 		tpl := "https://www.google.com/search?q=%s"
 		if len(bangs) > 0 {
 			tpl = bangs[0].URLTemplate
 		}
-		_ = mygo.Shell.OpenExternal(strings.ReplaceAll(tpl, "%s", url.QueryEscape(raw)))
+		_ = desktop.Shell.OpenExternal(strings.ReplaceAll(tpl, "%s", url.QueryEscape(raw)))
 	}
 	return true
 }
@@ -446,7 +446,7 @@ func (fs *fileSession) Actions() []core.ActionItem {
 			fs.showHidden.Set(!fs.showHidden.Peek())
 		}},
 		{ID: "open-cur-dir", Title: i18n.T("在系统文件管理器中打开当前目录", "Open Current Folder in File Manager"), Run: func() {
-			_ = mygo.Shell.OpenPath(fs.dir.Peek())
+			_ = desktop.Shell.OpenPath(fs.dir.Peek())
 		}},
 		{ID: "copy-cur-dir", Title: i18n.T("复制当前目录路径", "Copy Current Directory Path"), Run: func() {
 			cur := fs.dir.Peek()
@@ -545,7 +545,7 @@ func (fs *fileSession) Render() {
 				uikit.ToggleSwitch(fs.showHidden, "Show Hidden Files", i18n.T("隐藏文件", "Hidden"), nil)
 				uikit.SecondaryButtonSM(i18n.T("上级 ↑", "Up ↑"), fs.goParent)
 				uikit.SecondaryButtonSM(i18n.T("在管理器打开", "Open Dir"), func() {
-					_ = mygo.Shell.OpenPath(curDir)
+					_ = desktop.Shell.OpenPath(curDir)
 				})
 			})
 
@@ -592,7 +592,7 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 		}
 		if runtime.GOOS == "darwin" {
 			uikit.SecondaryButtonSM("Quick Look", func() {
-				_ = mygo.Shell.PreviewItem(fullPath)
+				_ = desktop.Shell.PreviewItem(fullPath)
 			})
 		}
 		uikit.SecondaryButtonSM(i18n.T("复制路径", "Copy Path"), func() {
@@ -604,10 +604,10 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 			}
 		})
 		uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() {
-			_ = mygo.Shell.RevealItem(fullPath)
+			_ = desktop.Shell.RevealItem(fullPath)
 		})
 		uikit.DangerButtonSM(i18n.T("回收站", "Trash"), func() {
-			if err := mygo.Shell.TrashItem(fullPath); err == nil {
+			if err := desktop.Shell.TrashItem(fullPath); err == nil {
 				fs.rev.Set(fs.rev.Peek() + 1)
 				if fs.ctx.Toast != nil {
 					fs.ctx.Toast(i18n.T("已移入回收站", "Moved to Trash"))
@@ -620,7 +620,7 @@ func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
 			if fs.ctx.RequestHide != nil {
 				fs.ctx.RequestHide()
 			}
-			_ = mygo.Shell.OpenPath(fullPath)
+			_ = desktop.Shell.OpenPath(fullPath)
 		})
 	})
 }

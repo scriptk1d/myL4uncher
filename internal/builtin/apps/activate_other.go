@@ -2,12 +2,12 @@
 
 package apps
 
-import "github.com/egoist/mygo"
+import "github.com/scriptk1d/nothing/desktop"
 
-func tryActivateExistingAppWindow(_ mygo.InstalledApp, _ AppMatchSpec) bool {
+func tryActivateExistingAppWindow(_ desktop.InstalledApp, _ AppMatchSpec) bool {
 	return false
 }
 
-func launchNewInstancePlatform(app mygo.InstalledApp) error {
-	return mygo.Shell.LaunchApp(app)
+func launchNewInstancePlatform(app desktop.InstalledApp) error {
+	return desktop.Shell.LaunchApp(app)
 }

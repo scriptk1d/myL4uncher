@@ -1,6 +1,6 @@
 # AGENTS.md — AI Agent & Developer Playbook for `myL4uncher`
 
-This repository (`scriptk1d/myL4uncher`) is a **100% pure-Go (`CGO_ENABLED=0`), native GPU cross-platform desktop productivity launcher and developer workbench suite** built on **Go 1.27+**, **MyGo Native GPU UI** (`github.com/egoist/mygo`), and the atomic component & OKLab theme toolkit **[`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.6.0`)**.
+This repository (`scriptk1d/myL4uncher`) is a **100% pure-Go (`CGO_ENABLED=0`), native GPU cross-platform desktop productivity launcher and developer workbench suite** built on **Go 1.27+**, **MyGo Native GPU UI** (`github.com/egoist/mygo`), and the atomic component & OKLab theme toolkit **[`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.8.0`)**.
 
 ---
 
@@ -47,7 +47,7 @@ myL4uncher/
 2. **100% Solid Opaque Surfaces & `0px` Industrial Sharp Corners**:
    - Every window calls `uikit.ApplyRootSurface(c, isFramelessPanel)` which sets `c.SetMenuPresentation(ui.PopoverMenus)`, `th.Radius = -2` (clamping all `nothing` `radPx(...)` tokens and built-in MyGo controls/popovers to `0px`), and `Alpha(1.0)` on all theme surface colors.
    - Never introduce `.Alpha(<1)` translucent background tints or `s.Radius(>0)` rounded corners in `internal/`.
-3. **Reuse `scriptk1d/nothing` (`v0.6.0`) & `pkg/sysfallback`**:
+3. **Reuse `scriptk1d/nothing` (`v0.8.0`) & `pkg/sysfallback`**:
    - Use `uikit.Card` (`nothing/card`), `uikit.PrimaryButtonSM`/`SecondaryButtonSM`/`DangerButtonSM`/`LoadingButtonSM`/`ChipButton` (`nothing/button`), `uikit.ToggleSwitch` (`nothing/input.SwitchWithOptions`), `uikit.PasswordInput` (`nothing/input.Password`), `keymap.DetectConflicts`, `explorer.FormatSize`, and `nothing/updater` instead of writing ad-hoc controls.
    - Preserve scroll positions across auto-refresh ticks (avoid rebuilding `ui.ScrollView` trees inside `ui.Dynamic` on timer ticks) and avoid recreating `ui.TextInput` inside `ui.Dynamic` while typing.
 4. **Version Sync & Hygiene**:

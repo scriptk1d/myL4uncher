@@ -49,7 +49,7 @@ func IsPrivilegeError(output string) bool {
 
 // RunLinuxPrivilegedScript executes a shell script as root on Linux using the fallback chain:
 //  1. Current process already has euid 0.
-//  2. Explicit sudo password passed via stdin (`sudo -S -p ''` / `doas` / `su`).
+//  2. Explicit sudo password passed via stdin (`sudo -S -p ”` / `doas` / `su`).
 //  3. Passwordless `sudo -n` or `doas -n` (NOPASSWD).
 //  4. Desktop Polkit prompt (`pkexec`) when running inside an X11/Wayland session.
 //  5. Returns ErrElevationRequired when interactive sudo password input is needed.

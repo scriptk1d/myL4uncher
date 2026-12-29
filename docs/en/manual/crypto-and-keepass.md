@@ -1,21 +1,21 @@
-# 83-Operation Crypto Workbench, JSON/Diff Studio & KeePass KDBX Vault
+# Encoding, JSON/Diff Studio & KeePass Password Vault
 
-> **Language**: English | [简体中文](../../zh-CN/manual/crypto-and-keepass.md) · [Docs Home](../README.md)
+> **Language**: English | [简体中文](../../zh-CN/manual/crypto-and-keepass.md) · [Manual Home](../README.md)
 
-## Crypto & Encoding Workbench (`crypto.workbench`)
+## Crypto & Encoding Workbench (`crypto`)
 
-Powered by `pkg/cryptolab`, the workbench runs multi-step recipes asynchronously off the UI thread with generation cancellation:
-- **83+ Built-in Operations**:
-  - **Symmetric Ciphers**: AES-GCM, AES-CBC, AES-CTR, ChaCha20-Poly1305, XChaCha20-Poly1305, 3DES.
-  - **Asymmetric & Signatures**: RSA-OAEP/PSS/PKCS1v15, ECDSA (P-256/P-384/P-521), Ed25519 keygen/sign/verify, X25519 ECDH, PEM/DER & X.509 certificate inspection, SSH public key fingerprint inspection, JWT decode/sign/verify.
-  - **Hashes, MACs & KDFs**: MD5, SHA-1, SHA-224/256/384/512, SHA3-256/512, BLAKE2b/2s, CRC32/64, Adler32, HMAC, HKDF, PBKDF2, Argon2id/Argon2i, Scrypt, Bcrypt.
-  - **Encodings, Compression & Generators**: Base64/Base64URL, Base32, Base58, Hex/Hexdump, URL, HTML entities, Unicode escape, Punycode, Gzip/Zlib/Deflate/Zstd, CSPRNG UUIDv4/v7, NanoID, entropy analysis, CIDR calculator, and custom saved recipes.
-- **JSON Formatter & Query (`crypto.json`)**: Pretty-print, minify, sort keys, query via JSONPath expressions, and generate typed Go `struct` definitions.
-- **Text & File Diff (`crypto.diff`)**: Side-by-side and unified diff comparison powered by `mygo/ui/editor.DiffView` with ignore-whitespace toggle and automatic 2-file payload loading.
+Type `crypto` (or `json`, `diff`, `base64`, `jwt`, `hash`, `ts`, `uuid`, `regex`) to open the multi-tab developer workbench:
 
-## KeePass `.kdbx` Vault Manager (`keepass.vault`)
+- **Recipe Pipeline**: Chain any combination of 80+ operations—Base64/Hex/URL/HTML/Unicode encoding, AES/ChaCha20 encryption, RSA/ECDSA/Ed25519 signing & verification, X.509 certificate & SSH public-key inspection, Gzip/Zlib/Zstd compression, password/key derivation, CIDR subnet calculation, and random UUID/NanoID/password generation. Save your favorite multi-step pipelines as reusable presets or click **Invert** to reverse an encoding chain.
+- **JSON Formatter & Query (`json`)**: Beautify, minify, or sort JSON keys, extract nested values with dot/bracket paths (like `items[0].name`), and generate structured definitions from sample JSON.
+- **Text & File Diff (`diff`)**: Compare two snippets or two local files in **Side-by-Side** or **Unified** view, with an option to ignore whitespace differences.
+- **Quick Tabs**: Dedicated views for **File & Text Checksums** (MD5, SHA-1, SHA-256, SHA-512), **JWT Inspection**, **Unix Timestamp Conversion** (type `now` in the main search bar anytime to copy the current timestamp), **UUID / Password Generation**, and **Live Regex Testing**.
 
-Powered by pure-Go `pkg/keepass` and `pkg/totp`:
-- **Full KDBX `3.1` / `4.0` / `4.1` Interoperability**: Supports master password, XML v1/v2 (`Hex` & `Base64` 32-byte hash verified), and raw keyfiles across Argon2id, Argon2d (including non-divisible lane counts matching reference `libargon2`), and AES-KDF with AES-256-CBC or ChaCha20 inner encryption and Gzip compression.
-- **Lossless Save Guarantee**: Creating, editing, or organizing groups and entries preserves the vault's original KDBX format version, cipher, KDF algorithm, memory/iteration parameters, and custom metadata fields.
-- **Live RFC 6238 TOTP**: Parses `otpauth://totp/...` attributes (`SHA1` / `SHA256` / `SHA512`, 6–8 digits, custom periods) and refreshes 2FA codes every second with 1-click copy.
+## KeePass Password Vault (`kdbx` / `keepass`)
+
+Type `kdbx` or `keepass` (or open any `.kdbx` file) to manage your passwords offline:
+
+- **Open or Create Standard `.kdbx` Vaults**: Compatible with existing KeePass `3.1` and `4.x` databases—unlock using a **Master Password**, a **Key File**, or both.
+- **Organize & Search**: Browse your folder hierarchy on the left, search across titles, usernames, and URLs instantaneously, and right-click any entry to copy its username, password, 2FA code, or open its login URL.
+- **Safe Editing**: Add, edit, or delete groups and entries, generate strong random passwords, and save changes without altering your vault's existing encryption settings or custom fields from other KeePass apps.
+- **Live Two-Factor Codes (TOTP)**: Entries configured with a 2FA secret display a live 6–8 digit verification code with a countdown timer and one-click copy.

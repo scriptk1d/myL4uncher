@@ -2,17 +2,21 @@ package ui
 
 import (
 	"bytes"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	kp "github.com/scriptk1d/myL4uncher/pkg/keepass"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 func TestStandardHighIterKDBXUnlockRoundTripAndCustomMenu(t *testing.T) {
@@ -221,7 +225,7 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 	setTT.Key(0, ui.KeyEscape)
 	setTT.Advance(0)
 
-	// 4. Detached Crypto Workbench code editor (`editor.View`) right-click -> custom in-window PopoverMenu.
+	// 4. Detached Crypto Workbench code editor (`code.View`) right-click -> custom in-window PopoverMenu.
 	_, _, prov, ok := reg.LookupFeature("crypto.workbench")
 	if !ok {
 		t.Fatal("crypto.workbench missing")
@@ -239,11 +243,11 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 	defer edTT.Close()
 	edTT.Advance(0)
 	if err := edTT.RightClick("Pipeline Input"); err != nil {
-		t.Fatalf("RightClick Crypto Workbench editor.View failed: %v", err)
+		t.Fatalf("RightClick Crypto Workbench code.View failed: %v", err)
 	}
 	edTT.Advance(0)
 	if edTT.SystemMenu() != nil || (!edTT.HasText("Select All") && !edTT.HasText("Copy")) {
-		t.Fatalf("expected custom PopoverMenu on editor.View right-click, system=%v texts=%v", edTT.SystemMenu(), edTT.Texts())
+		t.Fatalf("expected custom PopoverMenu on code.View right-click, system=%v texts=%v", edTT.SystemMenu(), edTT.Texts())
 	}
 	edTT.Key(0, ui.KeyEscape)
 	edTT.Advance(0)
@@ -346,4 +350,161 @@ func TestDisplayPositionAdjustmentPresetsSliderAndCustomXY(t *testing.T) {
 		t.Fatalf("expected leaving Global Shortcuts section to unpause hotkeys (PauseHotkeys(false)), got %v", pauseCalls)
 	}
 	assertZeroUntracked(t, "DisplayPositionSettings", tt)
+}
+
+func TestZeroDirectMyGoImportsAndGoModPurity(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repoRoot: %v", err)
+	}
+
+	fset := token.NewFileSet()
+	goFilesChecked := 0
+	nothingImports := 0
+	var directMyGoImports []string
+
+	err = filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "dist" || name == "dist-ci" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
+			return nil
+		}
+		goFilesChecked++
+		af, pErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if pErr != nil {
+			t.Fatalf("parse imports in %s: %v", path, pErr)
+		}
+		rel, _ := filepath.Rel(repoRoot, path)
+		for _, imp := range af.Imports {
+			pkgPath, uErr := strconv.Unquote(imp.Path.Value)
+			if uErr != nil {
+				continue
+			}
+			if pkgPath == "github.com/egoist/"+"mygo" || strings.HasPrefix(pkgPath, "github.com/egoist/"+"mygo/") {
+				directMyGoImports = append(directMyGoImports, rel+" -> "+pkgPath)
+			}
+			if pkgPath == "github.com/scriptk1d/nothing" || strings.HasPrefix(pkgPath, "github.com/scriptk1d/nothing/") {
+				nothingImports++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo go files: %v", err)
+	}
+	if goFilesChecked == 0 || nothingImports == 0 {
+		t.Fatalf("expected non-zero Go files (%d) and nothing imports (%d)", goFilesChecked, nothingImports)
+	}
+	if len(directMyGoImports) > 0 {
+		t.Fatalf("found direct github.com/egoist/mygo imports (must route exclusively through github.com/scriptk1d/nothing):\n%s",
+			strings.Join(directMyGoImports, "\n"))
+	}
+
+	goModBytes, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	hasDirectNothing := false
+	for idx, rawLine := range strings.Split(string(goModBytes), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "replace ") {
+			t.Fatalf("go.mod:%d contains unexpected replace directive: %s", idx+1, line)
+		}
+		if strings.HasPrefix(line, "tool ") && strings.Contains(line, "github.com/egoist/"+"mygo") {
+			t.Fatalf("go.mod:%d contains direct mygo tool directive: %s", idx+1, line)
+		}
+		if strings.Contains(line, "github.com/scriptk1d/nothing ") && !strings.Contains(line, "// indirect") {
+			hasDirectNothing = true
+		}
+		if strings.Contains(line, "github.com/egoist/"+"mygo") && !strings.Contains(line, "// indirect") {
+			t.Fatalf("go.mod:%d lists github.com/egoist/mygo as a direct dependency: %s", idx+1, line)
+		}
+	}
+	if !hasDirectNothing {
+		t.Fatalf("expected github.com/scriptk1d/nothing as a direct dependency in go.mod")
+	}
+}
+
+func TestPanelPreShowSummonResetCloakingAndTopOnePercentOffset(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+	i18n.Set("en-US")
+
+	// 1. Synchronous pre-Show PrepareSummon resets stale expanded height back to 56px PanelCompactHeight.
+	var lastHeight int
+	panel := NewPanelController(reg, PanelCallbacks{
+		OnResizeHeight: func(h int) { lastHeight = h },
+	})
+	panel.FixedCanvas = true
+	tt := ui.NewTester(panel.View, PanelWidth, PanelCanvasHeight)
+	defer tt.Close()
+	tt.Advance(0)
+
+	panel.Query.Set("json")
+	tt.Advance(0)
+	if lastHeight <= PanelCompactHeight {
+		t.Fatalf("expected expanded height > %d during active query, got %d", PanelCompactHeight, lastHeight)
+	}
+
+	panel.PrepareSummon(core.Payload{})
+	if lastHeight != PanelCompactHeight || panel.VisibleHeight.Peek() != PanelCompactHeight {
+		t.Fatalf("expected PrepareSummon to synchronously reset height to %d before Show(), got lastHeight=%d vis=%d",
+			PanelCompactHeight, lastHeight, panel.VisibleHeight.Peek())
+	}
+
+	// 2. Pre-move GPU surface cloaking renders 100% transparent RGBA(0,0,0,0) while Cloaked=true,
+	// and restores 100% solid opaque card pixels (Alpha=255) once uncloaked.
+	panel.Cloaked.Set(true)
+	cloakedImg := ui.Render(panel.View, PanelWidth, PanelCanvasHeight, 1.0)
+	for y := 0; y < PanelCanvasHeight; y += 8 {
+		for x := 0; x < PanelWidth; x += 16 {
+			if c := cloakedImg.RGBAAt(x, y); c.A != 0 {
+				t.Fatalf("expected 100%% transparent pixel while panel Cloaked=true at (%d,%d), got alpha=%d", x, y, c.A)
+			}
+		}
+	}
+
+	panel.Cloaked.Set(false)
+	uncloakedImg := ui.Render(panel.View, PanelWidth, PanelCanvasHeight, 1.0)
+	if c := uncloakedImg.RGBAAt(PanelWidth/2, PanelCompactHeight/2); c.A != 255 {
+		t.Fatalf("expected solid opaque Omni-Bar pixel (A=255) after uncloaking, got RGBA=%+v", c)
+	}
+	if c := uncloakedImg.RGBAAt(PanelWidth/2, PanelCompactHeight+80); c.A != 0 {
+		t.Fatalf("expected fixed-canvas region below collapsed Omni-Bar to stay transparent (A=0), got RGBA=%+v", c)
+	}
+
+	// 3. Super Panel cloaking renders 100% transparent while Cloaked=true and solid opaque once uncloaked.
+	sp := NewSuperPanelController(reg, nil, nil, nil)
+	sp.FixedCanvas = true
+	sp.LoadContext(core.InspectText(`{"top":1}`))
+	sp.Cloaked.Set(true)
+	spCloaked := ui.Render(sp.View, SuperPanelWidth, SuperPanelHeight, 1.0)
+	if c := spCloaked.RGBAAt(SuperPanelWidth/2, SuperPanelHeight/2); c.A != 0 {
+		t.Fatalf("expected Super Panel to render 100%% transparent while Cloaked=true, got RGBA=%+v", c)
+	}
+	sp.Cloaked.Set(false)
+	spUncloaked := ui.Render(sp.View, SuperPanelWidth, SuperPanelHeight, 1.0)
+	if c := spUncloaked.RGBAAt(SuperPanelWidth/2, 20); c.A != 255 {
+		t.Fatalf("expected Super Panel header to render solid opaque (A=255) once uncloaked, got RGBA=%+v", c)
+	}
+
+	// 4. Settings vertical offset slider & ConfigStore accept 1% top anchor without clamping up to 5%.
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{})
+	setTT := ui.NewTester(sc.View, 980, 820)
+	defer setTT.Close()
+	setTT.Advance(0)
+
+	sc.posOffsetYPct.Set(1)
+	setTT.Advance(0)
+	cfg := cfgStore.Get()
+	if cfg.PanelPositionMode != store.PositionTopCenter || cfg.PanelOffsetYPct != 1 {
+		t.Fatalf("expected 1%% top offset persisted cleanly, got mode=%q pct=%d", cfg.PanelPositionMode, cfg.PanelOffsetYPct)
+	}
 }

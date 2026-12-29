@@ -341,7 +341,7 @@ func (s *Server) Rebind(bindAddr string, allowFallback bool) (string, error) {
 		return &http.Server{
 			Handler:           secHandler,
 			ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		}
 	}
 

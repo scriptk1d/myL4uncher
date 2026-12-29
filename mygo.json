@@ -2,7 +2,7 @@
   "name": "myL4uncher",
   "slug": "myl4uncher",
   "identifier": "io.github.scriptk1d.myl4uncher",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "publisher": "scriptk1d",
   "copyright": "Copyright (c) 2026 scriptk1d. All rights reserved.",
   "license": "MIT",
@@ -10,7 +10,7 @@
   "out": "dist",
   "linux": {
     "maintainer": "scriptk1d <https://github.com/scriptk1d>",
-    "comment": "Pure-Go Desktop Productivity Launcher, Crypto Workbench, KeePass Vault, HTTP File Share, Network Topology & Encrypted Markdown Notes",
+    "comment": "Desktop Launcher, Calculator, Clipboard Manager, Password Vault, Notes, LAN File Share, and Network Tools",
     "categories": [
       "Utility",
       "Development"

@@ -1,32 +1,33 @@
 # Getting Started
 
-> **Language**: English | [简体中文](../zh-CN/getting-started.md) · [Docs Home](./README.md)
+> **Language**: English | [简体中文](../zh-CN/getting-started.md) · [Manual Home](./README.md)
 
-## 1. Installation
+## 1. Install `myL4uncher`
 
-Download the package matching your OS and architecture from **[GitHub Releases](https://github.com/scriptk1d/myL4uncher/releases)**:
+Download the latest package for your operating system from **[GitHub Releases](https://github.com/scriptk1d/myL4uncher/releases)**:
 
+- **Windows**:
+  - Run `myL4uncher-*-windows-amd64-setup.exe` (or `arm64`), or extract the portable `.zip` archive and run `myl4uncher.exe`.
+- **macOS**:
+  - Open `myL4uncher-*-darwin-universal.dmg` and drag **myL4uncher.app** to **Applications**.
+  - On first launch, grant **Accessibility** permission when macOS prompts so global keyboard shortcuts work across all apps.
 - **Linux**:
-  - **Debian / Ubuntu**: `sudo apt install ./myL4uncher_*_linux_amd64.deb` (or `arm64`)
-  - **Fedora / RHEL / openSUSE**: `sudo dnf install ./myL4uncher-*.x86_64.rpm` (or `zypper install`)
-  - **Arch Linux**: Build with the attached `PKGBUILD` (`makepkg -si`)
-  - **Flatpak (`x86_64`)**: `flatpak install --user ./myL4uncher-linux-x86_64.flatpak`
-  - **Portable**: Extract `myl4uncher-linux-<arch>.tar.gz` and run `./myl4uncher`
-- **Windows (`amd64` / `arm64`)**:
-  - Run the NSIS Setup installer (`myL4uncher-*-windows-amd64-setup.exe`) or unzip the portable `.zip` archive.
-- **macOS (`arm64` / `amd64` / `universal`)**:
-  - Open `myL4uncher-*-darwin-universal.dmg` and drag `myL4uncher.app` into `/Applications`.
+  - **Ubuntu / Debian / Mint**: `sudo apt install ./myL4uncher_*_linux_amd64.deb`
+  - **Fedora / RHEL / openSUSE**: `sudo dnf install ./myL4uncher-*.x86_64.rpm`
+  - **Arch Linux**: Run `makepkg -si` with the `PKGBUILD` from the release page
+  - **Flatpak**: `flatpak install --user ./myL4uncher-linux-x86_64.flatpak`
+  - **Portable**: Extract `myl4uncher-linux-amd64.tar.gz` and run `./myl4uncher`
 
-## 2. First Summon & Positioning
+## 2. Position Your Search Bar
 
-1. Launch `myL4uncher`. By default it displays the collapsed single-line Omni-Bar and registers a system tray icon (enable **Silent Tray Startup** in Settings if you prefer starting hidden).
-2. Press **`Alt+Space`** to summon the Omni-Bar, and press **`Alt+Space`** again to close it.
-3. Drag the left **lightning bolt icon** anywhere on screen to reposition the bar—your custom `(X, Y)` coordinates are saved automatically, or open **Settings -> General & Appearance** to switch between **Top Center**, **Screen Center**, **Near Cursor**, and **Custom Coordinates**.
+1. Press **`Alt+Space`** to show the search bar (press **`Alt+Space`** again to dismiss it).
+2. Hold and drag the **lightning bolt icon** on the left to move the bar anywhere on your screen.
+3. Prefer automatic centering or opening near your cursor? Open **Settings (`Cmd/Ctrl+,`) -> General & Appearance** to choose **Top Center**, **Screen Center**, **Near Cursor**, or exact **X / Y** coordinates with live preview.
 
-## 3. Five Everyday Workflows to Try
+## 3. Five Everyday Workflows to Try Right Away
 
-- **Launch Apps by Name or Pinyin**: Type `term`, `code`, or Mandarin Pinyin initials to launch installed applications.
-- **Instant Calculator**: Type `(1920*1080)/1e6`, `0xFF00 | 0xAA`, or `4096 mib to gib` and press `Enter` to copy.
-- **Context Super Panel**: Copy any JSON string, JWT token, or Hex color, then press **`Alt+Shift+C`** to open matched actions at your cursor.
-- **Detach Any Inline Tool**: Open `note` (Markdown Notes) or `cb` (Clipboard History) and press **`Cmd/Ctrl+D`** to float it as an independent Always-on-Top window.
-- **Open Developer Workbenches**: Type `crypto`, `kdbx`, `share`, or `topo` to launch the Crypto Workbench, KeePass Vault, HTTP File Share, or Local Network Topology studio.
+1. **Open Any App**: Press `Alt+Space`, type a couple of letters of an app's name (or Chinese Pinyin initials), and hit `Enter`.
+2. **Quick Math & Conversions**: Type `20% of 450`, `(1920*1080)/1e6`, or `16 gb to mib`—the answer appears immediately; press `Enter` to copy it.
+3. **Act on What You Just Copied**: Copy a JSON snippet, a Unix timestamp, or a `#HEX` color code, then press **`Alt+Shift+C`** to pick a matching tool right at your mouse pointer.
+4. **Keep a Sticky Note on Top**: Type `note`, press `Enter`, and press **`Cmd/Ctrl+D`** to float your scratchpad above other windows while you work.
+5. **Open Full Toolboxes**: Type `crypto`, `kdbx`, `share`, or `topo` to open the Encoding & Encryption Workbench, KeePass Vault, LAN File Share, or Network Viewer.

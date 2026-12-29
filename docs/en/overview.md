@@ -1,25 +1,25 @@
 # Product Overview
 
-> **Language**: English | [简体中文](../zh-CN/overview.md) · [Docs Home](./README.md)
+> **Language**: English | [简体中文](../zh-CN/overview.md) · [Manual Home](./README.md)
 
-`myL4uncher` unifies an ultra-fast global desktop launcher with an offline, zero-dependency developer and operations toolkit in one `CGO_ENABLED=0` native GPU binary.
+`myL4uncher` stays quietly in your system tray until you need it, giving you four ways to work depending on the task at hand:
 
-## Four Coordinated GPU Surfaces
+## 1. Main Search Bar (`Alt+Space`)
 
-1. **Main Floating Omni-Bar (`Alt+Space`)**:
-   - Starts as a minimalist `720 x 56` single-line input bar with a leading lightning-bolt drag handle.
-   - Pressing `Alt+Space` while open immediately dismisses the bar.
-   - Expands dynamically to display ranked application, calculation, file, and tool candidates—or mounts an inline interactive tool workspace with a dedicated `SubInput`.
-2. **Detached Resizable Tool Windows (`Cmd/Ctrl+D`)**:
-   - Any inline tool can be popped out into a standalone resizable OS window with an Always-on-Top pin toggle (`Cmd/Ctrl+D`), freeing the main launcher immediately.
-   - Heavy workbenches (`crypto.workbench`, `keepass.vault`, `fileshare.http`, `nettopo.local`) open directly as full standalone windows.
-3. **Cursor-Anchored Super Panel (`Alt+Shift+C`)**:
-   - Inspects your current clipboard payload (JSON, JWT, Base64, Unix Timestamp, UUID, Color, Math, URL, File List, or Image) and opens a compact action menu right next to your mouse pointer.
-4. **Settings & Online Update Center (`Cmd/Ctrl+,`)**:
-   - Manages bilingual UI (`en-US` / `zh-CN`), 400+ `nothing/theme` OKLab color schemes, UI zoom (`80%`–`150%`), live non-focus-stealing summon position preview, global shortcut recording with conflict detection (`nothing/keymap`), custom keyword aliases, Web Search Bangs, S3/OSS note sync, and SHA-256 verified GitHub Release updates.
+- Press **`Alt+Space`** to bring up a clean single-line search bar; press **`Alt+Space`** again anytime to hide it.
+- Type a few letters (or Mandarin Pinyin initials) to launch installed apps, calculate math, jump into folders, or open any built-in tool right inside the panel.
+- Drag the **lightning bolt icon** on the left side of the bar to place it wherever feels comfortable—`myL4uncher` remembers the exact spot automatically.
 
-## Visual & Engineering Design Principles
+## 2. Floating & Always-on-Top Tool Windows (`Cmd/Ctrl+D`)
 
-- **100% Solid Opaque OKLab Surfaces**: Every panel, card, badge, and custom `PopoverMenu` uses opaque `Alpha(1.0)` theme tokens derived by `nothing/theme` for crisp readability on every display and compositor.
-- **Strict `0px` Sharp Industrial Geometry**: `Theme.Radius = -2` enforces `0px` 90-degree corners across all containers, inputs, switches, sliders, and popovers.
-- **Embedded Mandarin Pinyin & Frecency**: A ~44 KB compiled Unihan reading table matches full Pinyin, Pinyin initials, polyphones, and fuzzy subsequences with sub-millisecond latency.
+- While using any inline tool (such as Notes, Calculator, or Clipboard History), press **`Cmd/Ctrl+D`** to pop it out into its own resizable window and click **Pin on Top** to keep it visible above other apps.
+- Full-size workspaces—**Crypto & Encoding Workbench**, **KeePass Password Vault**, **HTTP File Share**, and **Local Network Topology**—open directly in spacious standalone windows so your main search bar stays free.
+
+## 3. Cursor Super Panel (`Alt+Shift+C`)
+
+- Copy any text, link, color code, JSON snippet, file, or screenshot, then press **`Alt+Shift+C`**.
+- A compact menu appears right next to your mouse cursor with actions tailored to what you copied (for example: format JSON, convert a timestamp, inspect a color, or extract colors from an image), alongside your favorite pinned tools.
+
+## 4. Settings Center (`Cmd/Ctrl+,`)
+
+- Customize interface language (**English** / **简体中文**), light/dark mode and dozens of color schemes, display zoom (`80%`–`150%`), summon position, global hotkeys, custom trigger keywords, web search prefixes, cloud note sync, and one-click online updates.

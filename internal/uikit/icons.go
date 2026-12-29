@@ -1,8 +1,8 @@
 package uikit
 
 import (
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing/icons"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Vector icon tokens sourced from upstream github.com/scriptk1d/nothing/icons,

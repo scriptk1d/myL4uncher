@@ -15,14 +15,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/httpfileshare"
 	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/desktop"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Provider manages a background-capable pure-Go LAN HTTP File Share server ported from myterm.
@@ -192,9 +192,11 @@ func newFileShareSession(prov *Provider, ctx core.SessionContext) *fileShareSess
 	return fs
 }
 
-func (fs *fileShareSession) ManifestID() string            { return "fileshare" }
-func (fs *fileShareSession) FeatureCode() string           { return "fileshare.http" }
-func (fs *fileShareSession) Title() string                 { return i18n.T("HTTP 局域网文件共享", "HTTP Local File Share") }
+func (fs *fileShareSession) ManifestID() string  { return "fileshare" }
+func (fs *fileShareSession) FeatureCode() string { return "fileshare.http" }
+func (fs *fileShareSession) Title() string {
+	return i18n.T("HTTP 局域网文件共享", "HTTP Local File Share")
+}
 func (fs *fileShareSession) Icon() *ui.SVG                 { return uikit.IconShare }
 func (fs *fileShareSession) PreferredWidth() int           { return 1040 }
 func (fs *fileShareSession) PreferredHeight() int          { return 660 }
@@ -560,7 +562,7 @@ func (fs *fileShareSession) Actions() []core.ActionItem {
 		}},
 		{ID: "open-folder", Title: i18n.T("在文件管理器打开共享目录", "Open Shared Folder in File Manager"), Run: func() {
 			if d := core.ExpandUserPath(strings.TrimSpace(fs.rootDirSig.Peek())); d != "" {
-				_ = mygo.Shell.OpenPath(d)
+				_ = desktop.Shell.OpenPath(d)
 			}
 		}},
 	}
@@ -648,9 +650,9 @@ func (fs *fileShareSession) Render() {
 						fs.applyDirectory(fs.rootDirSig.Peek())
 					})
 					uikit.SecondaryButtonSM(i18n.TFunc("选择目录…", "Browse…"), func() {
-						win := mygo.CurrentWindow()
+						win := desktop.CurrentWindow()
 						go func() {
-							paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+							paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{
 								Parent:    win,
 								Title:     "Select Folder to Share via HTTP",
 								Directory: true,
@@ -662,7 +664,7 @@ func (fs *fileShareSession) Render() {
 					})
 					uikit.SecondaryButtonSM(i18n.TFunc("打开目录", "Reveal"), func() {
 						if d := core.ExpandUserPath(strings.TrimSpace(fs.rootDirSig.Peek())); d != "" {
-							_ = mygo.Shell.OpenPath(d)
+							_ = desktop.Shell.OpenPath(d)
 						}
 					})
 				})
@@ -806,7 +808,7 @@ func (fs *fileShareSession) Render() {
 
 						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 							ui.Text(i18n.T("可达访问地址矩阵 (Multi-NIC Endpoints)", "Reachable Network URLs")).Style(uikit.SectionHeading, s.Grow(1))
-							ui.Text("Listen: " + listenAddr).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
+							ui.Text("Listen: "+listenAddr).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
 						})
 
 						for _, ep := range endpoints {
@@ -817,17 +819,17 @@ func (fs *fileShareSession) Render() {
 									fs.copyToast(epCopy.URL, i18n.T("已复制访问链接: ", "Copied URL: ")+epCopy.URL)
 								})
 								m.Item(i18n.T("在浏览器打开", "Open in Browser")).OnClick(func() {
-									_ = mygo.Shell.OpenExternal(epCopy.URL)
+									_ = desktop.Shell.OpenExternal(epCopy.URL)
 								})
 							}).Style(uikit.CardRow, s.Padding(6, 10)).Children(func() {
-								ui.Text("[" + epCopy.Iface + "]").
+								ui.Text("["+epCopy.Iface+"]").
 									Style(s.Width(108), s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 								ui.Text(epCopy.URL).Style(uikit.MonoValue).Selectable()
 								uikit.SecondaryButtonSM(i18n.T("复制链接", "Copy URL"), func() {
 									fs.copyToast(epCopy.URL, i18n.T("已复制访问链接: ", "Copied URL: ")+epCopy.URL)
 								})
 								uikit.SecondaryButtonSM(i18n.T("浏览器打开", "Open"), func() {
-									_ = mygo.Shell.OpenExternal(epCopy.URL)
+									_ = desktop.Shell.OpenExternal(epCopy.URL)
 								})
 							})
 						}
@@ -919,7 +921,7 @@ func (fs *fileShareSession) Render() {
 										})
 									}
 									m.Item(i18n.T("在文件管理器中定位", "Reveal in File Manager")).OnClick(func() {
-										_ = mygo.Shell.RevealItem(fullDiskPath)
+										_ = desktop.Shell.RevealItem(fullDiskPath)
 									})
 									m.Item(i18n.T("复制文件名", "Copy Name")).OnClick(func() {
 										fs.copyToast(itCopy.Name, i18n.T("已复制名称: ", "Copied name: ")+itCopy.Name)
@@ -940,7 +942,7 @@ func (fs *fileShareSession) Render() {
 											Style(uikit.SquareControl, s.Grow(1), s.Justify(s.Start), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 											OnClick(func() { fs.previewSubSig.Set(itCopy.RelPath) }).
 											Children(func() {
-												ui.Text(itCopy.Name + "/").
+												ui.Text(itCopy.Name+"/").
 													Style(s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.SingleLine(true))
 											})
 										ui.Text("DIR").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))

@@ -20,8 +20,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/godbus/dbus/v5"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
 var kwinCallbackSeq atomic.Uint64
@@ -33,7 +33,7 @@ func isWaylandSession() bool {
 	return strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland")
 }
 
-func tryActivateExistingAppWindow(_ mygo.InstalledApp, spec AppMatchSpec) bool {
+func tryActivateExistingAppWindow(_ desktop.InstalledApp, spec AppMatchSpec) bool {
 	collectMatchingLinuxPIDs(&spec)
 
 	// 1. KDE Plasma 5 & Plasma 6 (KWin Wayland and KWin X11).
@@ -84,8 +84,8 @@ func tryActivateExistingAppWindow(_ mygo.InstalledApp, spec AppMatchSpec) bool {
 	return false
 }
 
-func launchNewInstancePlatform(app mygo.InstalledApp) error {
-	return mygo.Shell.LaunchApp(app)
+func launchNewInstancePlatform(app desktop.InstalledApp) error {
+	return desktop.Shell.LaunchApp(app)
 }
 
 // collectMatchingLinuxPIDs scans /proc for user-owned processes belonging to spec.

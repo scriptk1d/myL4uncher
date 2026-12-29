@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 func TestMarkdownNoAutoCloseBackticksAndFolderTree(t *testing.T) {

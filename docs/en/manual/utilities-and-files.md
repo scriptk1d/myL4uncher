@@ -1,22 +1,30 @@
-# Smart Calculator, Clipboard History, File Navigator & Web Bangs
+# Calculator, Clipboard History, File Browser & Web Shortcuts
 
-> **Language**: English | [简体中文](../../zh-CN/manual/utilities-and-files.md) · [Docs Home](../README.md)
+> **Language**: English | [简体中文](../../zh-CN/manual/utilities-and-files.md) · [Manual Home](../README.md)
 
-## Smart Calculator (`calc.pad`)
+## Calculator & Unit Converter (`calc`)
 
- evaluates expressions directly in the Omni-Bar or inside the interactive calculator tape (`keyword: calc`):
-- **Math & Functions**: `+`, `-`, `*`, `/`, `%`, `^`, parentheses, `sqrt`, `abs`, `sin`, `cos`, `tan`, `log`, `ln`, `exp`, `round`, `floor`, `ceil`, `hypot`, `deg`, `rad`, `pi`, `e`.
+Type an expression directly in the main search bar—or type `calc` to open the full calculator view with a reusable history tape:
+
+- **Everyday & Scientific Math**: `(1920 * 1080) / 1e6`, `sqrt(144) + sin(pi/2)`, `2^16`, `round(3.14159, 2)`, `hypot(3, 4)`.
 - **Percentages**: `20% of 450`, `200 + 15%`, `500 - 12%`.
-- **Programmer Base & Bitwise**: `0xFF`, `0b1010`, `0o755`, `and`, `or`, `xor`, `<<`, `>>`, displaying simultaneous `DEC`, `HEX`, `OCT`, and `BIN` readouts.
-- **Unit Conversions**: Data sizes (`b`, `kb`, `mb`, `gb`, `tb`, `kib`, `mib`, `gib`, `tib`), length (`mm`, `cm`, `m`, `km`, `in`, `ft`, `yd`, `mi`), mass (`mg`, `g`, `kg`, `oz`, `lb`), temperature (`c`, `f`, `k`), and time (`ms`, `s`, `min`, `h`, `d`).
+- **Hex, Binary & Bitwise**: `0xFF00 | 0x00AA`, `0xFF xor 0x0F`, `1 << 16`, `0b110101` — integer results automatically show **Decimal**, **Hexadecimal**, **Octal**, and **Binary** cards side-by-side.
+- **Unit Conversions**:
+  - Data size: `4096 mib to gib`, `2.5 tb in gb`
+  - Temperature: `100 c to f`, `300 k to c`
+  - Length & Weight: `2.5 km in ft`, `180 lb to kg`, `25.4 mm to in`
+  - Time: `3600 s to min`, `72 h to d`
 
-## Clipboard History Manager (`clipboard.history`)
+## Clipboard History (`cb` / `clip`)
 
-Trigger via keyword `cb` / `clip` or assign a global hotkey:
-- **Privacy-First Capture**: Automatically ignores clipboard writes marked concealed by password managers (`org.nspasteboard.ConcealedType`, `ExcludeClipboardContentFromMonitorProcessing`, `x-kde-passwordManagerHint`).
-- **Segmented Filtering & Split Preview**: Filter by `All`, `Text`, `Images`, `Files`, or `Pinned`, search text via `SubInput`, inspect syntax-highlighted text or decoded PNG previews (content-addressed by SHA-256), and pipe items directly to **JSON Studio** (`crypto.json`), **Markdown Notes** (`notes.scratchpad`), or **Image Palette** (`color.image_info`).
+Type `cb` or `clip` (or bind a direct global shortcut in Settings) to open your clipboard manager:
+- **Filter & Search**: Filter by **All**, **Text**, **Images**, **Files**, or **Pinned**, and type in the top bar to search across copied text.
+- **Automatic Password Privacy**: Passwords copied from password managers are automatically skipped and never saved to history.
+- **Preview & Send to Other Tools**: Select any entry on the left to inspect its full text, image preview, or file list on the right. With one click you can **Pin** important items, **Copy** them back, or send text directly to **JSON Studio** (`-> JSON`) or **Notes** (`-> Note`), and send copied images straight to **Image Palette** (`-> Palette`).
 
-## Quick File Navigator & Web Search Bangs (`navigator`)
+## File Browser & Web Search Shortcuts (`files`)
 
-- **Async Directory Browser (`navigator.files`)**: Type any path starting with `~/`, `/`, or `C:\` in the Omni-Bar (press `Tab` to autocomplete directories) or open keyword `files`. Directory reads run asynchronously off the GPU UI thread, supporting live filename filtering, hidden-file toggle, `Alt+Up` parent navigation, macOS Quick Look, Reveal in File Manager, Move to Trash, and 1-click piping of selected files to **Hash Checksum** (`crypto.hash`) or **Two-File Diff** (`crypto.diff`).
-- **Web Search Bangs (`navigator.open`)**: Type `<prefix> <query>` (for example `gh scriptk1d/nothing` or `g golang io.Reader`) or paste any URL to open directly in your default browser.
+- **Browse Local Folders**: Start typing a path like `~/`, `/`, or `C:\` in the search bar (press **`Tab`** to step into a folder), or type `files` to open the interactive browser.
+  - Filter the current folder by typing in the top bar, toggle **Hidden** dot-files, press **`Alt+Up`** to go to the parent directory, **Open** files, **Reveal** them in your system file manager, **Copy Path**, preview with **Quick Look** on macOS, or move items to **Trash**.
+  - When selecting files via the Super Panel, you can send a file straight to **Hash Checksum** (`-> Hash`) or compare two selected files in **Diff** (`-> Diff`).
+- **Web Search Bangs**: Type a prefix followed by your search terms—for example `g weather`, `gh linux`, `wiki Alan Turing`, or `ddg privacy`—and press `Enter` to open results in your default browser. Pasting any full URL opens it directly.

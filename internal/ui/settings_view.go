@@ -12,9 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/appicon"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
@@ -22,9 +19,12 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/updater"
 	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/desktop"
 	"github.com/scriptk1d/nothing/input"
 	"github.com/scriptk1d/nothing/keymap"
+	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/theme"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // SettingsHooks provides desktop integration callbacks to the visual Settings Center.
@@ -212,11 +212,11 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		updErr:         ui.NewSignal(false),
 		updBusy:        ui.NewSignal(false),
 		updResult:      ui.NewSignal[*updater.Result](nil),
-		updCand:       ui.NewSignalFunc(updater.CandidateAsset{}, nil),
-		updDownloaded: ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
-		updNeedSudo:   ui.NewSignal(false),
-		updSudoPass:   ui.NewSignal(""),
-		updEnv:        ui.NewSignalFunc(updater.DetectRuntimeEnvironment(), nil),
+		updCand:        ui.NewSignalFunc(updater.CandidateAsset{}, nil),
+		updDownloaded:  ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
+		updNeedSudo:    ui.NewSignal(false),
+		updSudoPass:    ui.NewSignal(""),
+		updEnv:         ui.NewSignalFunc(updater.DetectRuntimeEnvironment(), nil),
 		bangPrefix:     ui.NewSignal(""),
 		bangName:       ui.NewSignal(""),
 		bangURL:        ui.NewSignal(""),
@@ -244,7 +244,7 @@ func (sc *SettingsController) SyncPanelCoords(mode string, x, y int) {
 // RefreshOpenAtLogin syncs the OS login item state without triggering a redundant SetOpenAtLogin call.
 func (sc *SettingsController) RefreshOpenAtLogin() {
 	sc.suppressLoginWatch = true
-	sc.openLogin.Set(mygo.App.OpenAtLogin())
+	sc.openLogin.Set(desktop.App.OpenAtLogin())
 	sc.suppressLoginWatch = false
 }
 
@@ -269,7 +269,6 @@ func (sc *SettingsController) View() {
 							ui.Icon(uikit.IconBolt).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
 						}
 						ui.Text("myL4uncher").Style(s.FontSize(13.5), s.FontWeight(s.Bold))
-						uikit.StatusBadge("nothing", components.ToneAccent)
 					})
 
 					sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
@@ -500,7 +499,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 	})
 
 	watchChange(sc.posOffsetYPct.Get, func(pct, _ float64) {
-		v := max(5, min(75, int(math.Round(pct))))
+		v := max(1, min(75, int(math.Round(pct))))
 		resetMode := false
 		_ = sc.cfgStore.Update(func(cfg *store.Config) {
 			cfg.PanelOffsetYPct = v
@@ -579,9 +578,9 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
-			title, sub := "Language, nothing OKLab Theme & UI Zoom", "Powered by github.com/scriptk1d/nothing OKLab color palette engine"
+			title, sub := "Language, Theme & Interface Zoom", "Customize language, color scheme, and display scale"
 			if zh {
-				title, sub = "语言、nothing OKLab 主题与界面缩放", "基于 github.com/scriptk1d/nothing OKLab 配色引擎"
+				title, sub = "语言、主题与界面缩放", "自定义界面语言、外观配色方案与显示缩放比例"
 			}
 			uikit.SectionHeader(uikit.IconPalette, title, sub, nil)
 		})
@@ -615,7 +614,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 
 		// `nothing/theme` Featured OKLab Scheme Chips + Full Select
 		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("OKLab 配色方案 (nothing 主题库)", "OKLab Color Scheme (nothing)")).Style(s.Grow(1), s.MinWidth(160), s.FontSize(12.5))
+			ui.Text(i18n.TFunc("配色方案", "Color Scheme")).Style(s.Grow(1), s.MinWidth(160), s.FontSize(12.5))
 			featured := theme.Featured()
 			ui.Select(sc.themeScheme, featured).Label("Color Scheme").Style(s.Width(210), uikit.SquareControl)
 		})
@@ -689,8 +688,8 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 
 		ui.Show(func() bool { return sc.posMode.Get() == store.PositionTopCenter }, func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-				ui.Text(i18n.TFunc("屏幕顶部垂直偏移比例 (5% - 75%)", "Vertical Offset from Top (5% - 75%)")).Style(s.Grow(1), s.FontSize(12.5))
-				uikit.SquareSlider(sc.posOffsetYPct, 5, 75, "Vertical Position", s.Width(180))
+				ui.Text(i18n.TFunc("屏幕顶部垂直偏移比例 (1% - 75%)", "Vertical Offset from Top (1% - 75%)")).Style(s.Grow(1), s.FontSize(12.5))
+				uikit.SquareSlider(sc.posOffsetYPct, 1, 75, "Vertical Position", s.Width(180))
 				ui.Text(func() string {
 					return fmt.Sprintf("%.0f%%", sc.posOffsetYPct.Get())
 				}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
@@ -1089,8 +1088,8 @@ func saveAliases(cs *store.ConfigStore, code, raw string) {
 
 func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 	ui.Text(i18n.TFunc(
-		"在主搜索栏输入 `<前缀> <关键词>`（例如 `gh mygo` 或 `bd 天气`）即可直接调用默认浏览器检索。",
-		"Type `<prefix> <query>` in the Main Search Bar (e.g. `gh mygo` or `g golang`) to search immediately.",
+		"在主搜索栏输入 `<前缀> <关键词>`（例如 `gh linux` 或 `bd 天气`）即可直接打开默认浏览器搜索。",
+		"Type `<prefix> <query>` in the Main Search Bar (e.g. `gh linux` or `g weather`) to search immediately.",
 	)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
 	uikit.Card(func() {
@@ -1208,12 +1207,12 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					c.Toast(i18n.T("已清空未固定的剪贴板记录", "Cleared unpinned clipboard entries"))
 				}
 			})
-			uikit.SecondaryButtonSM(i18n.TFunc("重置使用频率权重", "Reset Frecency"), func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("重置常用排序记录", "Reset Usage History"), func() {
 				if sc.hooks.ResetFrecency != nil {
 					if err := sc.hooks.ResetFrecency(); err != nil {
 						c.Toast(i18n.T("重置失败: ", "Reset failed: ") + err.Error())
 					} else {
-						c.Toast(i18n.T("已重置历史排序权重", "Reset frecency usage scores"))
+						c.Toast(i18n.T("已重置常用排序记录", "Cleared usage ranking history"))
 					}
 				}
 			})
@@ -1358,50 +1357,50 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					return
 				}
 				uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), func() {
-				if sc.updBusy.Peek() {
-					return
-				}
-				ch := updater.NormalizeChannel(sc.updChannel.Peek())
-				sc.updBusy.Set(true)
-				sc.updErr.Set(false)
-				sc.updNeedSudo.Set(false)
-				sc.updDownloaded.Set(nil)
-				sc.updStatus.Set(i18n.T("正在检查 GitHub Releases…", "Checking GitHub Releases…"))
-				sc.updDetail.Set("")
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), updater.DefaultTimeout)
-					defer cancel()
-					res := updater.CheckLatest(ctx, curVer, ch)
-					c.Post(func() {
-						sc.updBusy.Set(false)
-						rCopy := res
-						sc.updEnv.Set(res.Env)
-						sc.updResult.Set(&rCopy)
-						if len(res.Candidates) > 0 {
-							sc.updCand.Set(res.Candidates[0])
-						} else {
-							sc.updCand.Set(updater.CandidateAsset{})
-						}
-						switch res.Status {
-						case updater.StatusUpdateAvailable:
-							sc.updErr.Set(false)
-							sc.updStatus.Set(fmt.Sprintf(i18n.T("发现新版本 v%s（当前 v%s）· 检查时间 %s", "Update available: v%s (current v%s) · checked %s"), res.LatestVersion, res.CurrentVersion, res.CheckedAt))
+					if sc.updBusy.Peek() {
+						return
+					}
+					ch := updater.NormalizeChannel(sc.updChannel.Peek())
+					sc.updBusy.Set(true)
+					sc.updErr.Set(false)
+					sc.updNeedSudo.Set(false)
+					sc.updDownloaded.Set(nil)
+					sc.updStatus.Set(i18n.T("正在检查 GitHub Releases…", "Checking GitHub Releases…"))
+					sc.updDetail.Set("")
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), updater.DefaultTimeout)
+						defer cancel()
+						res := updater.CheckLatest(ctx, curVer, ch)
+						c.Post(func() {
+							sc.updBusy.Set(false)
+							rCopy := res
+							sc.updEnv.Set(res.Env)
+							sc.updResult.Set(&rCopy)
 							if len(res.Candidates) > 0 {
-								c0 := res.Candidates[0]
-								sc.updDetail.Set(fmt.Sprintf("%s (%s)", c0.Asset.Name, updater.FormatByteSize(c0.Asset.Size)))
+								sc.updCand.Set(res.Candidates[0])
+							} else {
+								sc.updCand.Set(updater.CandidateAsset{})
 							}
-						case updater.StatusUpToDate:
-							sc.updErr.Set(false)
-							sc.updStatus.Set(fmt.Sprintf(i18n.T("已是最新版本 v%s · 检查时间 %s", "Up to date (v%s) · checked %s"), res.LatestVersion, res.CheckedAt))
-						case updater.StatusNoReleaseYet:
-							sc.updErr.Set(false)
-							sc.updStatus.Set(i18n.T("当前通道暂无已发布版本", "No published release found on this channel"))
-						default:
-							sc.updErr.Set(true)
-							sc.updStatus.Set(i18n.T("检查更新失败: ", "Update check failed: ") + res.ErrorMessage)
-						}
-					})
-				}()
+							switch res.Status {
+							case updater.StatusUpdateAvailable:
+								sc.updErr.Set(false)
+								sc.updStatus.Set(fmt.Sprintf(i18n.T("发现新版本 v%s（当前 v%s）· 检查时间 %s", "Update available: v%s (current v%s) · checked %s"), res.LatestVersion, res.CurrentVersion, res.CheckedAt))
+								if len(res.Candidates) > 0 {
+									c0 := res.Candidates[0]
+									sc.updDetail.Set(fmt.Sprintf("%s (%s)", c0.Asset.Name, updater.FormatByteSize(c0.Asset.Size)))
+								}
+							case updater.StatusUpToDate:
+								sc.updErr.Set(false)
+								sc.updStatus.Set(fmt.Sprintf(i18n.T("已是最新版本 v%s · 检查时间 %s", "Up to date (v%s) · checked %s"), res.LatestVersion, res.CheckedAt))
+							case updater.StatusNoReleaseYet:
+								sc.updErr.Set(false)
+								sc.updStatus.Set(i18n.T("当前通道暂无已发布版本", "No published release found on this channel"))
+							default:
+								sc.updErr.Set(true)
+								sc.updStatus.Set(i18n.T("检查更新失败: ", "Update check failed: ") + res.ErrorMessage)
+							}
+						})
+					}()
 				})
 			})
 
@@ -1470,7 +1469,7 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 				if r := sc.updResult.Peek(); r != nil && r.HTMLURL != "" {
 					url = r.HTMLURL
 				}
-				_ = mygo.Shell.OpenExternal(url)
+				_ = desktop.Shell.OpenExternal(url)
 			})
 		})
 
@@ -1527,18 +1526,18 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			if bmp := appicon.Bitmap64(); bmp != nil {
 				ui.Image(bmp).Style(s.Width(40), s.Height(40), s.Radius(0))
 			}
-			uikit.SectionHeader(uikit.IconBolt, "myL4uncher", "Powered by MyGo + github.com/scriptk1d/nothing", nil)
+			uikit.SectionHeader(uikit.IconBolt, "myL4uncher", i18n.T("桌面快速启动器与效率工具箱", "Desktop Launcher & Productivity Suite"), nil)
 		})
 		ui.Text(i18n.TFunc(
-			"100% 纯 Go + MyGo 原生 GPU 渲染 (mygo/ui, CGO_ENABLED=0) + scriptk1d/nothing 组件体系的跨平台生产力启动器，零 WebView 依赖。",
-			"Cross-platform native GPU productivity launcher built in 100% pure Go on MyGo (mygo/ui, CGO_ENABLED=0) and scriptk1d/nothing.",
+			"集应用快速启动、智能计算、剪贴板管理、加解密与编码、KeePass 密码库、便签笔记、局域网文件共享与网络诊断于一体的桌面效率工具。",
+			"All-in-one desktop launcher and productivity toolkit for apps, calculations, clipboard history, encoding & encryption, KeePass vaults, notes, LAN file sharing, and network diagnostics.",
 		)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		ui.Divider()
 		ui.Text(i18n.TFunc("快捷操作速查：", "Keyboard Shortcuts Cheat Sheet:")).Style(uikit.SectionHeading)
 		ui.Text(i18n.TFunc("• Alt + Space：唤起主搜索框；已打开时再次按下立即关闭", "• Alt + Space: Summon search bar; press again while open to dismiss")).Style(s.FontSize(12))
 		ui.Text(i18n.TFunc("• 按住搜索框左侧闪电图标拖动：自由调整唤起显示位置并自动记忆", "• Drag lightning bolt icon: Freely move and remember summon position")).Style(s.FontSize(12))
 		ui.Text(i18n.TFunc("• ↓ (空输入时)：展开常用与最近使用的内建工具列表", "• Down Arrow (when empty): Unfold pinned and recent tools")).Style(s.FontSize(12))
-		ui.Text(i18n.TFunc("• Cmd/Ctrl + K：打开动作面板与 nothing 实时主题切换器", "• Cmd/Ctrl + K: Open action palette & live nothing theme switcher")).Style(s.FontSize(12))
+		ui.Text(i18n.TFunc("• Cmd/Ctrl + K：打开快捷动作面板与主题切换", "• Cmd/Ctrl + K: Open quick actions & theme switcher")).Style(s.FontSize(12))
 		ui.Text(i18n.TFunc("• Cmd/Ctrl + D：将当前内联工具分离为独立可缩放/置顶窗口", "• Cmd/Ctrl + D: Detach active inline tool into an independent resizable window")).Style(s.FontSize(12))
 	}, s.Gap(8))
 }

@@ -4,8 +4,8 @@ import (
 	_ "embed"
 	"sync"
 
-	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 //go:embed icon_256.png
@@ -65,12 +65,12 @@ func Bitmap64() *ui.Bitmap {
 // Linux Wayland/GTK4 XDG hicolor + .desktop launcher entries, and X11 default window icons.
 func BootstrapAppIcon() {
 	bootstrapPlatformAppIcon()
-	_ = mygo.App.Dock.SetIcon(embeddedPNG256)
+	_ = desktop.App.Dock.SetIcon(embeddedPNG256)
 }
 
-// ApplyWindowIcon binds the embedded application icon to a newly created top-level mygo.Window
-// across Windows (WM_SETICON), Linux X11 (_NET_WM_ICON), Linux Wayland/GTK4 (gtk_window_set_icon_name), and macOS.
-func ApplyWindowIcon(win *mygo.Window) {
+// ApplyWindowIcon binds the embedded application icon to a newly created top-level desktop.Window
+// across Windows, Linux X11, Linux Wayland/GTK4, and macOS.
+func ApplyWindowIcon(win *desktop.Window) {
 	if win == nil {
 		return
 	}

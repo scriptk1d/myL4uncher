@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/egoist/mygo"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
 // DesktopEntryMeta stores parsed metadata from a freedesktop .desktop entry
@@ -113,7 +113,7 @@ var reverseDNSNamespaceStopwords = map[string]bool{
 
 // ActivateOrLaunchApp focuses and raises an already-open window belonging to app if one exists,
 // or launches app normally when no matching window is open.
-func ActivateOrLaunchApp(app mygo.InstalledApp) error {
+func ActivateOrLaunchApp(app desktop.InstalledApp) error {
 	var meta DesktopEntryMeta
 	if runtime.GOOS == "linux" && strings.HasSuffix(strings.ToLower(app.Path), ".desktop") {
 		meta = parseDesktopEntryFile(app.Path)
@@ -122,8 +122,8 @@ func ActivateOrLaunchApp(app mygo.InstalledApp) error {
 }
 
 // ActivateOrLaunchAppWithMeta focuses an existing window of app using pre-parsed desktop metadata,
-// falling back to mygo.Shell.LaunchApp when no existing window is open.
-func ActivateOrLaunchAppWithMeta(app mygo.InstalledApp, meta DesktopEntryMeta) error {
+// falling back to desktop.Shell.LaunchApp when no existing window is open.
+func ActivateOrLaunchAppWithMeta(app desktop.InstalledApp, meta DesktopEntryMeta) error {
 	if meta.Name == "" && meta.ExecPath == "" && meta.ExecBase == "" && runtime.GOOS == "linux" && strings.HasSuffix(strings.ToLower(app.Path), ".desktop") {
 		meta = parseDesktopEntryFile(app.Path)
 	}
@@ -131,11 +131,11 @@ func ActivateOrLaunchAppWithMeta(app mygo.InstalledApp, meta DesktopEntryMeta) e
 	if tryActivateExistingAppWindow(app, spec) {
 		return nil
 	}
-	return mygo.Shell.LaunchApp(app)
+	return desktop.Shell.LaunchApp(app)
 }
 
 // LaunchNewAppInstance explicitly starts a new application instance without focusing an existing window.
-func LaunchNewAppInstance(app mygo.InstalledApp) error {
+func LaunchNewAppInstance(app desktop.InstalledApp) error {
 	return launchNewInstancePlatform(app)
 }
 
@@ -492,7 +492,7 @@ func appendUniqueExact(dst []string, raw string) []string {
 }
 
 // BuildAppMatchSpec constructs normalized window-matching criteria for app.
-func BuildAppMatchSpec(app mygo.InstalledApp, meta DesktopEntryMeta) AppMatchSpec {
+func BuildAppMatchSpec(app desktop.InstalledApp, meta DesktopEntryMeta) AppMatchSpec {
 	spec := AppMatchSpec{
 		PIDs:               map[int]bool{},
 		DescendantPIDs:     map[int]bool{},

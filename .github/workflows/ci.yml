@@ -194,9 +194,13 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify go mod, 3-OS vet, -race contracts & 3-OS cross-compile
+      - name: Verify go mod purity, 3-OS vet, -race contracts & 3-OS cross-compile
         run: |
           go mod verify
+          if grep -rn '"github.com/egoist/mygo' . --include='*.go'; then
+            echo "Direct github.com/egoist/mygo import detected; route exclusively through github.com/scriptk1d/nothing"
+            exit 1
+          fi
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
@@ -218,7 +222,7 @@ jobs:
       - name: Install headless CJK font and Flatpak metadata validators
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-wqy-microhei appstream desktop-file-utils
 
-      - name: Validate version sync, code/brand hygiene, Flatpak desktop entry, AppStream MetaInfo & manifests
+      - name: Validate version sync, code/brand/dependency hygiene, Flatpak desktop entry, AppStream MetaInfo & manifests
         run: |
           desktop-file-validate packaging/flatpak/io.github.scriptk1d.myl4uncher.desktop
           appstreamcli validate --pedantic --no-net packaging/flatpak/io.github.scriptk1d.myl4uncher.metainfo.xml
@@ -232,6 +236,15 @@ jobs:
           mygo_ver = json.loads(pathlib.Path("mygo.json").read_text(encoding="utf-8")).get("version")
           assert app_ver == mygo_ver, f"Version mismatch: {app_ver} != {mygo_ver}"
 
+          for idx, raw_line in enumerate(pathlib.Path("go.mod").read_text(encoding="utf-8").splitlines(), 1):
+              sline = raw_line.strip()
+              if sline.startswith("replace "):
+                  sys.exit(f"Unexpected replace directive in go.mod:{idx}: {sline}")
+              if sline.startswith("tool ") and "github.com/egoist/mygo" in sline:
+                  sys.exit(f"Direct mygo tool directive in go.mod:{idx}: {sline}")
+              if "github.com/egoist/mygo" in sline and "// indirect" not in sline:
+                  sys.exit(f"Direct github.com/egoist/mygo dependency in go.mod:{idx}: {sline}")
+
           for jf in ("packaging/flatpak/flathub.json", "packaging/flatpak/go-modules.json"):
               data = json.loads(pathlib.Path(jf).read_text(encoding="utf-8"))
               assert data, f"empty json: {jf}"
@@ -242,6 +255,7 @@ jobs:
 
           cjk_re = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
           brand_re = re.compile(r"(" + _b64.b64decode("Y3liZXJjaGVmfHJlYWN0Zmxvd3xrb25zb2xlfHRlYW12aWV3ZXJ8cnVzdGRlc2t8dmlydC1tYW5hZ2VyfGFueWRlc2s=").decode("ascii") + r")", re.IGNORECASE)
+          direct_mygo_re = re.compile(r'"github\.com/egoist/mygo(?:/|")')
           for p in sorted(pathlib.Path(".").rglob("*")):
               if not p.is_file() or ".git/" in p.as_posix():
                   continue
@@ -255,6 +269,8 @@ jobs:
                   for idx, line in enumerate(txt.splitlines(), 1):
                       if brand_re.search(line):
                           sys.exit(f"Competitor brand reference: {p}:{idx}")
+                      if ext == ".go" and direct_mygo_re.search(line):
+                          sys.exit(f"Direct github.com/egoist/mygo import in Go source: {p}:{idx}")
                   if ext == ".go":
                       i, n, line_no = 0, len(txt), 1
                       while i < n:
@@ -325,7 +341,7 @@ jobs:
                       target = raw.split("#", 1)[0].split("?", 1)[0]
                       if target and not (md.parent / target).resolve().exists():
                           sys.exit(f"Broken relative docs link: {md}:{idx} -> {raw}")
-          print("Flatpak manifests, version sync, docs parity/links, and code/brand hygiene validated cleanly.")
+          print("Flatpak manifests, version sync, zero-direct-mygo purity, docs parity/links, and code/brand hygiene validated cleanly.")
           PYCHECK
 
       - name: Set up Go toolchain
@@ -355,7 +371,7 @@ jobs:
             echo "=== Cross-compiling ${GOOS_T}/${GOARCH_T} ==="
             CGO_ENABLED=0 GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build -trimpath -tags mygo_noinspector -o /dev/null ./cmd/myl4uncher
           done
-          CGO_ENABLED=0 go tool mygo build -platform linux/amd64 -o dist-ci
+          CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo build -platform linux/amd64 -o dist-ci
           ls -lh dist-ci/linux-amd64/ | tee qa-artifacts/linux-package-manifest.txt
           rm -rf dist-ci
 

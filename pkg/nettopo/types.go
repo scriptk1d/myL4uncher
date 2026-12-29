@@ -56,14 +56,14 @@ const (
 type CaptureMode string
 
 const (
-	CaptureModeUnknown             CaptureMode = "unknown"
-	CaptureModeDirectRoot          CaptureMode = "direct_root"
-	CaptureModeDirectCap           CaptureMode = "direct_cap"
-	CaptureModeDirectSudoNOPASSWD  CaptureMode = "direct_sudo_nopasswd"
-	CaptureModeNeedsSudoPassword   CaptureMode = "needs_sudo_password"
-	CaptureModeUnsupportedNoTool   CaptureMode = "unsupported_no_tool"
-	CaptureModeUnsupportedNoSudo   CaptureMode = "unsupported_no_sudo"
-	CaptureModeUnsupportedNoPrivs  CaptureMode = "unsupported_no_privs"
+	CaptureModeUnknown            CaptureMode = "unknown"
+	CaptureModeDirectRoot         CaptureMode = "direct_root"
+	CaptureModeDirectCap          CaptureMode = "direct_cap"
+	CaptureModeDirectSudoNOPASSWD CaptureMode = "direct_sudo_nopasswd"
+	CaptureModeNeedsSudoPassword  CaptureMode = "needs_sudo_password"
+	CaptureModeUnsupportedNoTool  CaptureMode = "unsupported_no_tool"
+	CaptureModeUnsupportedNoSudo  CaptureMode = "unsupported_no_sudo"
+	CaptureModeUnsupportedNoPrivs CaptureMode = "unsupported_no_privs"
 )
 
 // IsSupported reports whether remote capture can be started (directly or after sudo elevation).
@@ -166,12 +166,12 @@ type SocketConn struct {
 	PeerHint   string // optional short service/role hint
 
 	// Resolved routing metadata
-	OutNIC     string
-	HopKind    HopKind
-	GatewayIP  string
-	GatewayMAC string
-	RouteCIDR  string
-	RouteRaw   string
+	OutNIC      string
+	HopKind     HopKind
+	GatewayIP   string
+	GatewayMAC  string
+	RouteCIDR   string
+	RouteRaw    string
 	RouteMetric int
 }
 
@@ -224,12 +224,12 @@ type TreeNode struct {
 	Level    int // 0=Host, 1=NIC, 2=Gateway/Hop/Listener, 3=Remote Peer IP
 	Kind     TreeNodeKind
 
-	Title       string
-	Subtitle    string
-	MetaLine    string
-	Badge       string
-	AccentKind  string // "host", "wan", "lan", "wireguard", "bridge", "loopback", "gateway", "onlink", "listener", "outbound", "inbound"
-	Dashed      bool   // true for LISTEN nodes
+	Title      string
+	Subtitle   string
+	MetaLine   string
+	Badge      string
+	AccentKind string // "host", "wan", "lan", "wireguard", "bridge", "loopback", "gateway", "onlink", "listener", "outbound", "inbound"
+	Dashed     bool   // true for LISTEN nodes
 
 	// Tree collapse state
 	Collapsible    bool
@@ -237,24 +237,24 @@ type TreeNode struct {
 	HiddenChildren int // aggregate count shown on "+N" badge when collapsed
 
 	// Domain references for Inspector & Scoped Packet Capture
-	NICName    string
-	GatewayIP  string
-	GatewayMAC string
-	RouteCIDR  string
-	RouteRaw   string
-	HopKind    HopKind
-	PeerIP     string
-	Direction  ConnDirection
-	Proto      string
-	Port       int
-	PID        int
-	Process    string
-	L7Proto    string
-	Exposure   ExposureScope
-	NICRef     *NICInfo
+	NICName          string
+	GatewayIP        string
+	GatewayMAC       string
+	RouteCIDR        string
+	RouteRaw         string
+	HopKind          HopKind
+	PeerIP           string
+	Direction        ConnDirection
+	Proto            string
+	Port             int
+	PID              int
+	Process          string
+	L7Proto          string
+	Exposure         ExposureScope
+	NICRef           *NICInfo
 	GroupedListeners []SocketListener
-	Conns      []SocketConn
-	Listener   *SocketListener
+	Conns            []SocketConn
+	Listener         *SocketListener
 
 	// Computed canvas coordinates (logical pixels)
 	X float32

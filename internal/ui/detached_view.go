@@ -3,13 +3,13 @@ package ui
 import (
 	"fmt"
 
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/palette"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // DetachedHost manages an independent resizable OS window hosting a live ToolSession.

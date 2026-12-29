@@ -5,11 +5,11 @@ import (
 	"slices"
 	"strings"
 
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 const (
@@ -24,6 +24,8 @@ type SuperPanelController struct {
 	Items        *ui.Signal[[]core.Candidate]
 	ChosenID     *ui.Signal[string]
 	ShortcutHint *ui.Signal[string]
+	Cloaked      *ui.Signal[bool]
+	FixedCanvas  bool
 
 	OnHide         func()
 	MakeHostCtx    func() core.HostContext
@@ -45,6 +47,7 @@ func NewSuperPanelController(
 		Items:          ui.NewSignalFunc[[]core.Candidate](nil, nil),
 		ChosenID:       ui.NewSignal(""),
 		ShortcutHint:   ui.NewSignal("Alt+Shift+C"),
+		Cloaked:        ui.NewSignal(false),
 		OnHide:         onHide,
 		MakeHostCtx:    makeHost,
 		OpenInLauncher: openInLauncher,
@@ -76,7 +79,7 @@ var spRowBase = s.Of(
 // View renders the solid opaque zero-radius Super Panel UI.
 func (sp *SuperPanelController) View() {
 	c := ui.Current()
-	uikit.ApplyRootSurface(c, false)
+	uikit.ApplyRootSurface(c, sp.FixedCanvas)
 
 	hideNow := func() {
 		if sp.OnHide != nil {
@@ -109,7 +112,12 @@ func (sp *SuperPanelController) View() {
 			}
 			return false
 		}).
-		Style(uikit.RootFrameStyle(true)).
+		Style(uikit.RootFrameStyle(true), s.Dynamic(func() s.Attr {
+			if sp.Cloaked != nil && sp.Cloaked.Get() {
+				return s.Opacity(0)
+			}
+			return s.Attr{}
+		})).
 		Children(func() {
 			ui.Row().
 				DragWindow().

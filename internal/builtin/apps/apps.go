@@ -8,17 +8,17 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 type indexedApp struct {
-	app    mygo.InstalledApp
+	app    desktop.InstalledApp
 	meta   DesktopEntryMeta
 	nameZH string
 	where  string
@@ -68,7 +68,7 @@ func (p *Provider) RefreshAsync() {
 	p.mu.Unlock()
 
 	go func() {
-		installed, _ := mygo.Shell.InstalledApps()
+		installed, _ := desktop.Shell.InstalledApps()
 		extra := p.scanExtraDirs()
 		var excluded []string
 		if p.cfgStore != nil {
@@ -131,7 +131,7 @@ func (p *Provider) RefreshAsync() {
 	}()
 }
 
-func matchesExcludedPattern(a mygo.InstalledApp, nameZH string, patterns []string) bool {
+func matchesExcludedPattern(a desktop.InstalledApp, nameZH string, patterns []string) bool {
 	if len(patterns) == 0 {
 		return false
 	}
@@ -167,12 +167,12 @@ func matchesExcludedPattern(a mygo.InstalledApp, nameZH string, patterns []strin
 	return false
 }
 
-func (p *Provider) scanExtraDirs() []mygo.InstalledApp {
+func (p *Provider) scanExtraDirs() []desktop.InstalledApp {
 	if p.cfgStore == nil {
 		return nil
 	}
 	dirs := p.cfgStore.Get().ExtraAppDirs
-	var out []mygo.InstalledApp
+	var out []desktop.InstalledApp
 	for _, dir := range dirs {
 		expanded := core.ExpandUserPath(dir)
 		entries, err := os.ReadDir(expanded)
@@ -187,17 +187,17 @@ func (p *Provider) scanExtraDirs() []mygo.InstalledApp {
 			case "darwin":
 				if ext == ".app" {
 					title := strings.TrimSuffix(name, ".app")
-					out = append(out, mygo.InstalledApp{Name: title, ID: full, Path: full})
+					out = append(out, desktop.InstalledApp{Name: title, ID: full, Path: full})
 				}
 			case "windows":
 				if ext == ".exe" || ext == ".lnk" {
 					title := strings.TrimSuffix(name, ext)
-					out = append(out, mygo.InstalledApp{Name: title, ID: full, Path: full})
+					out = append(out, desktop.InstalledApp{Name: title, ID: full, Path: full})
 				}
 			default:
 				if ext == ".desktop" || ext == ".appimage" {
 					title := strings.TrimSuffix(name, filepath.Ext(name))
-					out = append(out, mygo.InstalledApp{Name: title, ID: name, Path: full})
+					out = append(out, desktop.InstalledApp{Name: title, ID: name, Path: full})
 				}
 			}
 		}
@@ -393,7 +393,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 								if host.HideLauncher != nil {
 									host.HideLauncher()
 								}
-								_ = mygo.Shell.RevealItem(appCopy.Path)
+								_ = desktop.Shell.RevealItem(appCopy.Path)
 							},
 						},
 						core.ActionItem{
@@ -426,11 +426,11 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 	switch featureCode {
 	case "apps.theme_toggle":
 		next := "dark"
-		if mygo.Theme.IsDark() {
+		if desktop.Theme.IsDark() {
 			next = "light"
-			mygo.Theme.SetSource(mygo.ThemeLight)
+			desktop.Theme.SetSource(desktop.ThemeLight)
 		} else {
-			mygo.Theme.SetSource(mygo.ThemeDark)
+			desktop.Theme.SetSource(desktop.ThemeDark)
 		}
 		uikit.ThemeModeSignal.Set(next)
 		uikit.SyncThemeManager()
@@ -463,7 +463,7 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 			if host.HideLauncher != nil {
 				host.HideLauncher()
 			}
-			_ = mygo.Shell.OpenPath(dl)
+			_ = desktop.Shell.OpenPath(dl)
 		}
 		return true
 	case "apps.reload_index":
@@ -480,11 +480,11 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 			if host.HideLauncher != nil {
 				host.HideLauncher()
 			}
-			_ = mygo.Shell.OpenPath(p.dataDir)
+			_ = desktop.Shell.OpenPath(p.dataDir)
 		}
 		return true
 	case "apps.quit":
-		mygo.App.Quit()
+		desktop.App.Quit()
 		return true
 	}
 	return false
@@ -552,7 +552,7 @@ func sleepSystem() error {
 	}
 }
 
-func (p *Provider) iconBitmap(app mygo.InstalledApp) *ui.Bitmap {
+func (p *Provider) iconBitmap(app desktop.InstalledApp) *ui.Bitmap {
 	if app.Path == "" {
 		return nil
 	}
@@ -564,11 +564,11 @@ func (p *Provider) iconBitmap(app mygo.InstalledApp) *ui.Bitmap {
 	p.iconMu.Unlock()
 
 	scale := 1.0
-	for _, d := range mygo.Screen.Displays() {
+	for _, d := range desktop.Screen.Displays() {
 		scale = max(scale, d.ScaleFactor)
 	}
 	var bmp *ui.Bitmap
-	if data, err := mygo.Shell.FileIcon(app.Path, int(28*scale)); err == nil {
+	if data, err := desktop.Shell.FileIcon(app.Path, int(28*scale)); err == nil {
 		bmp, _ = ui.DecodeBitmap(data)
 	}
 	p.iconMu.Lock()
@@ -577,7 +577,7 @@ func (p *Provider) iconBitmap(app mygo.InstalledApp) *ui.Bitmap {
 	return bmp
 }
 
-func describeLocation(app mygo.InstalledApp) string {
+func describeLocation(app desktop.InstalledApp) string {
 	switch runtime.GOOS {
 	case "darwin":
 		dir := filepath.Dir(app.Path)

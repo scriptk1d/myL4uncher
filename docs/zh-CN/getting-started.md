@@ -1,32 +1,33 @@
-# 快速入门
+# 安装与上手
 
-> **语言**: [English](../en/getting-started.md) | 简体中文 · [文档首页](./README.md)
+> **语言**: [English](../en/getting-started.md) | 简体中文 · [手册首页](./README.md)
 
-## 1. 安装应用
+## 1. 下载与安装
 
-前往 **[GitHub Releases](https://github.com/scriptk1d/myL4uncher/releases)** 下载对应操作系统与架构的安装包：
+前往 **[GitHub Releases](https://github.com/scriptk1d/myL4uncher/releases)** 下载对应系统的安装包：
 
+- **Windows**：
+  - 双击运行 `myL4uncher-*-windows-amd64-setup.exe`（或 `arm64`）安装，也可下载绿色便携版 `.zip` 解压即用。
+- **macOS**：
+  - 打开 `myL4uncher-*-darwin-universal.dmg`，将 **myL4uncher.app** 拖入 **Applications（应用程序）** 文件夹。
+  - 首次启动时按系统提示授予**辅助功能（Accessibility）**权限，以便在其他软件前台时也能响应全局呼出快捷键。
 - **Linux**：
-  - **Debian / Ubuntu**：`sudo apt install ./myL4uncher_*_linux_amd64.deb`（或 `arm64`）
-  - **Fedora / RHEL / openSUSE**：`sudo dnf install ./myL4uncher-*.x86_64.rpm`（或 `zypper install`）
-  - **Arch Linux**：使用发布页附带的 `PKGBUILD` 执行 `makepkg -si`
-  - **Flatpak (`x86_64`)**：`flatpak install --user ./myL4uncher-linux-x86_64.flatpak`
-  - **便携归档**：解压 `myl4uncher-linux-<arch>.tar.gz` 后直接运行 `./myl4uncher`
-- **Windows (`amd64` / `arm64`)**：
-  - 运行 NSIS 安装程序（`myL4uncher-*-windows-amd64-setup.exe`）或解压便携版 `.zip` 直接运行。
-- **macOS (`arm64` / `amd64` / `universal`)**：
-  - 打开 `myL4uncher-*-darwin-universal.dmg`，将 `myL4uncher.app` 拖入 `/Applications`。
+  - **Ubuntu / Debian / Mint**：`sudo apt install ./myL4uncher_*_linux_amd64.deb`
+  - **Fedora / RHEL / openSUSE**：`sudo dnf install ./myL4uncher-*.x86_64.rpm`
+  - **Arch Linux**：下载发布页的 `PKGBUILD` 执行 `makepkg -si`
+  - **Flatpak**：`flatpak install --user ./myL4uncher-linux-x86_64.flatpak`
+  - **绿色便携包**：解压 `myl4uncher-linux-amd64.tar.gz` 后运行 `./myl4uncher`
 
-## 2. 首次呼出与位置调节
+## 2. 调整搜索框的显示位置
 
-1. 启动 `myL4uncher` 后默认显示折叠的单行主搜索框并驻留系统托盘（如需启动时完全隐藏，可在设置中开启**程序启动时静默驻留托盘**）。
-2. 按下 **`Alt+Space`** 呼出主搜索框，已显示状态下再次按下 **`Alt+Space`** 即可隐藏。
-3. 按住主搜索框左侧**闪电图标**可拖动至屏幕任意位置并自动记忆 `(X, Y)` 像素坐标；也可在**设置 -> 常规与外观**中切换**居中偏上**、**屏幕正中**、**跟随鼠标位置**或手动输入精确坐标并实时预览。
+1. 按 **`Alt+Space`** 呼出搜索框（再按一次 **`Alt+Space`** 可关闭）。
+2. 按住搜索框最左侧的**闪电图标**拖动，就能把它放在屏幕任意位置并自动记住坐标。
+3. 如果你更喜欢固定居中或跟随鼠标弹出，打开 **设置（`Cmd/Ctrl+,`）-> 常规与外观**，即可在 **居中偏上**、**屏幕正中**、**跟随鼠标位置** 或精确 **X / Y 像素坐标** 之间自由切换并实时预览。
 
-## 3. 五个高频效率场景
+## 3. 立即可试的 5 个高频用法
 
-- **英文与中文拼音秒开应用**：直接输入应用英文名、中文名或拼音首字母回车启动。
-- **即输即算智能计算器**：输入 `(1920*1080)/1e6`、`0xFF00 | 0xAA` 或 `4096 mib to gib`，回车即可复制结果。
-- **光标超级面板**：复制任意 JSON 文本、JWT 令牌或 `#HEX` 颜色后按 **`Alt+Shift+C`**，在鼠标旁一键执行匹配工具。
-- **一键分离置顶工具窗**：输入 `note`（随手记）或 `cb`（剪贴板历史）进入内联工具后按 **`Cmd/Ctrl+D`**，将其弹出为独立可缩放置顶窗口。
-- **直达开发者工作台**：输入 `crypto`、`kdbx`、`share` 或 `topo` 打开密码学工作台、KeePass 密码库、HTTP 文件共享或本地网络拓扑。
+1. **拼音秒开软件**：按 `Alt+Space`，输入软件英文名、中文名或拼音首字母（例如输入 `wx`、`zd`、`code`），回车即开。
+2. **随手算账与换算**：直接输入 `20% of 450`、`(1920*1080)/1e6` 或 `16 gb to mib`，结果实时显示，按回车即可复制。
+3. **复制即用的超级面板**：复制一段 JSON、一串时间戳或一个 `#HEX` 颜色值，按 **`Alt+Shift+C`** 直接在鼠标旁选择对应处理工具。
+4. **桌面置顶便签贴**：输入 `note` 回车打开随手记，再按 **`Cmd/Ctrl+D`** 将便签弹出并点击置顶，边看资料边记录。
+5. **打开专业工具箱**：输入 `crypto`、`kdbx`、`share` 或 `topo`，一键打开编码与加解密工作台、KeePass 密码库、局域网文件共享或本机网络查看器。

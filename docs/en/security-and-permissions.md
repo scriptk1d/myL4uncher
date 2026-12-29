@@ -1,22 +1,21 @@
-# Security & Permissions
+# Privacy & Permissions
 
-> **Language**: English | [简体中文](../zh-CN/security-and-permissions.md) · [Docs Home](./README.md)
+> **Language**: English | [简体中文](../zh-CN/security-and-permissions.md) · [Manual Home](./README.md)
 
-## Cryptographic & Storage Protections
+`myL4uncher` is designed to work offline by default. It makes network connections **only** when you explicitly open a web search shortcut, start a LAN file share, enable cloud note sync, or check for app updates.
 
-- **KeePass Vaults (`pkg/keepass`)**: Full KDBX `3.1`, `4.0`, and `4.1` cryptographic verification (HMAC-SHA256 header MAC + block-stream HMAC on KDBX 4.x; constant-time stream-start verification on KDBX 3.1), supporting Argon2id, Argon2d, AES-KDF, ChaCha20, and AES-256-CBC. Saves write atomically via temporary file + rename so an interrupted write never corrupts an existing `.kdbx` vault.
-- **Encrypted Markdown Notes (`.md.enc`)**: Uses `crypto/rand` salt and nonce with `PBKDF2-HMAC-SHA256` and `AES-256-GCM` authenticated encryption. Decrypted plaintext resides in memory only while the note is unlocked.
-- **CSPRNG Strictness (`pkg/cryptolab`)**: Password, UUID, key, and IV generators read exclusively from `crypto/rand` without modulo bias and propagate entropy errors explicitly.
-- **Clipboard Concealment**: Clipboard entries tagged as secret/concealed by password managers are skipped before touching memory history or disk.
+## How Your Data Is Protected
 
-## HTTP File Share Confinement
+- **Copied Passwords Stay Off Clipboard History**: Entries copied from password managers that mark clipboard data as confidential are ignored automatically and never written to history.
+- **KeePass Vaults Remain Standard `.kdbx` Files**: Your vault stays on your own disk, encrypted with your master password and/or keyfile, and only remains unlocked in memory until you click **Lock** or close the vault window.
+- **Individual Note Locking**: Locking a note in Markdown Notes encrypts that file on disk with the password you choose—even if cloud sync is enabled, locked notes are uploaded in encrypted form.
+- **Sandboxed LAN File Sharing**: When sharing a folder over HTTP, visitors are strictly confined to that chosen folder (symbolic links pointing outside the shared folder and `..` path jumps are blocked), and failed PIN attempts are rate-limited automatically.
 
-- **Symlink & Traversal Defense**: Every HTTP request path is validated through `sysfallback.ConfineLocalPathWithSymlinkCheck`, rejecting `..` escapes, null bytes, Windows reserved device names (`CON`, `NUL`, `COM1`, etc.), and symlinks pointing outside the shared root directory.
-- **PIN & Rate Limiting**: PIN verification uses HMAC-SHA256 tokens and constant-time comparisons with per-IP failure throttling and `http.MaxBytesReader` request body limits.
+## When System Permissions Are Requested
 
-## Least-Privilege Online Update Elevation (`pkg/updater`)
+`myL4uncher` runs as a regular user application during everyday use. Operating-system permissions are requested only in two situations:
 
-`myL4uncher` runs unprivileged during normal operation. Elevation is requested **only** when applying an update to a system package (`.deb` / `.rpm`) or a non-writable installation directory (such as `/opt/` or `/Applications/`):
-1. **Linux**: Checks `euid == 0` -> inline masked `sudo -S` (or `doas`) password prompt -> passwordless `sudo -n` / `doas -n` -> desktop Polkit `pkexec` dialog. Entered `sudo` passwords are piped directly over `stdin` (never passed on argv) and cleared immediately after execution.
-2. **macOS**: Uses `ditto` atomic `.app` bundle replacement when `/Applications` is writable, escalating via native `osascript` administrator prompt only when required. Identifier-pinned bundle signing (`scripts/sign_macos_bundle.sh`) preserves Accessibility permissions across updates.
-3. **Windows**: Uses a detached PowerShell orchestrator that pre-renames `myl4uncher.exe` to `myl4uncher.exe.old`, runs NSIS `/S /D=<TargetDir>`, escalates via UAC (`-Verb RunAs`) only when `ProgramFiles` requires administrator rights, and rolls back `.exe.old` if canceled.
+1. **macOS Accessibility (Global Shortcuts)**: Required by macOS so `Alt+Space` and `Alt+Shift+C` can summon `myL4uncher` while another app is in front.
+2. **Administrator Prompt During App Updates**:
+   - If `myL4uncher` was installed into a system location—such as a `.deb` or `.rpm` package on Linux, `/opt/`, `/Applications/` on macOS, or `Program Files` on Windows—installing a new version requires administrator permission.
+   - On Linux, `myL4uncher` uses your desktop's standard authentication dialog (or prompts inline for your `sudo` password if no graphical prompt is available, discarding the password immediately after installation). On macOS and Windows, standard system authorization / UAC prompts are used.

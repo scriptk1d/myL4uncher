@@ -12,12 +12,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/nettopo"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Provider exposes the Local Network Information & Interactive 4-Column Topology Graph workbench.
@@ -81,24 +81,24 @@ type topoOffset struct {
 type netTopoSession struct {
 	ctx core.SessionContext
 
-	viewTab          *ui.Signal[int] // 0 = Topology Graph, 1 = Categorized NIC / Route / Port Tables
-	snapshotSig      *ui.Signal[*nettopo.HostTopologySnapshot]
-	loadingSig       *ui.Signal[bool]
-	autoPollSig      *ui.Signal[bool]
-	dirFilterSig     *ui.Signal[string] // "all" | "outbound" | "inbound" | "listening"
-	protoFilterSig   *ui.Signal[string] // "all" or protocol label
-	searchSig        *ui.Signal[string]
-	collapsedSig     *ui.Signal[map[string]bool]
-	tableSecFoldSig  *ui.Signal[map[string]bool]
-	focusNICSig      *ui.Signal[string]
-	focusPeerSig     *ui.Signal[string]
-	focusListenSig   *ui.Signal[bool]
-	zoomPctSig       *ui.Signal[int]
-	panXSig          *ui.Signal[float32]
-	panYSig          *ui.Signal[float32]
-	offsetsSig       *ui.Signal[map[string]topoOffset]
-	selectedIDSig    *ui.Signal[string]
-	revisionSig      *ui.Signal[int]
+	viewTab         *ui.Signal[int] // 0 = Topology Graph, 1 = Categorized NIC / Route / Port Tables
+	snapshotSig     *ui.Signal[*nettopo.HostTopologySnapshot]
+	loadingSig      *ui.Signal[bool]
+	autoPollSig     *ui.Signal[bool]
+	dirFilterSig    *ui.Signal[string] // "all" | "outbound" | "inbound" | "listening"
+	protoFilterSig  *ui.Signal[string] // "all" or protocol label
+	searchSig       *ui.Signal[string]
+	collapsedSig    *ui.Signal[map[string]bool]
+	tableSecFoldSig *ui.Signal[map[string]bool]
+	focusNICSig     *ui.Signal[string]
+	focusPeerSig    *ui.Signal[string]
+	focusListenSig  *ui.Signal[bool]
+	zoomPctSig      *ui.Signal[int]
+	panXSig         *ui.Signal[float32]
+	panYSig         *ui.Signal[float32]
+	offsetsSig      *ui.Signal[map[string]topoOffset]
+	selectedIDSig   *ui.Signal[string]
+	revisionSig     *ui.Signal[int]
 
 	mu                 sync.Mutex
 	uiCtx              *ui.Context
@@ -157,9 +157,11 @@ func newNetTopoSession(ctx core.SessionContext) *netTopoSession {
 	}
 }
 
-func (nt *netTopoSession) ManifestID() string   { return "nettopo" }
-func (nt *netTopoSession) FeatureCode() string  { return "nettopo.local" }
-func (nt *netTopoSession) Title() string        { return i18n.T("本地网络信息与拓扑图", "Local Network Topology") }
+func (nt *netTopoSession) ManifestID() string  { return "nettopo" }
+func (nt *netTopoSession) FeatureCode() string { return "nettopo.local" }
+func (nt *netTopoSession) Title() string {
+	return i18n.T("本地网络信息与拓扑图", "Local Network Topology")
+}
 func (nt *netTopoSession) Icon() *ui.SVG        { return uikit.IconNetwork }
 func (nt *netTopoSession) PreferredWidth() int  { return 1220 }
 func (nt *netTopoSession) PreferredHeight() int { return 700 }
@@ -1782,259 +1784,139 @@ func (nt *netTopoSession) renderDetailTables(snap nettopo.HostTopologySnapshot) 
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(12)).Children(func() {
-			// 1. Categorized Network Interface Tree (Physical / Bridge / Virtual)
-			ui.Text(fmt.Sprintf(i18n.T("本机网络接口分类树 (%d)", "Categorized Network Interface Tree (%d)"), len(snap.NICs))).
-				Style(uikit.SectionHeading)
+		// 1. Categorized Network Interface Tree (Physical / Bridge / Virtual)
+		ui.Text(fmt.Sprintf(i18n.T("本机网络接口分类树 (%d)", "Categorized Network Interface Tree (%d)"), len(snap.NICs))).
+			Style(uikit.SectionHeading)
 
-			nicGroups := []struct {
-				key   string
-				zh    string
-				en    string
-				color s.Color
-				items []nettopo.NICInfo
-			}{
-				{"nic_phys", "物理与主用网络接口 (Physical / Primary)", "Physical & Primary Interfaces", s.Hex("#10b981"), physNICs},
-				{"nic_bridge", "网桥与容器网络 (Bridge / Container)", "Bridge & Container Interfaces", s.Hex("#14b8a6"), bridgeNICs},
-				{"nic_virt", "虚拟隧道与回环接口 (Virtual / Tunnel / Loopback)", "Virtual, Tunnel & Loopback Interfaces", s.Hex("#94a3b8"), virtNICs},
+		nicGroups := []struct {
+			key   string
+			zh    string
+			en    string
+			color s.Color
+			items []nettopo.NICInfo
+		}{
+			{"nic_phys", "物理与主用网络接口 (Physical / Primary)", "Physical & Primary Interfaces", s.Hex("#10b981"), physNICs},
+			{"nic_bridge", "网桥与容器网络 (Bridge / Container)", "Bridge & Container Interfaces", s.Hex("#14b8a6"), bridgeNICs},
+			{"nic_virt", "虚拟隧道与回环接口 (Virtual / Tunnel / Loopback)", "Virtual, Tunnel & Loopback Interfaces", s.Hex("#94a3b8"), virtNICs},
+		}
+
+		for _, grp := range nicGroups {
+			if len(grp.items) == 0 {
+				continue
 			}
-
-			for _, grp := range nicGroups {
-				if len(grp.items) == 0 {
-					continue
+			gCopy := grp
+			isFolded := foldedMap[gCopy.key]
+			upCnt := 0
+			for _, it := range gCopy.items {
+				if it.State == "UP" {
+					upCnt++
 				}
-				gCopy := grp
-				isFolded := foldedMap[gCopy.key]
-				upCnt := 0
-				for _, it := range gCopy.items {
-					if it.State == "UP" {
-						upCnt++
+			}
+			ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(6)).Children(func() {
+				ui.Row().OnClick(func() {
+					nt.toggleTableSection(gCopy.key)
+				}).Style(
+					s.Direction(s.Horizontal),
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Gap(8),
+					s.Padding(2, 4),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				).Children(func() {
+					arrow := "▾"
+					if isFolded {
+						arrow = "▸"
 					}
-				}
-				ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(6)).Children(func() {
-					ui.Row().OnClick(func() {
-						nt.toggleTableSection(gCopy.key)
-					}).Style(
-						s.Direction(s.Horizontal),
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Gap(8),
-						s.Padding(2, 4),
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(s.Palette.SurfaceHover)),
-					).Children(func() {
-						arrow := "▾"
-						if isFolded {
-							arrow = "▸"
+					ui.Text(arrow).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(gCopy.color))
+					ui.Box().Style(s.Width(8), s.Height(8), s.Radius(0), s.Background(gCopy.color))
+					ui.Text(i18n.T(gCopy.zh, gCopy.en)).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
+					ui.Text(fmt.Sprintf("%d UP / %d", upCnt, len(gCopy.items))).
+						Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				})
+
+				if !isFolded {
+					for _, nic := range gCopy.items {
+						nicCopy := nic
+						ips := append(append([]string(nil), nicCopy.IPv4s...), nicCopy.IPv6s...)
+						ipText := strings.Join(ips, "  ·  ")
+						if ipText == "" {
+							ipText = "—"
 						}
-						ui.Text(arrow).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(gCopy.color))
-						ui.Box().Style(s.Width(8), s.Height(8), s.Radius(0), s.Background(gCopy.color))
-						ui.Text(i18n.T(gCopy.zh, gCopy.en)).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
-						ui.Text(fmt.Sprintf("%d UP / %d", upCnt, len(gCopy.items))).
-							Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-					})
-
-					if !isFolded {
-						for _, nic := range gCopy.items {
-							nicCopy := nic
-							ips := append(append([]string(nil), nicCopy.IPv4s...), nicCopy.IPv6s...)
-							ipText := strings.Join(ips, "  ·  ")
-							if ipText == "" {
-								ipText = "—"
-							}
-							stateCol := s.Palette.TextMuted
-							if nicCopy.State == "UP" {
-								stateCol = s.Hex("#10b981")
-							}
-							ui.Row().OnClick(func() {
-								nt.copyText(formatNICSummaryClipboard(nicCopy), i18n.T("已复制网卡完整信息: ", "Copied NIC summary: ")+nicCopy.Name)
-							}).Style(
-								s.Direction(s.Horizontal),
-								s.Width(s.Fill),
-								s.Padding(7, 10),
-								s.Gap(12),
-								s.Align(s.Center),
-								s.Background(s.Palette.Background),
-								s.BorderWidth(1, 1, 1, 3),
-								s.BorderColor(topoAccentColor(string(nicCopy.Type))),
-								s.Hover(s.Background(s.Palette.SurfaceHover)),
-								s.Cursor(s.CursorPointer),
-							).Children(func() {
-								ui.Column().Style(s.Width(148), s.NoShrink(true), s.Gap(2)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text(nicCopy.Name).Style(s.Font("monospace"), s.FontSize(12.5), s.FontWeight(s.Bold), s.SingleLine(true))
-										ui.Text(nicCopy.State).Style(s.Font("monospace"), s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(stateCol))
-									})
-									ui.Text(fmt.Sprintf("%s · MTU %d", strings.ToUpper(string(nicCopy.Type)), nicCopy.MTU)).
-										Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+						stateCol := s.Palette.TextMuted
+						if nicCopy.State == "UP" {
+							stateCol = s.Hex("#10b981")
+						}
+						ui.Row().OnClick(func() {
+							nt.copyText(formatNICSummaryClipboard(nicCopy), i18n.T("已复制网卡完整信息: ", "Copied NIC summary: ")+nicCopy.Name)
+						}).Style(
+							s.Direction(s.Horizontal),
+							s.Width(s.Fill),
+							s.Padding(7, 10),
+							s.Gap(12),
+							s.Align(s.Center),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1, 1, 1, 3),
+							s.BorderColor(topoAccentColor(string(nicCopy.Type))),
+							s.Hover(s.Background(s.Palette.SurfaceHover)),
+							s.Cursor(s.CursorPointer),
+						).Children(func() {
+							ui.Column().Style(s.Width(148), s.NoShrink(true), s.Gap(2)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text(nicCopy.Name).Style(s.Font("monospace"), s.FontSize(12.5), s.FontWeight(s.Bold), s.SingleLine(true))
+									ui.Text(nicCopy.State).Style(s.Font("monospace"), s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(stateCol))
 								})
-
-								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									ui.Text(ipText).Style(s.Font("monospace"), s.FontSize(11.5), s.SingleLine(true), s.Overflow(s.Clip))
-									ui.Text("MAC  " + firstOr(nicCopy.MAC, "—")).
-										Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-								})
-
-								ui.Column().Style(s.Align(s.End), s.NoShrink(true), s.Gap(2)).Children(func() {
-									ui.Text(fmt.Sprintf("RX %s  /  TX %s", formatBytesCompact(nicCopy.RxBytes), formatBytesCompact(nicCopy.TxBytes))).
-										Style(s.Font("monospace"), s.FontSize(11), s.SingleLine(true))
-									ui.Text(fmt.Sprintf("↓ %s/s  ·  ↑ %s/s", formatBytesCompact(uint64(nicCopy.RxRateBps)), formatBytesCompact(uint64(nicCopy.TxRateBps)))).
-										Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent), s.SingleLine(true))
-								})
+								ui.Text(fmt.Sprintf("%s · MTU %d", strings.ToUpper(string(nicCopy.Type)), nicCopy.MTU)).
+									Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 							})
-						}
-					}
-				})
-			}
 
-			// 2. Listening Ports Structured Grid
-			if dirFilter == "all" || dirFilter == "listening" {
-				ui.Text(fmt.Sprintf(i18n.T("本机监听端口 (%d)", "Listening Ports (%d)"), len(snap.Listeners))).Style(uikit.SectionHeading)
-				ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
-					ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
-						ui.Text("PROTO").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(58))
-						ui.Text(i18n.T("监听地址", "BIND:PORT")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(186))
-						ui.Text("L7").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(96))
-						ui.Text(i18n.T("暴露范围", "SCOPE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(92))
-						ui.Text("NIC").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(92))
-						ui.Text(i18n.T("所属进程 (PID)", "PROCESS")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
-					})
-					ui.Divider()
-					shown := 0
-					for _, ls := range snap.Listeners {
-						if protoFilter != "all" && !strings.EqualFold(ls.L7Proto, protoFilter) && !strings.EqualFold(ls.Proto, protoFilter) {
-							continue
-						}
-						if !matchFilter(ls.Proto, ls.BindIP, strconv.Itoa(ls.Port), ls.Process, ls.L7Proto, ls.NIC) {
-							continue
-						}
-						shown++
-						addr := fmt.Sprintf("%s:%d", ls.BindIP, ls.Port)
-						proc := firstOr(ls.Process, "system")
-						if ls.PID > 0 {
-							proc = fmt.Sprintf("%s (PID %d)", proc, ls.PID)
-						}
-						ui.Row().OnClick(func() {
-							nt.copyText(addr, i18n.T("已复制监听地址 ", "Copied listen address ")+addr)
-						}).Style(
-							s.Direction(s.Horizontal),
-							s.Width(s.Fill),
-							s.Padding(4, 6),
-							s.Gap(8),
-							s.Align(s.Center),
-							s.Hover(s.Background(s.Palette.SurfaceHover)),
-							s.Cursor(s.CursorPointer),
-						).Children(func() {
-							ui.Text(strings.ToUpper(ls.Proto)).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Hex("#f59e0b")), s.FontWeight(s.Semibold), s.Width(58))
-							ui.Text(addr).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(186), s.SingleLine(true), s.Overflow(s.Clip))
-							ui.Text(ls.L7Proto).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(96), s.SingleLine(true))
-							ui.Text(strings.ToUpper(string(ls.Exposure))).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(92))
-							ui.Text(ls.NIC).Style(s.Font("monospace"), s.FontSize(11), s.Width(92), s.SingleLine(true))
-							ui.Text(proc).Style(s.Font("monospace"), s.FontSize(11), s.Grow(1), s.SingleLine(true), s.Overflow(s.Clip))
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Text(ipText).Style(s.Font("monospace"), s.FontSize(11.5), s.SingleLine(true), s.Overflow(s.Clip))
+								ui.Text("MAC  "+firstOr(nicCopy.MAC, "—")).
+									Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							})
+
+							ui.Column().Style(s.Align(s.End), s.NoShrink(true), s.Gap(2)).Children(func() {
+								ui.Text(fmt.Sprintf("RX %s  /  TX %s", formatBytesCompact(nicCopy.RxBytes), formatBytesCompact(nicCopy.TxBytes))).
+									Style(s.Font("monospace"), s.FontSize(11), s.SingleLine(true))
+								ui.Text(fmt.Sprintf("↓ %s/s  ·  ↑ %s/s", formatBytesCompact(uint64(nicCopy.RxRateBps)), formatBytesCompact(uint64(nicCopy.TxRateBps)))).
+									Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent), s.SingleLine(true))
+							})
 						})
 					}
-					if shown == 0 {
-						ui.Text(i18n.TFunc("暂无匹配监听端口", "No matching listening ports")).
-							Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					}
-				})
-			}
+				}
+			})
+		}
 
-			// 3. Active Socket Connections Structured Grid
-			if dirFilter != "listening" {
-				ui.Text(fmt.Sprintf(i18n.T("活跃套接字连接 (%d)", "Active Socket Connections (%d)"), len(snap.Connections))).Style(uikit.SectionHeading)
-				ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
-					ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
-						ui.Text("DIR").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(54))
-						ui.Text("PROTO").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(54))
-						ui.Text(i18n.T("本地端点 -> 远端端点", "LOCAL -> REMOTE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(286))
-						ui.Text("L7").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(86))
-						ui.Text(i18n.T("网卡 / 网关", "NIC / GW")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(164))
-						ui.Text(i18n.T("进程 (PID)", "PROCESS")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
-					})
-					ui.Divider()
-					shown := 0
-					for _, c := range snap.Connections {
-						if dirFilter == "outbound" && c.Direction != nettopo.DirOutbound {
-							continue
-						}
-						if dirFilter == "inbound" && c.Direction != nettopo.DirInbound {
-							continue
-						}
-						if protoFilter != "all" && !strings.EqualFold(c.L7Proto, protoFilter) && !strings.EqualFold(c.Proto, protoFilter) {
-							continue
-						}
-						if !matchFilter(c.Proto, c.LocalIP, strconv.Itoa(c.LocalPort), c.RemoteIP, strconv.Itoa(c.RemotePort), c.Process, c.L7Proto, c.OutNIC, c.GatewayIP) {
-							continue
-						}
-						if shown >= 80 {
-							break
-						}
-						shown++
-						dirBadge := "OUT"
-						dirCol := s.Hex("#22d3ee")
-						if c.Direction == nettopo.DirInbound {
-							dirBadge = "IN"
-							dirCol = s.Hex("#a78bfa")
-						}
-						tuple := fmt.Sprintf("%s:%d -> %s:%d", c.LocalIP, c.LocalPort, c.RemoteIP, c.RemotePort)
-						hopInfo := c.OutNIC
-						if c.GatewayIP != "" {
-							hopInfo = fmt.Sprintf("%s · %s", c.OutNIC, c.GatewayIP)
-						}
-						proc := firstOr(c.Process, c.State)
-						if c.PID > 0 && c.Process != "" {
-							proc = fmt.Sprintf("%s (%d)", c.Process, c.PID)
-						}
-						ui.Row().OnClick(func() {
-							nt.copyText(tuple, i18n.T("已复制连接: ", "Copied socket: ")+tuple)
-						}).Style(
-							s.Direction(s.Horizontal),
-							s.Width(s.Fill),
-							s.Padding(4, 6),
-							s.Gap(8),
-							s.Align(s.Center),
-							s.Hover(s.Background(s.Palette.SurfaceHover)),
-							s.Cursor(s.CursorPointer),
-						).Children(func() {
-							ui.Text(dirBadge).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Bold), s.TextColor(dirCol), s.Width(54))
-							ui.Text(strings.ToUpper(c.Proto)).Style(s.Font("monospace"), s.FontSize(11), s.Width(54))
-							ui.Text(tuple).Style(s.Font("monospace"), s.FontSize(11), s.Width(286), s.SingleLine(true), s.Overflow(s.Clip))
-							ui.Text(c.L7Proto).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(86), s.SingleLine(true))
-							ui.Text(hopInfo).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(164), s.SingleLine(true), s.Overflow(s.Clip))
-							ui.Text(proc).Style(s.Font("monospace"), s.FontSize(11), s.Grow(1), s.SingleLine(true), s.Overflow(s.Clip))
-						})
-					}
-					if shown == 0 {
-						ui.Text(i18n.TFunc("暂无匹配活跃连接", "No matching active connections")).
-							Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					}
-				})
-			}
-
-			// 4. Kernel Routing Table & ARP Neighbors Structured Grid
-			ui.Text(fmt.Sprintf(i18n.T("内核路由表 (%d) 与 ARP 邻居缓存 (%d)", "Routing Table (%d) & ARP Neighbors (%d)"), len(snap.Routes), len(snap.Neighbors))).
-				Style(uikit.SectionHeading)
+		// 2. Listening Ports Structured Grid
+		if dirFilter == "all" || dirFilter == "listening" {
+			ui.Text(fmt.Sprintf(i18n.T("本机监听端口 (%d)", "Listening Ports (%d)"), len(snap.Listeners))).Style(uikit.SectionHeading)
 			ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
-					ui.Text(i18n.T("目标网段 (DST)", "DESTINATION")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(220))
-					ui.Text(i18n.T("下一跳网关", "GATEWAY")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(180))
-					ui.Text(i18n.T("出站接口", "INTERFACE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(120))
-					ui.Text("METRIC").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+					ui.Text("PROTO").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(58))
+					ui.Text(i18n.T("监听地址", "BIND:PORT")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(186))
+					ui.Text("L7").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(96))
+					ui.Text(i18n.T("暴露范围", "SCOPE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(92))
+					ui.Text("NIC").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(92))
+					ui.Text(i18n.T("所属进程 (PID)", "PROCESS")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
 				})
 				ui.Divider()
 				shown := 0
-				for _, rt := range snap.Routes {
-					if !matchFilter(rt.Dst, rt.Gateway, rt.Dev, rt.RawLine) {
+				for _, ls := range snap.Listeners {
+					if protoFilter != "all" && !strings.EqualFold(ls.L7Proto, protoFilter) && !strings.EqualFold(ls.Proto, protoFilter) {
 						continue
 					}
-					if shown >= 40 {
-						break
+					if !matchFilter(ls.Proto, ls.BindIP, strconv.Itoa(ls.Port), ls.Process, ls.L7Proto, ls.NIC) {
+						continue
 					}
 					shown++
-					gw := firstOr(rt.Gateway, "on-link")
-					lineCopy := strings.TrimSpace(firstOr(rt.RawLine, fmt.Sprintf("%s via %s dev %s", rt.Dst, gw, rt.Dev)))
+					addr := fmt.Sprintf("%s:%d", ls.BindIP, ls.Port)
+					proc := firstOr(ls.Process, "system")
+					if ls.PID > 0 {
+						proc = fmt.Sprintf("%s (PID %d)", proc, ls.PID)
+					}
 					ui.Row().OnClick(func() {
-						nt.copyText(lineCopy, i18n.T("已复制路由条目", "Copied route entry"))
+						nt.copyText(addr, i18n.T("已复制监听地址 ", "Copied listen address ")+addr)
 					}).Style(
 						s.Direction(s.Horizontal),
 						s.Width(s.Fill),
@@ -2044,40 +1926,69 @@ func (nt *netTopoSession) renderDetailTables(snap nettopo.HostTopologySnapshot) 
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
 						s.Cursor(s.CursorPointer),
 					).Children(func() {
-						ui.Text(rt.Dst).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(220), s.SingleLine(true), s.Overflow(s.Clip))
-						ui.Text(gw).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(180), s.SingleLine(true))
-						ui.Text(rt.Dev).Style(s.Font("monospace"), s.FontSize(11), s.Width(120), s.SingleLine(true))
-						ui.Text(strconv.Itoa(rt.Metric)).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+						ui.Text(strings.ToUpper(ls.Proto)).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Hex("#f59e0b")), s.FontWeight(s.Semibold), s.Width(58))
+						ui.Text(addr).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(186), s.SingleLine(true), s.Overflow(s.Clip))
+						ui.Text(ls.L7Proto).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(96), s.SingleLine(true))
+						ui.Text(strings.ToUpper(string(ls.Exposure))).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(92))
+						ui.Text(ls.NIC).Style(s.Font("monospace"), s.FontSize(11), s.Width(92), s.SingleLine(true))
+						ui.Text(proc).Style(s.Font("monospace"), s.FontSize(11), s.Grow(1), s.SingleLine(true), s.Overflow(s.Clip))
 					})
 				}
 				if shown == 0 {
-					ui.Text(i18n.TFunc("暂无匹配路由条目", "No matching routes")).
+					ui.Text(i18n.TFunc("暂无匹配监听端口", "No matching listening ports")).
 						Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				}
 			})
+		}
 
+		// 3. Active Socket Connections Structured Grid
+		if dirFilter != "listening" {
+			ui.Text(fmt.Sprintf(i18n.T("活跃套接字连接 (%d)", "Active Socket Connections (%d)"), len(snap.Connections))).Style(uikit.SectionHeading)
 			ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
-					ui.Text(i18n.T("邻居 IP (ARP)", "NEIGHBOR IP")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(220))
-					ui.Text(i18n.T("链路层地址 (MAC)", "LLADDR / MAC")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(180))
-					ui.Text(i18n.T("接口", "INTERFACE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(120))
-					ui.Text(i18n.T("状态", "STATE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+					ui.Text("DIR").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(54))
+					ui.Text("PROTO").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(54))
+					ui.Text(i18n.T("本地端点 -> 远端端点", "LOCAL -> REMOTE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(286))
+					ui.Text("L7").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(86))
+					ui.Text(i18n.T("网卡 / 网关", "NIC / GW")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(164))
+					ui.Text(i18n.T("进程 (PID)", "PROCESS")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
 				})
 				ui.Divider()
-				nbShown := 0
-				for _, nb := range snap.Neighbors {
-					if !matchFilter(nb.Dst, nb.LLAddr, nb.Dev, nb.State) {
+				shown := 0
+				for _, c := range snap.Connections {
+					if dirFilter == "outbound" && c.Direction != nettopo.DirOutbound {
 						continue
 					}
-					if nbShown >= 60 {
+					if dirFilter == "inbound" && c.Direction != nettopo.DirInbound {
+						continue
+					}
+					if protoFilter != "all" && !strings.EqualFold(c.L7Proto, protoFilter) && !strings.EqualFold(c.Proto, protoFilter) {
+						continue
+					}
+					if !matchFilter(c.Proto, c.LocalIP, strconv.Itoa(c.LocalPort), c.RemoteIP, strconv.Itoa(c.RemotePort), c.Process, c.L7Proto, c.OutNIC, c.GatewayIP) {
+						continue
+					}
+					if shown >= 80 {
 						break
 					}
-					nbShown++
-					mac := firstOr(nb.LLAddr, "—")
-					st := firstOr(nb.State, "—")
-					lineCopy := strings.TrimSpace(fmt.Sprintf("%s lladdr %s dev %s %s", nb.Dst, mac, nb.Dev, st))
+					shown++
+					dirBadge := "OUT"
+					dirCol := s.Hex("#22d3ee")
+					if c.Direction == nettopo.DirInbound {
+						dirBadge = "IN"
+						dirCol = s.Hex("#a78bfa")
+					}
+					tuple := fmt.Sprintf("%s:%d -> %s:%d", c.LocalIP, c.LocalPort, c.RemoteIP, c.RemotePort)
+					hopInfo := c.OutNIC
+					if c.GatewayIP != "" {
+						hopInfo = fmt.Sprintf("%s · %s", c.OutNIC, c.GatewayIP)
+					}
+					proc := firstOr(c.Process, c.State)
+					if c.PID > 0 && c.Process != "" {
+						proc = fmt.Sprintf("%s (%d)", c.Process, c.PID)
+					}
 					ui.Row().OnClick(func() {
-						nt.copyText(lineCopy, i18n.T("已复制 ARP 邻居条目", "Copied ARP neighbor entry"))
+						nt.copyText(tuple, i18n.T("已复制连接: ", "Copied socket: ")+tuple)
 					}).Style(
 						s.Direction(s.Horizontal),
 						s.Width(s.Fill),
@@ -2087,18 +1998,109 @@ func (nt *netTopoSession) renderDetailTables(snap nettopo.HostTopologySnapshot) 
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
 						s.Cursor(s.CursorPointer),
 					).Children(func() {
-						ui.Text(nb.Dst).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(220), s.SingleLine(true), s.Overflow(s.Clip))
-						ui.Text(mac).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(180), s.SingleLine(true))
-						ui.Text(nb.Dev).Style(s.Font("monospace"), s.FontSize(11), s.Width(120), s.SingleLine(true))
-						ui.Text(st).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+						ui.Text(dirBadge).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Bold), s.TextColor(dirCol), s.Width(54))
+						ui.Text(strings.ToUpper(c.Proto)).Style(s.Font("monospace"), s.FontSize(11), s.Width(54))
+						ui.Text(tuple).Style(s.Font("monospace"), s.FontSize(11), s.Width(286), s.SingleLine(true), s.Overflow(s.Clip))
+						ui.Text(c.L7Proto).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(86), s.SingleLine(true))
+						ui.Text(hopInfo).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(164), s.SingleLine(true), s.Overflow(s.Clip))
+						ui.Text(proc).Style(s.Font("monospace"), s.FontSize(11), s.Grow(1), s.SingleLine(true), s.Overflow(s.Clip))
 					})
 				}
-				if nbShown == 0 {
-					ui.Text(i18n.TFunc("暂无匹配 ARP 邻居条目", "No matching ARP neighbors")).
+				if shown == 0 {
+					ui.Text(i18n.TFunc("暂无匹配活跃连接", "No matching active connections")).
 						Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				}
 			})
+		}
+
+		// 4. Kernel Routing Table & ARP Neighbors Structured Grid
+		ui.Text(fmt.Sprintf(i18n.T("内核路由表 (%d) 与 ARP 邻居缓存 (%d)", "Routing Table (%d) & ARP Neighbors (%d)"), len(snap.Routes), len(snap.Neighbors))).
+			Style(uikit.SectionHeading)
+		ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
+				ui.Text(i18n.T("目标网段 (DST)", "DESTINATION")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(220))
+				ui.Text(i18n.T("下一跳网关", "GATEWAY")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(180))
+				ui.Text(i18n.T("出站接口", "INTERFACE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(120))
+				ui.Text("METRIC").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+			})
+			ui.Divider()
+			shown := 0
+			for _, rt := range snap.Routes {
+				if !matchFilter(rt.Dst, rt.Gateway, rt.Dev, rt.RawLine) {
+					continue
+				}
+				if shown >= 40 {
+					break
+				}
+				shown++
+				gw := firstOr(rt.Gateway, "on-link")
+				lineCopy := strings.TrimSpace(firstOr(rt.RawLine, fmt.Sprintf("%s via %s dev %s", rt.Dst, gw, rt.Dev)))
+				ui.Row().OnClick(func() {
+					nt.copyText(lineCopy, i18n.T("已复制路由条目", "Copied route entry"))
+				}).Style(
+					s.Direction(s.Horizontal),
+					s.Width(s.Fill),
+					s.Padding(4, 6),
+					s.Gap(8),
+					s.Align(s.Center),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+					s.Cursor(s.CursorPointer),
+				).Children(func() {
+					ui.Text(rt.Dst).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(220), s.SingleLine(true), s.Overflow(s.Clip))
+					ui.Text(gw).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(180), s.SingleLine(true))
+					ui.Text(rt.Dev).Style(s.Font("monospace"), s.FontSize(11), s.Width(120), s.SingleLine(true))
+					ui.Text(strconv.Itoa(rt.Metric)).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+				})
+			}
+			if shown == 0 {
+				ui.Text(i18n.TFunc("暂无匹配路由条目", "No matching routes")).
+					Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+			}
 		})
+
+		ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
+				ui.Text(i18n.T("邻居 IP (ARP)", "NEIGHBOR IP")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(220))
+				ui.Text(i18n.T("链路层地址 (MAC)", "LLADDR / MAC")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(180))
+				ui.Text(i18n.T("接口", "INTERFACE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(120))
+				ui.Text(i18n.T("状态", "STATE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+			})
+			ui.Divider()
+			nbShown := 0
+			for _, nb := range snap.Neighbors {
+				if !matchFilter(nb.Dst, nb.LLAddr, nb.Dev, nb.State) {
+					continue
+				}
+				if nbShown >= 60 {
+					break
+				}
+				nbShown++
+				mac := firstOr(nb.LLAddr, "—")
+				st := firstOr(nb.State, "—")
+				lineCopy := strings.TrimSpace(fmt.Sprintf("%s lladdr %s dev %s %s", nb.Dst, mac, nb.Dev, st))
+				ui.Row().OnClick(func() {
+					nt.copyText(lineCopy, i18n.T("已复制 ARP 邻居条目", "Copied ARP neighbor entry"))
+				}).Style(
+					s.Direction(s.Horizontal),
+					s.Width(s.Fill),
+					s.Padding(4, 6),
+					s.Gap(8),
+					s.Align(s.Center),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+					s.Cursor(s.CursorPointer),
+				).Children(func() {
+					ui.Text(nb.Dst).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(220), s.SingleLine(true), s.Overflow(s.Clip))
+					ui.Text(mac).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(180), s.SingleLine(true))
+					ui.Text(nb.Dev).Style(s.Font("monospace"), s.FontSize(11), s.Width(120), s.SingleLine(true))
+					ui.Text(st).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+				})
+			}
+			if nbShown == 0 {
+				ui.Text(i18n.TFunc("暂无匹配 ARP 邻居条目", "No matching ARP neighbors")).
+					Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+			}
+		})
+	})
 }
 
 func firstOr(vals ...string) string {

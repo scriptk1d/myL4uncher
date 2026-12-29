@@ -1,24 +1,24 @@
 # 常见问题 (FAQ)
 
-> **语言**: [English](../en/faq.md) | 简体中文 · [文档首页](./README.md)
+> **语言**: [English](../en/faq.md) | 简体中文 · [手册首页](./README.md)
 
-### `myL4uncher` 是否依赖 Electron、Chromium、Tauri 或系统 WebView？
+### 我的设置、便签和剪贴板历史存放在电脑哪里？
 
-完全不依赖。`myL4uncher` 基于 `mygo/ui` 与 `github.com/scriptk1d/nothing` 使用 100% 纯 Go（`CGO_ENABLED=0`）编写并直接调用操作系统原生 GPU 接口渲染，零 WebView 运行时依赖。
-
-### 配置文件、便签与剪贴板历史保存在哪里？
-
-所有本地数据默认存放在操作系统用户数据目录下（可在 **设置 -> 索引与关于** 中点击 **打开数据目录** 一键查看）：
-- **Linux**：`~/.config/myL4uncher/`（或 `$XDG_CONFIG_HOME/myL4uncher/`）
-- **macOS**：`~/Library/Application Support/myL4uncher/`
+所有数据默认都保存在你当前系统账号的本地配置文件夹中（随时可以在 **设置 -> 索引与关于** 中点击 **打开数据目录** 直接查看）：
 - **Windows**：`%APPDATA%\myL4uncher\`
+- **macOS**：`~/Library/Application Support/myL4uncher/`
+- **Linux**：`~/.config/myL4uncher/`
 
-其中 Markdown 随手记目录可在 **设置 -> 便签与 OSS 同步** 中自由迁移到任意自定义文件夹。
+如果你想把 Markdown 便签放在自己的网盘同步目录或指定文档夹里，可在 **设置 -> 便签与 OSS 同步** 中随时修改便签存储位置。
 
-### 编辑并保存外部创建的 KeePass `.kdbx` 会改变原有的 Argon2 迭代参数吗？
+### 用 `myL4uncher` 修改保存后的 `.kdbx` 密码库，还能在手机或其他 KeePass 软件里打开吗？
 
-不会。`pkg/keepass` 在打开密码库时会完整解析文件头参数（`SaveOptionsFromHeader`），保存时原样保留该库的 KDBX 版本（`3.1` / `4.0` / `4.1`）、加密算法（`AES-256` / `ChaCha20`）、KDF 类型（`Argon2id` / `Argon2d` / `AES-KDF`）、迭代次数/内存参数以及自定义元数据字典。
+完全可以。`myL4uncher` 读写标准的 `.kdbx`（`3.1` 与 `4.x`）文件格式，并在保存时保留密码库原有的加密参数与自定义扩展字段，可与手机端、桌面端其他 KeePass 客户端无缝混用。
 
-### Flatpak 版本如何更新？
+### 软件会自动把我的笔记或剪贴板上传到云端吗？
 
-在 Flatpak 沙盒（`io.github.scriptk1d.myl4uncher`）内，`/app` 只读运行时由 Flatpak 统一托管，应用内自替换会自动禁用并提示在宿主机终端执行 `flatpak update io.github.scriptk1d.myl4uncher`。
+不会。除非你自己前往 **设置 -> 便签与 OSS 同步** 填入你个人的云存储桶账号并主动开启同步开关，否则所有笔记、剪贴板记录和密码库都只留在你的本地硬盘上。
+
+### 通过 Flatpak 安装的版本如何升级？
+
+Flatpak 应用由系统软件商店或终端统一管理更新，在终端执行 `flatpak update io.github.scriptk1d.myl4uncher` 即可更新到最新版。

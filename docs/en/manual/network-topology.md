@@ -1,18 +1,22 @@
-# Multi-NIC HTTP File Share & Live Local Network Topology
+# LAN File Sharing & Local Network Viewer
 
-> **Language**: English | [简体中文](../../zh-CN/manual/network-topology.md) · [Docs Home](../README.md)
+> **Language**: English | [简体中文](../../zh-CN/manual/network-topology.md) · [Manual Home](../README.md)
 
-## HTTP Local File Share (`fileshare.http`)
+## HTTP Local File Share (`share`)
 
-Powered by `pkg/httpfileshare` and `pkg/sysfallback`:
-- **Multi-NIC Binding & Instant LAN URLs**: Bind to `0.0.0.0` (enumerating all active LAN/VPN IPv4 addresses) or a specific interface and port with automatic port-fallback option.
-- **Browser & CLI Dual Workflow**:
-  - **Web UI**: Responsive dark directory browser with breadcrumb navigation, live filename search, `mkdir`, multi-file drag-and-drop uploads with progress bar, and streaming `.zip` folder downloads.
-  - **CLI Commands**: Generates ready-to-copy, shell-quoted `curl` and `wget` commands supporting HTTP `Range` resume and `PUT` uploads.
-- **Hardened Access Controls**: Optional PIN protection (constant-time HMAC-SHA256 cookie + HTTP Basic Auth + per-IP brute-force rate limiting with bounded map pruning), read-only vs upload toggle, upload size limit, and strict `ConfineLocalPathWithSymlinkCheck` traversal protection.
+Type `share` to turn any folder on your computer into a temporary web file server for colleagues, phones, or virtual machines on the same network:
 
-## Local Network Topology (`nettopo.local`)
+1. **Pick a Folder & Network Address**: Choose the directory to share, bind to **All Interfaces (`0.0.0.0`)** (which lists clickable LAN URLs for every active Wi-Fi/Ethernet/VPN adapter) or **Localhost**, and choose a port.
+2. **Set Permissions & PIN**:
+   - Keep **Read-Only** mode for safe downloads, or switch on **Allow Uploads** so visitors can drag-and-drop files or create folders from their browser.
+   - Set an optional **Access PIN** so anyone opening the link must enter your passcode first, and configure a maximum upload size limit.
+3. **Share via Browser or Command Line**:
+   - Visitors opening the URL in any phone or desktop browser can browse folders, search filenames, upload multiple files with a live progress bar, or download an entire folder as a `.zip`.
+   - Prefer the terminal? Copy ready-made `curl` and `wget` download/upload commands directly from the panel, and monitor live access logs in real time.
 
-Powered by `pkg/nettopo` across Linux, macOS, and Windows without requiring root privileges:
-- **Interactive Proportional Topology Graph**: Visualizes the local host, physical/virtual NICs (`WAN`, `LAN`, `WireGuard`, `Bridge`, `Tunnel`, `Loopback`) with live RX/TX throughput rates, route gateways, listening ports (with exposure scope badges), and active inbound/outbound remote peers.
-- **Scroll-Preserving Live Tables**: Switch to the **Detail Tables** view (or inspect nodes side-by-side) across five live-refreshing tables—**Network Interfaces**, **Listening Ports**, **Active Connections**, **Routing Table**, and **ARP / Neighbor Cache**—with `ScrollView` position preserved across 3-second auto-refresh ticks.
+## Local Network Viewer (`topo`)
+
+Type `topo` to see how your computer is connected and which apps are using the network—no administrator privileges required:
+
+- **Visual Connection Map**: Displays an auto-fitted diagram linking your machine's network adapters (Wi-Fi, Ethernet, VPN/WireGuard, bridges, loopback) with live upload/download speeds, default gateways, listening local ports, and active outbound/inbound connections. Click any node to inspect its details.
+- **Live Detail Tables**: Switch to the table view to inspect five live-updating sections—**Network Interfaces**, **Listening Ports**, **Active Connections** (with process names and PIDs), **Routing Table**, and **ARP / Neighbor Cache**. Pause or resume the 3-second auto-refresh anytime without losing your scroll position.

@@ -16,9 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/transfer"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/appicon"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/apps"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/calc"
@@ -31,12 +28,13 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/builtin/nettopo"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
-	"github.com/scriptk1d/myL4uncher/internal/platformfx"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	launcherui "github.com/scriptk1d/myL4uncher/internal/ui"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 var (
@@ -55,15 +53,17 @@ type Application struct {
 	registry  *core.Registry
 	appsProv  *apps.Provider
 
-	panelWin          *mygo.Window
+	panelWin          *desktop.Window
+	panelPres         *desktop.PanelPresenter
 	panelCtrl         *launcherui.PanelController
-	superWin          *mygo.Window
+	superWin          *desktop.Window
+	superPres         *desktop.PanelPresenter
 	superCtrl         *launcherui.SuperPanelController
-	settingsWin       *mygo.Window
+	settingsWin       *desktop.Window
 	settingsCtrl      *launcherui.SettingsController
-	detachedWins      []*mygo.Window
-	tray              *mygo.Tray
-	trayMenu          *mygo.Menu
+	detachedWins      []*desktop.Window
+	tray              *desktop.Tray
+	trayMenu          *desktop.Menu
 	lastTraySignature string
 	lastLang          string
 	lastZoomPct       int
@@ -80,6 +80,7 @@ type Application struct {
 	previewActiveSig *ui.Signal[bool]
 
 	isPositioningMain   atomic.Bool
+	mainPosGuardSeq     atomic.Uint64
 	dragGuardUntilNS    atomic.Int64
 	dragFocusSeq        atomic.Uint64
 	waylandDragProbeSeq atomic.Uint64
@@ -108,13 +109,12 @@ type Application struct {
 	ignoreClipUntil time.Time
 }
 
-// New initializes the launcher stores, upstream `nothing` theme/zoom signals, and built-in tool registry.
+// New initializes the launcher stores, theme/zoom signals, and built-in tool registry.
 func New() *Application {
 	dataDir := resolveDataDir()
 	cfgStore := store.NewConfigStore(filepath.Join(dataDir, "config.json"))
 	cfg := cfgStore.Get()
 
-	// Sync reactive global appearance, `nothing` OKLab theme, and language signals before any view mounts.
 	i18n.Set(cfg.Language)
 	uikit.ThemeModeSignal.Set(cfg.ThemeMode)
 	uikit.ThemeSchemeSignal.Set(cfg.ThemeScheme)
@@ -171,7 +171,7 @@ func New() *Application {
 	return a
 }
 
-// ApplyEarlyTheme configures MyGo's ThemeSource prior to App.Run.
+// ApplyEarlyTheme configures the desktop ThemeSource prior to App.Run.
 func (a *Application) ApplyEarlyTheme() {
 	applyThemeMode(a.cfgStore.Get().ThemeMode)
 }
@@ -183,11 +183,8 @@ func (a *Application) HandleStartupArgs(args []string) {
 		case "--show":
 			a.ShowMain()
 			return
-		case "--hide", "--silent":
-			a.setPreviewActive(false)
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-				a.panelWin.Hide()
-			}
+		case "--hide", "--silent", "--autostart":
+			a.hideMainPanel()
 			return
 		case "--super":
 			a.ToggleSuperPanel()
@@ -215,10 +212,7 @@ func (a *Application) HandleCommandArgs(args []string) {
 			a.ShowMain()
 			return
 		case "--hide":
-			a.setPreviewActive(false)
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-				a.panelWin.Hide()
-			}
+			a.hideMainPanel()
 			return
 		case "--super":
 			a.ToggleSuperPanel()
@@ -236,15 +230,15 @@ func (a *Application) HandleCommandArgs(args []string) {
 	a.ToggleMain()
 }
 
-// Ready is invoked inside mygo.App.WhenReady on the main thread.
+// Ready is invoked inside desktop.App.WhenReady on the main thread.
 func (a *Application) Ready() {
 	appicon.BootstrapAppIcon()
 	cfg := a.cfgStore.Get()
 
-	uikit.SystemDarkSignal.Set(mygo.Theme.IsDark())
+	uikit.SystemDarkSignal.Set(desktop.Theme.IsDark())
 	uikit.SyncThemeManager()
-	mygo.Theme.OnUpdated(func() {
-		isDark := mygo.Theme.IsDark()
+	desktop.Theme.OnUpdated(func() {
+		isDark := desktop.Theme.IsDark()
 		a.broadcastUIUpdate(func() {
 			uikit.SystemDarkSignal.Set(isDark)
 			uikit.SyncThemeManager()
@@ -252,12 +246,7 @@ func (a *Application) Ready() {
 	})
 
 	a.panelCtrl = launcherui.NewPanelController(a.registry, launcherui.PanelCallbacks{
-		OnHide: func() {
-			a.setPreviewActive(false)
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-				a.panelWin.Hide()
-			}
-		},
+		OnHide: a.hideMainPanel,
 		OnDragArm: func() {
 			a.dragGuardUntilNS.Store(time.Now().Add(1200 * time.Millisecond).UnixNano())
 			if a.fixedPanelCanvas {
@@ -290,38 +279,47 @@ func (a *Application) Ready() {
 		},
 	})
 
-	a.fixedPanelCanvas = platformfx.UseFixedPanelCanvas()
+	a.fixedPanelCanvas = desktop.UseFixedPanelCanvas()
 	a.panelCtrl.FixedCanvas = a.fixedPanelCanvas
-	initPanelW, initPanelH := a.scaledPanelSize(launcherui.PanelCompactHeight)
+
+	initX, initY, initVisW, initVisH := a.computeMainPanelTargetBounds(launcherui.PanelCompactHeight)
+	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = initX, initY, true
+
+	initPanelW, initPanelH := initVisW, initVisH
 	if a.fixedPanelCanvas {
 		initPanelW, initPanelH = a.scaledPanelSize(launcherui.PanelCanvasHeight)
 	}
 
-	// Official MyGo launcher panel setup (`examples/launcher/main.go`), with 0px sharp corners
-	// and a 100% solid opaque card surface. On Wayland (`fixedPanelCanvas`), only the outer
-	// unexpanded canvas region below `VisibleHeight` is transparent + input-clipped so KWin
-	// never recenters the input bar vertically on resize.
-	a.panelWin = mygo.NewWindow(mygo.WindowOptions{
-		Title:         "myL4uncher",
-		Panel:         true,
-		Hidden:        true,
-		Frameless:     true,
-		Transparent:   a.fixedPanelCanvas,
-		DisableShadow: true,
-		CornerRadius:  0,
-		Width:         initPanelW,
-		Height:        initPanelH,
-		DisableResize: true,
-		Page:          components.BuildWindowPageOptions(false),
-		Content:       ui.View(a.panelCtrl.View),
+	a.panelWin = desktop.NewPanelWindow(desktop.PanelWindowOptions{
+		InitialX: initX,
+		InitialY: initY,
+		WindowOptions: desktop.WindowOptions{
+			Title:         "myL4uncher",
+			Hidden:        true,
+			Frameless:     true,
+			Transparent:   a.fixedPanelCanvas,
+			DisableShadow: true,
+			CornerRadius:  0,
+			Width:         initPanelW,
+			Height:        initPanelH,
+			DisableResize: true,
+			Page:          components.BuildWindowPageOptions(false),
+			Content:       ui.View(a.panelCtrl.View),
+		},
 	})
+	a.panelPres = desktop.NewPanelPresenter(a.panelWin, "myL4uncher", func(cloaked bool) {
+		if a.panelCtrl != nil && a.panelCtrl.Cloaked != nil {
+			a.panelCtrl.Cloaked.Set(cloaked)
+		}
+	})
+	a.panelPres.SyncRule(initX, initY, true)
+
 	appicon.ApplyWindowIcon(a.panelWin)
 	a.syncMainPanelGeometry(launcherui.PanelCompactHeight)
-	a.panelWin.OnClose(func(e *mygo.CloseEvent) {
+	a.panelWin.OnClose(func(e *desktop.CloseEvent) {
 		if !e.Quitting {
 			e.PreventDefault()
-			a.setPreviewActive(false)
-			a.panelWin.Hide()
+			a.hideMainPanel()
 		}
 	})
 	a.panelWin.OnFocus(func() {
@@ -352,8 +350,7 @@ func (a *Application) Ready() {
 				}
 				if a.cfgStore.Get().HideOnBlur && !a.panelCtrl.Pinned.Peek() {
 					a.lastBlurHideAtNS.Store(time.Now().UnixNano())
-					a.setPreviewActive(false)
-					a.panelWin.Hide()
+					a.hideMainPanel()
 				}
 			})
 		})
@@ -380,30 +377,24 @@ func (a *Application) Ready() {
 		x, y := a.panelWin.Position()
 		a.recordDraggedPanelCoords(x, y)
 	})
-	a.panelWin.OnFileDrop(func(e *mygo.FileDropEvent) {
+	a.panelWin.OnFileDrop(func(e *desktop.FileDropEvent) {
 		if len(e.Paths) > 0 && a.panelWin != nil && !a.panelWin.IsDestroyed() {
 			paths := slices.Clone(e.Paths)
-			a.panelWin.Show()
-			a.panelWin.Focus()
-			a.enforceMappedPanelPosition()
-			a.panelWin.Update(func() {
+			if a.panelCtrl != nil {
 				a.panelCtrl.AttachFiles(paths)
-			})
+			}
+			a.presentMainPanel(true)
 		}
 	})
 
 	a.superCtrl = launcherui.NewSuperPanelController(
 		a.registry,
-		func() {
-			if a.superWin != nil && !a.superWin.IsDestroyed() {
-				a.superWin.Hide()
-			}
-		},
+		a.hideSuperPanel,
 		func() core.HostContext {
 			return core.HostContext{
 				CopyText:     a.safeCopyText,
 				Toast:        func(string) {},
-				HideLauncher: func() { a.superWin.Hide() },
+				HideLauncher: a.hideSuperPanel,
 				OpenSettings: a.OpenSettings,
 				OpenFeature: func(featureCode string, payload core.Payload) {
 					a.ShowMainWithFeature(featureCode, payload)
@@ -423,38 +414,48 @@ func (a *Application) Ready() {
 			a.ShowMainWithFeature(featureCode, payload)
 		},
 	)
+	a.superCtrl.FixedCanvas = a.fixedPanelCanvas
 
-	a.superWin = mygo.NewWindow(mygo.WindowOptions{
-		Title:         "myL4uncher Super Panel",
-		Panel:         true,
-		Hidden:        true,
-		Frameless:     true,
-		Transparent:   false,
-		DisableShadow: true,
-		CornerRadius:  0,
-		Width:         a.scaleDIP(launcherui.SuperPanelWidth),
-		Height:        a.scaleDIP(launcherui.SuperPanelHeight),
-		DisableResize: true,
-		Page:          components.BuildWindowPageOptions(false),
-		Content:       ui.View(a.superCtrl.View),
+	spW, spH := a.scaledSuperPanelSize()
+	a.superWin = desktop.NewPanelWindow(desktop.PanelWindowOptions{
+		InitialX: initX,
+		InitialY: initY,
+		WindowOptions: desktop.WindowOptions{
+			Title:         "myL4uncher Super Panel",
+			Hidden:        true,
+			Frameless:     true,
+			Transparent:   a.fixedPanelCanvas,
+			DisableShadow: true,
+			CornerRadius:  0,
+			Width:         spW,
+			Height:        spH,
+			DisableResize: true,
+			Page:          components.BuildWindowPageOptions(false),
+			Content:       ui.View(a.superCtrl.View),
+		},
 	})
+	a.superPres = desktop.NewPanelPresenter(a.superWin, "myL4uncher Super Panel", func(cloaked bool) {
+		if a.superCtrl != nil && a.superCtrl.Cloaked != nil {
+			a.superCtrl.Cloaked.Set(cloaked)
+		}
+	})
+
 	appicon.ApplyWindowIcon(a.superWin)
-	a.superWin.OnClose(func(e *mygo.CloseEvent) {
+	a.superWin.OnClose(func(e *desktop.CloseEvent) {
 		if !e.Quitting {
 			e.PreventDefault()
-			a.superWin.Hide()
+			a.hideSuperPanel()
 		}
 	})
 	a.superWin.OnBlur(func() {
-		if a.superWin != nil && !a.superWin.IsDestroyed() {
-			a.superWin.Hide()
-		}
+		a.hideSuperPanel()
 	})
 
 	a.cfgStore.OnChange(func(updated store.Config) {
 		a.applyVisualSettings(updated)
 	})
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+	desktop.App.OnWillQuit(func(*desktop.QuitEvent) {
+		desktop.CleanupWaylandPlacement()
 		_ = a.cfgStore.Flush()
 		a.frecency.Flush()
 		a.clipStore.Flush()
@@ -468,10 +469,48 @@ func (a *Application) Ready() {
 
 	log.Printf("myL4uncher ready in background (summon: %s, super panel: %s)", a.activeMainKey, a.activeSuperKey)
 
-	hasHideArg := slices.Contains(os.Args[1:], "--hide") || slices.Contains(os.Args[1:], "--silent")
-	if !cfg.SilentStartup && !mygo.App.WasOpenedAtLogin() && !hasHideArg {
+	hasExplicitStartupArg := slices.ContainsFunc(os.Args[1:], func(arg string) bool {
+		switch arg {
+		case "--hide", "--silent", "--autostart", "--show", "--super", "--settings", "--feature":
+			return true
+		default:
+			return false
+		}
+	})
+	if !cfg.SilentStartup && !desktop.App.WasOpenedAtLogin() && !hasExplicitStartupArg {
 		a.ShowMain()
 	}
+}
+
+func (a *Application) hideMainPanel() {
+	a.setPreviewActive(false)
+	if a.panelPres != nil {
+		a.panelPres.Hide()
+		return
+	}
+	if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+		a.panelWin.Hide()
+	}
+}
+
+func (a *Application) hideSuperPanel() {
+	if a.superPres != nil {
+		a.superPres.Hide()
+		return
+	}
+	if a.superWin != nil && !a.superWin.IsDestroyed() {
+		a.superWin.Hide()
+	}
+}
+
+func (a *Application) armMainPositionGuard() {
+	seq := a.mainPosGuardSeq.Add(1)
+	a.isPositioningMain.Store(true)
+	time.AfterFunc(95*time.Millisecond, func() {
+		if a.mainPosGuardSeq.Load() == seq {
+			a.isPositioningMain.Store(false)
+		}
+	})
 }
 
 func (a *Application) isSettingsPreviewHoldActive() bool {
@@ -493,6 +532,9 @@ func (a *Application) setPreviewActive(active bool) {
 
 func (a *Application) recordDraggedPanelCoords(x, y int) {
 	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = x, y, true
+	if a.panelPres != nil {
+		a.panelPres.SyncRule(x, y, true)
+	}
 	cur := a.cfgStore.Get()
 	if cur.HasCustomPanelPos && cur.PanelPositionMode == store.PositionCustom && cur.PanelCustomX == x && cur.PanelCustomY == y {
 		return
@@ -513,7 +555,7 @@ func (a *Application) recordDraggedPanelCoords(x, y int) {
 }
 
 // scheduleWaylandDragReadback polls the Wayland compositor for the window's final position
-// after an interactive gdkToplevelBeginMove drag (where Wayland emits no client configure-pos event).
+// after an interactive drag where Wayland emits no client configure-pos event.
 func (a *Application) scheduleWaylandDragReadback() {
 	seq := a.waylandDragProbeSeq.Add(1)
 	go func() {
@@ -527,7 +569,7 @@ func (a *Application) scheduleWaylandDragReadback() {
 			if a.waylandDragProbeSeq.Load() != seq || a.panelWin == nil || a.panelWin.IsDestroyed() {
 				return
 			}
-			wx, wy, ok := platformfx.QueryWaylandWindowPos("myL4uncher")
+			wx, wy, ok := desktop.QueryWaylandWindowPos("myL4uncher")
 			if !ok {
 				continue
 			}
@@ -543,11 +585,11 @@ func (a *Application) scheduleWaylandDragReadback() {
 	}()
 }
 
-func (a *Application) cursorScreenPoint() mygo.Point {
-	pt := mygo.Screen.CursorScreenPoint()
+func (a *Application) cursorScreenPoint() desktop.Point {
+	pt := desktop.Screen.CursorScreenPoint()
 	if a.fixedPanelCanvas && pt.X == 0 && pt.Y == 0 {
-		if wx, wy, ok := platformfx.QueryWaylandCursorPos(); ok {
-			return mygo.Point{X: wx, Y: wy}
+		if wx, wy, ok := desktop.QueryWaylandCursorPos(); ok {
+			return desktop.Point{X: wx, Y: wy}
 		}
 	}
 	return pt
@@ -563,7 +605,7 @@ func (a *Application) scaleDIP(logical int) int {
 
 func (a *Application) clampToWorkArea(w, h int) (int, int) {
 	cursor := a.cursorScreenPoint()
-	area := mygo.Screen.DisplayNearestPoint(cursor).WorkArea
+	area := desktop.Screen.DisplayNearestPoint(cursor).WorkArea
 	if area.Width > 32 && w > area.Width-24 {
 		w = area.Width - 24
 	}
@@ -586,7 +628,7 @@ func (a *Application) scaledSuperPanelSize() (int, int) {
 
 // broadcastUIUpdate posts fn once to the main UI thread via an active window context.
 func (a *Application) broadcastUIUpdate(fn func()) {
-	var wins []*mygo.Window
+	var wins []*desktop.Window
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
 		wins = append(wins, a.settingsWin)
 	}
@@ -699,8 +741,7 @@ func (a *Application) ToggleMain() {
 			return
 		}
 		a.lastBlurHideAtNS.Store(0)
-		a.setPreviewActive(false)
-		a.panelWin.Hide()
+		a.hideMainPanel()
 		return
 	}
 	if blurNS := a.lastBlurHideAtNS.Swap(0); blurNS > 0 && time.Since(time.Unix(0, blurNS)) < 90*time.Millisecond {
@@ -709,16 +750,47 @@ func (a *Application) ToggleMain() {
 	a.ShowMain()
 }
 
-// ShowMain positions the Main Floating Panel according to user settings and focuses its input.
-// Note: Window.Show and Window.Focus MUST execute synchronously on the calling main thread
-// (before returning from GlobalShortcut's callback) so Wayland's XDG activation token is preserved.
+// presentMainPanel synchronizes input region, target coordinates, and zero-flash panel presentation.
+func (a *Application) presentMainPanel(focus bool) {
+	if a.panelWin == nil || a.panelWin.IsDestroyed() || a.panelPres == nil {
+		return
+	}
+	logicalH := max(launcherui.PanelCompactHeight, a.lastPanelLogicalH)
+	a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
+	a.syncMainPanelGeometry(logicalH)
+	tx, ty, visW, visH := a.computeMainPanelTargetBounds(logicalH)
+	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = tx, ty, true
+	a.armMainPositionGuard()
+	a.panelPres.Present(desktop.PanelPresentOptions{
+		X:         tx,
+		Y:         ty,
+		Width:     visW,
+		Height:    visH,
+		Focus:     focus,
+		KeepAbove: true,
+		OnReady: func() {
+			if focus && a.panelCtrl != nil {
+				a.panelCtrl.FocusInput()
+			}
+		},
+	})
+	if focus {
+		a.panelWin.Update(func() {
+			if a.panelCtrl != nil {
+				a.panelCtrl.FocusInput()
+			}
+		})
+	}
+}
+
+// ShowMain positions the Main Floating Panel directly at the user's configured coordinates and focuses its input.
 func (a *Application) ShowMain() {
 	if a.panelWin == nil || a.panelWin.IsDestroyed() {
 		return
 	}
 	a.setPreviewActive(false)
 	if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
-		a.superWin.Hide()
+		a.hideSuperPanel()
 	}
 
 	var recent core.Payload
@@ -734,26 +806,16 @@ func (a *Application) ShowMain() {
 		a.clipMu.RUnlock()
 	}
 
-	// Reset cached input-region dimensions so SetInputRegion re-applies cleanly after unmapping.
-	a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
-	a.syncMainPanelGeometry(max(launcherui.PanelCompactHeight, a.lastPanelLogicalH))
-	a.positionMainPanel()
-	a.panelWin.Show()
-	a.panelWin.Focus()
-	a.enforceMappedPanelPosition()
-
-	a.panelWin.Update(func() {
-		if a.panelCtrl != nil {
-			a.panelCtrl.PrepareSummon(recent)
-			a.panelCtrl.FocusInput()
-		}
-	})
+	if a.panelCtrl != nil {
+		a.panelCtrl.PrepareSummon(recent)
+	}
+	a.presentMainPanel(true)
 }
 
 // ShowMainWithFeature opens featureCode in a standalone window when ModeWindow, or mounts it inline in the Main Panel.
 func (a *Application) ShowMainWithFeature(featureCode string, payload core.Payload) {
 	if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
-		a.superWin.Hide()
+		a.hideSuperPanel()
 	}
 	if featureCode == "settings.open" {
 		a.OpenSettings()
@@ -770,16 +832,10 @@ func (a *Application) ShowMainWithFeature(featureCode string, payload core.Paylo
 	if featureCode == "clipboard.history" {
 		a.syncPendingClipboard()
 	}
-	a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
-	a.positionMainPanel()
-	a.panelWin.Show()
-	a.panelWin.Focus()
-	a.enforceMappedPanelPosition()
-	a.panelWin.Update(func() {
-		if a.panelCtrl != nil && a.panelCtrl.MountFeature(featureCode, payload) {
-			a.panelCtrl.FocusInput()
-		}
-	})
+	if a.panelCtrl != nil {
+		a.panelCtrl.MountFeature(featureCode, payload)
+	}
+	a.presentMainPanel(true)
 }
 
 // previewOrRepositionFromSettings shows or updates the Main Floating Panel live on screen via ShowInactive
@@ -789,21 +845,15 @@ func (a *Application) previewOrRepositionFromSettings(toggleButton bool) {
 		return
 	}
 	if toggleButton && a.panelWin.IsVisible() && a.previewPanelActive.Load() {
-		a.setPreviewActive(false)
-		a.panelWin.Hide()
+		a.hideMainPanel()
 		return
 	}
 	a.setPreviewActive(true)
-	wasVisible := a.panelWin.IsVisible()
-	if !wasVisible {
-		a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
-		a.syncMainPanelGeometry(max(launcherui.PanelCompactHeight, a.lastPanelLogicalH))
+	if a.panelWin.IsVisible() {
+		a.positionMainPanel()
+		return
 	}
-	a.positionMainPanel()
-	if !wasVisible {
-		a.panelWin.ShowInactive()
-		a.enforceMappedPanelPosition()
-	}
+	a.presentMainPanel(false)
 }
 
 func (a *Application) dismissSettingsPreview() {
@@ -817,37 +867,9 @@ func (a *Application) dismissSettingsPreview() {
 	}
 	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && !a.panelWin.IsFocused() {
 		if a.cfgStore.Get().HideOnBlur && (a.panelCtrl == nil || !a.panelCtrl.Pinned.Peek()) {
-			a.panelWin.Hide()
+			a.hideMainPanel()
 		}
 	}
-}
-
-// enforceMappedPanelPosition re-applies the target panel coordinates after Show/ShowInactive maps the surface.
-// On X11, window managers can ignore XMoveWindow sent while a previously hidden window is in WithdrawnState;
-// on Wayland without gtk4-layer-shell, MoveWaylandWindow requires a mapped compositor surface.
-func (a *Application) enforceMappedPanelPosition() {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	tx, ty := a.panelTopX, a.panelTopY
-	if a.fixedPanelCanvas {
-		platformfx.MoveWaylandWindow("myL4uncher", tx, ty)
-		pw := a.panelWin
-		time.AfterFunc(45*time.Millisecond, func() {
-			pw.Update(func() {
-				if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
-					platformfx.MoveWaylandWindow("myL4uncher", a.panelTopX, a.panelTopY)
-				}
-			})
-		})
-		return
-	}
-	a.positionMainPanel()
-	a.panelWin.Update(func() {
-		if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
-			a.positionMainPanel()
-		}
-	})
 }
 
 func (a *Application) syncMainPanelGeometry(heightDIP int) {
@@ -863,7 +885,7 @@ func (a *Application) syncMainPanelGeometry(heightDIP int) {
 			return
 		}
 		a.lastPanelRegionW, a.lastPanelRegionH = targetW, targetH
-		a.panelWin.SetInputRegion([]mygo.Rectangle{{X: 0, Y: 0, Width: targetW, Height: targetH}})
+		a.panelWin.SetInputRegion([]desktop.Rectangle{{X: 0, Y: 0, Width: targetW, Height: targetH}})
 		return
 	}
 	b := a.panelWin.Bounds()
@@ -872,36 +894,29 @@ func (a *Application) syncMainPanelGeometry(heightDIP int) {
 		topX, topY = a.panelTopX, a.panelTopY
 	}
 	if b.Width != targetW || b.Height != targetH || b.X != topX || b.Y != topY {
-		a.isPositioningMain.Store(true)
-		a.panelWin.SetBounds(mygo.Rectangle{X: topX, Y: topY, Width: targetW, Height: targetH})
-		time.AfterFunc(80*time.Millisecond, func() {
-			a.isPositioningMain.Store(false)
-		})
+		a.armMainPositionGuard()
+		a.panelWin.SetBounds(desktop.Rectangle{X: topX, Y: topY, Width: targetW, Height: targetH})
 	}
 }
 
-func (a *Application) positionMainPanel() {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
+func (a *Application) computeMainPanelTargetBounds(logicalH int) (x, y, visW, visH int) {
 	cfg := a.cfgStore.Get()
 	cursor := a.cursorScreenPoint()
-	d := mygo.Screen.DisplayNearestPoint(cursor)
+	d := desktop.Screen.DisplayNearestPoint(cursor)
 	area := d.WorkArea
-	visW, visH := a.scaledPanelSize(max(launcherui.PanelCompactHeight, a.lastPanelLogicalH))
+	visW, visH = a.scaledPanelSize(max(launcherui.PanelCompactHeight, logicalH))
 
-	var x, y int
 	switch {
 	case cfg.PanelPositionMode == store.PositionCustom:
 		if cfg.HasCustomPanelPos || cfg.PanelCustomX != 0 || cfg.PanelCustomY != 0 {
-			dCustom := mygo.Screen.DisplayNearestPoint(mygo.Point{X: cfg.PanelCustomX, Y: cfg.PanelCustomY})
+			dCustom := desktop.Screen.DisplayNearestPoint(desktop.Point{X: cfg.PanelCustomX, Y: cfg.PanelCustomY})
 			if dCustom.WorkArea.Width > 0 {
 				area = dCustom.WorkArea
 			}
 			x = cfg.PanelCustomX
 			y = cfg.PanelCustomY
 		} else {
-			pct := max(5, min(75, cfg.PanelOffsetYPct))
+			pct := max(1, min(75, cfg.PanelOffsetYPct))
 			x = area.X + (area.Width-visW)/2
 			y = area.Y + (area.Height*pct)/100
 		}
@@ -915,7 +930,7 @@ func (a *Application) positionMainPanel() {
 		x = cursor.X - visW/2
 		y = cursor.Y - a.scaleDIP(28)
 	default: // PositionTopCenter
-		pct := max(5, min(75, cfg.PanelOffsetYPct))
+		pct := max(1, min(75, cfg.PanelOffsetYPct))
 		x = area.X + (area.Width-visW)/2
 		y = area.Y + (area.Height*pct)/100
 	}
@@ -926,20 +941,27 @@ func (a *Application) positionMainPanel() {
 		x = max(area.X, min(x, maxX))
 		y = max(area.Y, min(y, maxY))
 	}
+	return x, y, visW, visH
+}
 
+func (a *Application) positionMainPanel() {
+	if a.panelWin == nil || a.panelWin.IsDestroyed() {
+		return
+	}
+	logicalH := max(launcherui.PanelCompactHeight, a.lastPanelLogicalH)
+	x, y, visW, visH := a.computeMainPanelTargetBounds(logicalH)
 	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = x, y, true
-	a.isPositioningMain.Store(true)
+	a.armMainPositionGuard()
 	if a.fixedPanelCanvas {
 		a.panelWin.SetPosition(x, y)
 		if a.panelWin.IsVisible() {
-			platformfx.MoveWaylandWindow("myL4uncher", x, y)
+			desktop.MoveWaylandWindow("myL4uncher", x, y)
+		} else if a.panelPres != nil {
+			a.panelPres.SyncRule(x, y, true)
 		}
 	} else {
-		a.panelWin.SetBounds(mygo.Rectangle{X: x, Y: y, Width: visW, Height: visH})
+		a.panelWin.SetBounds(desktop.Rectangle{X: x, Y: y, Width: visW, Height: visH})
 	}
-	time.AfterFunc(90*time.Millisecond, func() {
-		a.isPositioningMain.Store(false)
-	})
 }
 
 // ToggleSuperPanel summons or dismisses the cursor-anchored Super Panel.
@@ -948,43 +970,41 @@ func (a *Application) ToggleSuperPanel() {
 		return
 	}
 	if a.superWin.IsVisible() {
-		a.superWin.Hide()
+		a.hideSuperPanel()
 		return
 	}
 	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && !a.panelCtrl.Pinned.Peek() {
-		a.setPreviewActive(false)
-		a.panelWin.Hide()
+		a.hideMainPanel()
 	}
 
 	payload := a.readLiveClipboardPayload()
+	if a.superCtrl != nil {
+		a.superCtrl.LoadContext(payload)
+	}
 
 	spW, spH := a.scaledSuperPanelSize()
 	a.superWin.SetSize(spW, spH)
 	cursor := a.cursorScreenPoint()
-	area := mygo.Screen.DisplayNearestPoint(cursor).WorkArea
+	area := desktop.Screen.DisplayNearestPoint(cursor).WorkArea
 	x := cursor.X + 8
 	y := cursor.Y + 8
 	x = max(area.X+4, min(x, area.X+max(4, area.Width-spW-4)))
 	y = max(area.Y+4, min(y, area.Y+max(4, area.Height-spH-4)))
 
-	a.superWin.SetPosition(x, y)
-	a.superWin.Show()
-	a.superWin.Focus()
-	if a.fixedPanelCanvas {
-		platformfx.MoveWaylandWindow("myL4uncher Super Panel", x, y)
-		time.AfterFunc(45*time.Millisecond, func() {
-			if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
-				platformfx.MoveWaylandWindow("myL4uncher Super Panel", x, y)
-			}
+	if a.superPres != nil {
+		a.superPres.Present(desktop.PanelPresentOptions{
+			X:         x,
+			Y:         y,
+			Width:     spW,
+			Height:    spH,
+			Focus:     true,
+			KeepAbove: true,
 		})
 	} else {
-		a.superWin.SetBounds(mygo.Rectangle{X: x, Y: y, Width: spW, Height: spH})
+		a.superWin.SetBounds(desktop.Rectangle{X: x, Y: y, Width: spW, Height: spH})
+		a.superWin.Show()
+		a.superWin.Focus()
 	}
-	a.superWin.Update(func() {
-		if a.superCtrl != nil {
-			a.superCtrl.LoadContext(payload)
-		}
-	})
 }
 
 // OpenFeatureDetached opens a built-in feature directly inside a standalone detached window with full SessionContext.
@@ -1064,12 +1084,11 @@ func (a *Application) openDetachedWindowFull(
 		return nil
 	}
 	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && !a.panelCtrl.Pinned.Peek() {
-		a.setPreviewActive(false)
-		a.panelWin.Hide()
+		a.hideMainPanel()
 	}
 
 	winTitle := "myL4uncher — " + sess.Title()
-	var win *mygo.Window
+	var win *desktop.Window
 	closeWin := func() {
 		if win != nil {
 			win.Close()
@@ -1084,7 +1103,7 @@ func (a *Application) openDetachedWindowFull(
 			if win != nil {
 				win.SetAlwaysOnTop(onTop)
 			}
-			platformfx.SetWaylandWindowKeepAbove(winTitle, onTop)
+			desktop.SetWaylandWindowKeepAbove(winTitle, onTop)
 		},
 		closeWin,
 	)
@@ -1100,7 +1119,7 @@ func (a *Application) openDetachedWindowFull(
 	detW, detH := a.clampToWorkArea(a.scaleDIP(prefW), a.scaleDIP(max(520, sess.PreferredHeight()+70)))
 	minW, minH := a.clampToWorkArea(min(detW, a.scaleDIP(540)), min(detH, a.scaleDIP(380)))
 
-	win = mygo.NewWindow(mygo.WindowOptions{
+	win = desktop.NewWindow(desktop.WindowOptions{
 		Title:        winTitle,
 		StateKey:     "detached:" + sess.FeatureCode(),
 		Hidden:       true,
@@ -1116,7 +1135,7 @@ func (a *Application) openDetachedWindowFull(
 	appicon.ApplyWindowIcon(win)
 	a.detachedWins = append(a.detachedWins, win)
 	win.OnClosed(func() {
-		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *mygo.Window) bool { return w == win })
+		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *desktop.Window) bool { return w == win })
 		sess.Close()
 	})
 	win.Show()
@@ -1145,10 +1164,10 @@ func (a *Application) OpenSettingsSection(section string) {
 func (a *Application) OpenSettings() {
 	a.setPreviewActive(false)
 	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
-		a.panelWin.Hide()
+		a.hideMainPanel()
 	}
 	if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
-		a.superWin.Hide()
+		a.hideSuperPanel()
 	}
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
 		a.settingsWin.Show()
@@ -1166,18 +1185,18 @@ func (a *Application) OpenSettings() {
 		},
 		DismissPanelPreview: a.dismissSettingsPreview,
 		DefaultCustomPos: func() (int, int) {
-			area := mygo.Screen.DisplayNearestPoint(a.cursorScreenPoint()).WorkArea
+			area := desktop.Screen.DisplayNearestPoint(a.cursorScreenPoint()).WorkArea
 			if area.Width > 0 && area.Height > 0 {
-				pct := max(5, min(75, a.cfgStore.Get().PanelOffsetYPct))
+				pct := max(1, min(75, a.cfgStore.Get().PanelOffsetYPct))
 				visW, _ := a.scaledPanelSize(launcherui.PanelCompactHeight)
 				return area.X + max(0, (area.Width-visW)/2), area.Y + (area.Height*pct)/100
 			}
 			return 360, 180
 		},
-		PreviewActiveSig:    a.previewActiveSig,
-		RebindMainHotkey:    a.rebindMainHotkey,
-		RebindSuperHotkey:   a.rebindSuperHotkey,
-		RebindToolHotkey:    a.rebindToolHotkey,
+		PreviewActiveSig:  a.previewActiveSig,
+		RebindMainHotkey:  a.rebindMainHotkey,
+		RebindSuperHotkey: a.rebindSuperHotkey,
+		RebindToolHotkey:  a.rebindToolHotkey,
 		ActiveMainHotkey: func() string {
 			a.hkMu.Lock()
 			defer a.hkMu.Unlock()
@@ -1201,11 +1220,11 @@ func (a *Application) OpenSettings() {
 		ResetFrecency:       a.frecency.Reset,
 		ClearClipHistory:    a.clipStore.ClearUnpinned,
 		SetMaxClipItems:     a.clipStore.SetMaxItems,
-		SetOpenAtLogin:      mygo.App.SetOpenAtLogin,
-		OpenDataDir:         func() { _ = mygo.Shell.OpenPath(a.dataDir) },
+		SetOpenAtLogin:      desktop.App.SetOpenAtLogin,
+		OpenDataDir:         func() { _ = desktop.Shell.OpenPath(a.dataDir) },
 		SetNotesDir:         a.noteStore.SetRootDir,
 		CurrentVersion:      AppVersion,
-		QuitApp:             mygo.App.Quit,
+		QuitApp:             desktop.App.Quit,
 	})
 	a.appCountSig.Set(a.appsProv.Count())
 	ctrl.RefreshOpenAtLogin()
@@ -1213,7 +1232,7 @@ func (a *Application) OpenSettings() {
 
 	setW, setH := a.clampToWorkArea(a.scaleDIP(940), a.scaleDIP(680))
 	setMinW, setMinH := a.clampToWorkArea(min(setW, a.scaleDIP(740)), min(setH, a.scaleDIP(480)))
-	a.settingsWin = mygo.NewWindow(mygo.WindowOptions{
+	a.settingsWin = desktop.NewWindow(desktop.WindowOptions{
 		Title:        "myL4uncher Settings",
 		StateKey:     "settings",
 		Hidden:       true,
@@ -1249,8 +1268,8 @@ func (a *Application) OpenSettings() {
 
 // --- Global Shortcut Management ---
 
-func (a *Application) mainShortcutOpts(requested string) mygo.GlobalShortcutOptions {
-	return mygo.GlobalShortcutOptions{
+func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutOptions {
+	return desktop.GlobalShortcutOptions{
 		ID:          "toggle-main-panel",
 		Description: "Summon or hide myL4uncher search bar",
 		OnKeys: func(bound string) {
@@ -1271,8 +1290,6 @@ func (a *Application) mainShortcutOpts(requested string) mygo.GlobalShortcutOpti
 				a.portalHotkeyNote = note
 				a.hkMu.Unlock()
 			} else if a.mainProbing && !a.hotkeysPaused && a.activeMainKey == requested {
-				// Wayland GlobalShortcuts portal rejected `requested` asynchronously.
-				// Snapshot remaining fallback candidates and release hkMu before calling portal APIs.
 				var remaining []string
 				var first string
 				baseIdx := a.mainCandIdx
@@ -1284,11 +1301,11 @@ func (a *Application) mainShortcutOpts(requested string) mygo.GlobalShortcutOpti
 				}
 				a.hkMu.Unlock()
 
-				mygo.GlobalShortcut.Unregister(requested)
+				desktop.GlobalShortcut.Unregister(requested)
 				boundNext := ""
 				boundOffset := -1
 				for i, nextAcc := range remaining {
-					if err := mygo.GlobalShortcut.RegisterWith(nextAcc, a.mainShortcutOpts(nextAcc), a.ToggleMain); err == nil {
+					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.mainShortcutOpts(nextAcc), a.ToggleMain); err == nil {
 						boundNext = nextAcc
 						boundOffset = i + 1
 						break
@@ -1333,8 +1350,8 @@ func (a *Application) mainShortcutOpts(requested string) mygo.GlobalShortcutOpti
 	}
 }
 
-func (a *Application) superShortcutOpts(requested string) mygo.GlobalShortcutOptions {
-	return mygo.GlobalShortcutOptions{
+func (a *Application) superShortcutOpts(requested string) desktop.GlobalShortcutOptions {
+	return desktop.GlobalShortcutOptions{
 		ID:          "toggle-super-panel",
 		Description: "Summon or hide myL4uncher Super Panel",
 		OnKeys: func(bound string) {
@@ -1354,14 +1371,14 @@ func (a *Application) superShortcutOpts(requested string) mygo.GlobalShortcutOpt
 				}
 				a.hkMu.Unlock()
 
-				mygo.GlobalShortcut.Unregister(requested)
+				desktop.GlobalShortcut.Unregister(requested)
 				boundNext := ""
 				boundOffset := -1
 				for i, nextAcc := range remaining {
 					if nextAcc == mainKey {
 						continue
 					}
-					if err := mygo.GlobalShortcut.RegisterWith(nextAcc, a.superShortcutOpts(nextAcc), a.ToggleSuperPanel); err == nil {
+					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.superShortcutOpts(nextAcc), a.ToggleSuperPanel); err == nil {
 						boundNext = nextAcc
 						boundOffset = i + 1
 						break
@@ -1409,7 +1426,7 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 	a.mainProbing = true
 	requestedMain := mainCandidates[0]
 	for idx, acc := range mainCandidates {
-		if err := mygo.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.ToggleMain); err == nil {
+		if err := desktop.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.ToggleMain); err == nil {
 			a.mainCandIdx = idx
 			a.activeMainKey = acc
 			a.panelCtrl.ShortcutHint.Set(acc)
@@ -1442,7 +1459,7 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		if acc == a.activeMainKey {
 			continue
 		}
-		if err := mygo.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(acc), a.ToggleSuperPanel); err == nil {
+		if err := desktop.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(acc), a.ToggleSuperPanel); err == nil {
 			a.superCandIdx = idx
 			a.activeSuperKey = acc
 			a.superCtrl.ShortcutHint.Set(acc)
@@ -1455,11 +1472,11 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 			continue
 		}
 		cCopy := code
-		opts := mygo.GlobalShortcutOptions{
+		opts := desktop.GlobalShortcutOptions{
 			ID:          "tool-" + strings.ReplaceAll(cCopy, ".", "-"),
 			Description: "Open myL4uncher tool: " + cCopy,
 		}
-		if err := mygo.GlobalShortcut.RegisterWith(acc, opts, func() {
+		if err := desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
 			a.ShowMainWithFeature(cCopy, a.readLiveClipboardPayload())
 		}); err == nil {
 			a.activeToolKeys[cCopy] = acc
@@ -1476,32 +1493,32 @@ func (a *Application) pauseHotkeys(paused bool) {
 	a.hotkeysPaused = paused
 	if paused {
 		if a.activeMainKey != "" {
-			mygo.GlobalShortcut.Unregister(a.activeMainKey)
+			desktop.GlobalShortcut.Unregister(a.activeMainKey)
 		}
 		if a.activeSuperKey != "" {
-			mygo.GlobalShortcut.Unregister(a.activeSuperKey)
+			desktop.GlobalShortcut.Unregister(a.activeSuperKey)
 		}
 		for _, acc := range a.activeToolKeys {
 			if acc != "" {
-				mygo.GlobalShortcut.Unregister(acc)
+				desktop.GlobalShortcut.Unregister(acc)
 			}
 		}
 		return
 	}
 	if a.activeMainKey != "" {
-		_ = mygo.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain)
+		_ = desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain)
 	}
 	if a.activeSuperKey != "" {
-		_ = mygo.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel)
+		_ = desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel)
 	}
 	for code, acc := range a.activeToolKeys {
 		cCopy := code
 		if acc != "" {
-			opts := mygo.GlobalShortcutOptions{
+			opts := desktop.GlobalShortcutOptions{
 				ID:          "tool-" + strings.ReplaceAll(cCopy, ".", "-"),
 				Description: "Open myL4uncher tool: " + cCopy,
 			}
-			_ = mygo.GlobalShortcut.RegisterWith(acc, opts, func() {
+			_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
 				a.ShowMainWithFeature(cCopy, a.readLiveClipboardPayload())
 			})
 		}
@@ -1512,7 +1529,7 @@ func (a *Application) rebindMainHotkey(accel string) error {
 	a.hkMu.Lock()
 	a.mainProbing = false
 	if a.activeMainKey != "" && !a.hotkeysPaused {
-		mygo.GlobalShortcut.Unregister(a.activeMainKey)
+		desktop.GlobalShortcut.Unregister(a.activeMainKey)
 	}
 	a.portalHotkeyNote = ""
 	if accel == "" {
@@ -1524,9 +1541,9 @@ func (a *Application) rebindMainHotkey(accel string) error {
 		return nil
 	}
 	if !a.hotkeysPaused {
-		if err := mygo.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.ToggleMain); err != nil {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.ToggleMain); err != nil {
 			if a.activeMainKey != "" {
-				if rbErr := mygo.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain); rbErr != nil {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain); rbErr != nil {
 					a.activeMainKey = ""
 				}
 			}
@@ -1546,7 +1563,7 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 	a.hkMu.Lock()
 	a.superProbing = false
 	if a.activeSuperKey != "" && !a.hotkeysPaused {
-		mygo.GlobalShortcut.Unregister(a.activeSuperKey)
+		desktop.GlobalShortcut.Unregister(a.activeSuperKey)
 	}
 	if accel == "" {
 		a.activeSuperKey = ""
@@ -1556,9 +1573,9 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 		return nil
 	}
 	if !a.hotkeysPaused {
-		if err := mygo.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(accel), a.ToggleSuperPanel); err != nil {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(accel), a.ToggleSuperPanel); err != nil {
 			if a.activeSuperKey != "" {
-				if rbErr := mygo.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel); rbErr != nil {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel); rbErr != nil {
 					a.activeSuperKey = ""
 				}
 			}
@@ -1578,25 +1595,25 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	defer a.hkMu.Unlock()
 	old := a.activeToolKeys[featureCode]
 	if old != "" && !a.hotkeysPaused {
-		mygo.GlobalShortcut.Unregister(old)
+		desktop.GlobalShortcut.Unregister(old)
 	}
 	if accel == "" {
 		delete(a.activeToolKeys, featureCode)
 		return nil
 	}
-	opts := mygo.GlobalShortcutOptions{
+	opts := desktop.GlobalShortcutOptions{
 		ID:          "tool-" + strings.ReplaceAll(featureCode, ".", "-"),
 		Description: "Open myL4uncher tool: " + featureCode,
 	}
 	if !a.hotkeysPaused {
-		if err := mygo.GlobalShortcut.RegisterWith(accel, opts, func() {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, opts, func() {
 			a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
 		}); err == nil {
 			a.activeToolKeys[featureCode] = accel
 			return nil
 		} else {
 			if old != "" {
-				if rbErr := mygo.GlobalShortcut.RegisterWith(old, opts, func() {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(old, opts, func() {
 					a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
 				}); rbErr != nil {
 					delete(a.activeToolKeys, featureCode)
@@ -1609,24 +1626,22 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	return nil
 }
 
-// --- Non-Blocking Official MyGo Clipboard Observation (`examples/clipboard/main.go`) ---
+// --- Non-Blocking Clipboard Observation ---
 
 func (a *Application) safeCopyText(text string) {
 	a.clipMu.Lock()
 	a.ignoreClipUntil = time.Now().Add(450 * time.Millisecond)
 	a.clipMu.Unlock()
-	mygo.Clipboard.WriteText(text)
+	desktop.Clipboard.WriteText(text)
 	a.clipStore.AddText(text)
 }
 
-// startClipboardDaemon follows MyGo's official `examples/clipboard/main.go` pattern:
-// `OnChanged` NEVER reads clipboard data synchronously (which on Linux/Wayland invokes nested
-// `await()` modal GLib iterations that hold all UI pointer/keyboard events during dropdown or focus changes).
-// Instead, it atomically marks `clipDirty` and defers format-checked reading until demanded.
+// startClipboardDaemon atomically marks clipDirty on change without performing synchronous
+// blocking clipboard reads inside the OS notification callback.
 func (a *Application) startClipboardDaemon() {
 	a.clipDirty.Store(true)
 
-	off := mygo.Clipboard.OnChanged(func() {
+	off := desktop.Clipboard.OnChanged(func() {
 		a.clipMu.RLock()
 		ignore := time.Now().Before(a.ignoreClipUntil)
 		a.clipMu.RUnlock()
@@ -1636,7 +1651,7 @@ func (a *Application) startClipboardDaemon() {
 		a.clipChangedAtNS.Store(time.Now().UnixNano())
 		a.clipDirty.Store(true)
 	})
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { off() })
+	desktop.App.OnWillQuit(func(*desktop.QuitEvent) { off() })
 }
 
 func (a *Application) syncPendingClipboard() {
@@ -1669,51 +1684,51 @@ func (a *Application) readLiveClipboardPayload() core.Payload {
 	return payload
 }
 
-// readClipboardFormatChecked checks advertised formats via `transfer.PreferredFormat(mygo.Clipboard.Formats(), ...)`
-// (which performs zero `await()` calls) before requesting the single preferred representation via `Clipboard.Read`.
+// readClipboardFormatChecked checks advertised formats via desktop.PreferredFormat
+// before requesting the single preferred representation via desktop.Clipboard.Read.
 func (a *Application) readClipboardFormatChecked(recordToStore bool) core.Payload {
 	if !a.clipReading.CompareAndSwap(false, true) {
 		return core.Payload{}
 	}
 	defer a.clipReading.Store(false)
 
-	for _, rawFmt := range mygo.Clipboard.AvailableFormats() {
+	for _, rawFmt := range desktop.Clipboard.AvailableFormats() {
 		if containsConcealedMarker(rawFmt) {
 			return core.Payload{}
 		}
 	}
 
-	preferred, ok := transfer.PreferredFormat(
-		mygo.Clipboard.Formats(),
-		transfer.FileList,
-		transfer.URIList,
-		transfer.PNG,
-		transfer.Text,
+	preferred, ok := desktop.PreferredFormat(
+		desktop.Clipboard.Formats(),
+		desktop.FileList,
+		desktop.URIList,
+		desktop.PNG,
+		desktop.Text,
 	)
 	if !ok || preferred == "" {
 		return core.Payload{}
 	}
 
 	switch preferred {
-	case transfer.FileList, transfer.URIList:
-		if files, err := mygo.Clipboard.ReadFiles(); err == nil && len(files) > 0 {
+	case desktop.FileList, desktop.URIList:
+		if files, err := desktop.Clipboard.ReadFiles(); err == nil && len(files) > 0 {
 			if recordToStore {
 				a.clipStore.AddFiles(files)
 			}
 			return core.InspectFiles(files)
 		}
-	case transfer.PNG:
-		if data, err := mygo.Clipboard.Read(transfer.PNG); err == nil {
-			if img, err := data.Read(transfer.PNG); err == nil && len(img) > 0 {
+	case desktop.PNG:
+		if data, err := desktop.Clipboard.Read(desktop.PNG); err == nil {
+			if img, err := data.Read(desktop.PNG); err == nil && len(img) > 0 {
 				if recordToStore {
 					a.clipStore.AddImage(img)
 				}
 				return core.InspectImage(img)
 			}
 		}
-	case transfer.Text:
-		if data, err := mygo.Clipboard.Read(transfer.Text); err == nil {
-			if b, err := data.Read(transfer.Text); err == nil && len(b) > 0 {
+	case desktop.Text:
+		if data, err := desktop.Clipboard.Read(desktop.Text); err == nil {
+			if b, err := data.Read(desktop.Text); err == nil && len(b) > 0 {
 				txt := string(b)
 				if recordToStore {
 					a.clipStore.AddText(txt)
@@ -1737,7 +1752,7 @@ func containsConcealedMarker(formatName string) bool {
 
 // --- System Tray ---
 
-func (a *Application) buildTrayMenu() *mygo.Menu {
+func (a *Application) buildTrayMenu() *desktop.Menu {
 	a.hkMu.Lock()
 	mainKey := a.activeMainKey
 	superKey := a.activeSuperKey
@@ -1751,30 +1766,30 @@ func (a *Application) buildTrayMenu() *mygo.Menu {
 			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "设置中心…", "开机自动启动"
 	}
 
-	return mygo.NewMenu([]*mygo.MenuItem{
-		{Label: labelToggle, Accelerator: mainKey, Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleMain() }},
-		{Label: labelSuper, Accelerator: superKey, Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleSuperPanel() }},
-		mygo.Separator(),
-		{Label: labelClip, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("clipboard.history", core.Payload{}) }},
-		{Label: labelPad, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("notes.scratchpad", core.Payload{}) }},
-		{Label: labelCrypto, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("crypto.workbench", core.Payload{}) }},
-		{Label: labelKP, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("keepass.vault", core.Payload{}) }},
-		{Label: labelShare, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
-		{Label: labelTopo, Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWithFeature("nettopo.local", core.Payload{}) }},
-		mygo.Separator(),
-		{Label: labelSet, Accelerator: "CmdOrCtrl+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.OpenSettings() }},
+	return desktop.NewMenu([]*desktop.MenuItem{
+		{Label: labelToggle, Accelerator: mainKey, Click: func(*desktop.MenuItem, *desktop.Window) { a.ToggleMain() }},
+		{Label: labelSuper, Accelerator: superKey, Click: func(*desktop.MenuItem, *desktop.Window) { a.ToggleSuperPanel() }},
+		desktop.Separator(),
+		{Label: labelClip, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("clipboard.history", core.Payload{}) }},
+		{Label: labelPad, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("notes.scratchpad", core.Payload{}) }},
+		{Label: labelCrypto, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("crypto.workbench", core.Payload{}) }},
+		{Label: labelKP, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("keepass.vault", core.Payload{}) }},
+		{Label: labelShare, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
+		{Label: labelTopo, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("nettopo.local", core.Payload{}) }},
+		desktop.Separator(),
+		{Label: labelSet, Accelerator: "CmdOrCtrl+,", Click: func(*desktop.MenuItem, *desktop.Window) { a.OpenSettings() }},
 		{
 			Label:   labelLogin,
-			Type:    mygo.MenuItemCheckbox,
-			Checked: mygo.App.OpenAtLogin(),
-			Click: func(it *mygo.MenuItem, _ *mygo.Window) {
-				if err := mygo.App.SetOpenAtLogin(it.Checked); err != nil {
+			Type:    desktop.MenuItemCheckbox,
+			Checked: desktop.App.OpenAtLogin(),
+			Click: func(it *desktop.MenuItem, _ *desktop.Window) {
+				if err := desktop.App.SetOpenAtLogin(it.Checked); err != nil {
 					log.Printf("open at login: %v", err)
 				}
 			},
 		},
-		mygo.Separator(),
-		{Role: mygo.RoleQuit},
+		desktop.Separator(),
+		{Role: desktop.RoleQuit},
 	})
 }
 
@@ -1804,7 +1819,7 @@ func (a *Application) setupTray() {
 	initSuperKey := a.activeSuperKey
 	a.hkMu.Unlock()
 
-	tray, err := mygo.NewTray(mygo.TrayOptions{
+	tray, err := desktop.NewTray(desktop.TrayOptions{
 		Icon:           buildTrayIconPNG(),
 		IconIsTemplate: runtime.GOOS == "darwin",
 		ToolTip:        "myL4uncher (" + uikit.FormatShortcut(initMainKey) + ")",
@@ -1829,7 +1844,7 @@ func (a *Application) setupTray() {
 		})
 	}
 
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+	desktop.App.OnWillQuit(func(*desktop.QuitEvent) {
 		tray.Destroy()
 	})
 }
@@ -1837,11 +1852,11 @@ func (a *Application) setupTray() {
 func applyThemeMode(mode string) {
 	switch mode {
 	case "light":
-		mygo.Theme.SetSource(mygo.ThemeLight)
+		desktop.Theme.SetSource(desktop.ThemeLight)
 	case "dark":
-		mygo.Theme.SetSource(mygo.ThemeDark)
+		desktop.Theme.SetSource(desktop.ThemeDark)
 	default:
-		mygo.Theme.SetSource(mygo.ThemeSystem)
+		desktop.Theme.SetSource(desktop.ThemeSystem)
 	}
 }
 
@@ -1849,7 +1864,7 @@ func resolveDataDir() string {
 	if custom := strings.TrimSpace(os.Getenv("MYL4UNCHER_DATA_DIR")); custom != "" {
 		return custom
 	}
-	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil && dir != "" {
+	if dir, err := desktop.App.Path(desktop.PathUserData); err == nil && dir != "" {
 		return dir
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {

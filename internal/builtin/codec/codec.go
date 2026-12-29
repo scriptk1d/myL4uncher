@@ -23,13 +23,13 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/code"
+	"github.com/scriptk1d/nothing/desktop"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Provider bundles the built-in cryptographic and developer transformation tools.
@@ -249,8 +249,8 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 
 type jsonSession struct {
 	ctx        core.SessionContext
-	buf        *editor.Buffer
-	st         *editor.State
+	buf        *code.Buffer
+	st         *code.State
 	pathQuery  *ui.Signal[string]
 	status     *ui.Signal[string]
 	queryMatch *ui.Signal[string]
@@ -269,18 +269,18 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 			initial = pretty
 		}
 	}
-	buf := editor.NewBuffer(initial)
-	buf.SetLanguage(editor.LanguageFor("payload.json"))
+	buf := code.NewBuffer(initial)
+	buf.SetLanguage(code.LanguageFor("payload.json"))
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T("输入路径查询字段（如 user.name 或 items[0].id）…", "Enter path query (e.g. user.name or items[0].id)…"))
 	}
 	js := &jsonSession{
 		ctx: ctx,
 		buf: buf,
-		st: &editor.State{
+		st: &code.State{
 			Buffer:      buf,
 			NoAutoClose: true,
-			Theme:       &editor.Theme{Transparent: true},
+			Theme:       &code.Theme{Transparent: true},
 		},
 		pathQuery:  ui.NewSignal(""),
 		status:     ui.NewSignal(""),
@@ -288,7 +288,7 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 		goStruct:   ui.NewSignal(""),
 	}
 	js.validateCurrent()
-	buf.OnEdit(func(_, _ editor.Snapshot, _ []editor.Change) {
+	buf.OnEdit(func(_, _ code.Snapshot, _ []code.Change) {
 		js.validateCurrent()
 		js.evaluatePathQuery()
 	})
@@ -394,12 +394,12 @@ func (js *jsonSession) generateGoStruct() {
 }
 
 func (js *jsonSession) openJSONFile() {
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{
 			Parent:  win,
 			Title:   "Open JSON File",
-			Filters: []mygo.FileFilter{{Name: "JSON", Extensions: []string{"json", "jsonl"}}},
+			Filters: []desktop.FileFilter{{Name: "JSON", Extensions: []string{"json", "jsonl"}}},
 		})
 		if err != nil || len(paths) == 0 {
 			return
@@ -489,7 +489,7 @@ func (js *jsonSession) Render() {
 				js.buf.Set(sample)
 			})
 			uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
-				if clip := mygo.Clipboard.ReadText(); clip != "" {
+				if clip := desktop.Clipboard.ReadText(); clip != "" {
 					if pretty, err := formatJSONText(clip, false); err == nil {
 						js.buf.Set(pretty)
 					} else {
@@ -546,7 +546,7 @@ func (js *jsonSession) Render() {
 		})
 
 		ui.Divider()
-		editor.View(js.st).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
+		code.View(js.st).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
 		ui.Divider()
 		ui.Row().Style(s.Direction(s.Horizontal), s.Height(26), s.Padding(0, 14), s.Align(s.Center), s.Width(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
 			ui.Text(js.status).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
@@ -693,9 +693,9 @@ func minifyJSONText(raw string) (string, error) {
 
 type diffSession struct {
 	ctx       core.SessionContext
-	oldBuf    *editor.Buffer
-	newBuf    *editor.Buffer
-	diffState *editor.DiffState
+	oldBuf    *code.Buffer
+	newBuf    *code.Buffer
+	diffState *code.DiffState
 	unified   *ui.Signal[bool]
 	ignoreWS  *ui.Signal[bool]
 }
@@ -712,8 +712,8 @@ func newDiffSession(ctx core.SessionContext) *diffSession {
 	} else {
 		leftText = seedTextFromContext(ctx, "diff")
 	}
-	oldBuf := editor.NewBuffer(leftText)
-	newBuf := editor.NewBuffer(rightText)
+	oldBuf := code.NewBuffer(leftText)
+	newBuf := code.NewBuffer(rightText)
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T("直接编辑左右两侧内容实时对比差异…", "Edit either pane directly to compare live text differences…"))
 	}
@@ -729,11 +729,11 @@ func newDiffSession(ctx core.SessionContext) *diffSession {
 }
 
 func (ds *diffSession) rebuildDiffState(unified bool) {
-	layout := editor.DiffSplit
+	layout := code.DiffSplit
 	if unified {
-		layout = editor.DiffUnified
+		layout = code.DiffUnified
 	}
-	ds.diffState = &editor.DiffState{
+	ds.diffState = &code.DiffState{
 		Old:              ds.oldBuf,
 		New:              ds.newBuf,
 		Layout:           layout,
@@ -741,14 +741,14 @@ func (ds *diffSession) rebuildDiffState(unified bool) {
 		EditableOriginal: !unified,
 		Connectors:       !unified,
 		IgnoreWhitespace: ds.ignoreWS.Peek(),
-		Theme:            &editor.Theme{Transparent: true},
+		Theme:            &code.Theme{Transparent: true},
 	}
 }
 
-func (ds *diffSession) pickFileInto(target *editor.Buffer) {
-	win := mygo.CurrentWindow()
+func (ds *diffSession) pickFileInto(target *code.Buffer) {
+	win := desktop.CurrentWindow()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Select File to Compare"})
+		paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{Parent: win, Title: "Select File to Compare"})
 		if err != nil || len(paths) == 0 {
 			return
 		}
@@ -775,10 +775,10 @@ func (ds *diffSession) Close()                        {}
 func (ds *diffSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "paste-left", Title: i18n.T("粘贴剪贴板到左侧 (原文)", "Paste Clipboard into Left"), Run: func() {
-			ds.oldBuf.Set(mygo.Clipboard.ReadText())
+			ds.oldBuf.Set(desktop.Clipboard.ReadText())
 		}},
 		{ID: "paste-right", Title: i18n.T("粘贴剪贴板到右侧 (新文)", "Paste Clipboard into Right"), Run: func() {
-			ds.newBuf.Set(mygo.Clipboard.ReadText())
+			ds.newBuf.Set(desktop.Clipboard.ReadText())
 		}},
 		{ID: "swap", Title: i18n.T("交换左右两侧文本", "Swap Left and Right Sides"), Run: func() {
 			a, b := ds.oldBuf.String(), ds.newBuf.String()
@@ -791,8 +791,8 @@ func (ds *diffSession) Actions() []core.ActionItem {
 func (ds *diffSession) Render() {
 	ui.Column().Style(uikit.PageFill).Children(func() {
 		ui.Row().Style(uikit.ToolbarRow, s.Wrap(true)).Children(func() {
-			uikit.SecondaryButtonSM(i18n.TFunc("粘贴左侧", "Paste Left"), func() { ds.oldBuf.Set(mygo.Clipboard.ReadText()) })
-			uikit.SecondaryButtonSM(i18n.TFunc("粘贴右侧", "Paste Right"), func() { ds.newBuf.Set(mygo.Clipboard.ReadText()) })
+			uikit.SecondaryButtonSM(i18n.TFunc("粘贴左侧", "Paste Left"), func() { ds.oldBuf.Set(desktop.Clipboard.ReadText()) })
+			uikit.SecondaryButtonSM(i18n.TFunc("粘贴右侧", "Paste Right"), func() { ds.newBuf.Set(desktop.Clipboard.ReadText()) })
 			uikit.SecondaryButtonSM(i18n.TFunc("左文件…", "Left File…"), func() { ds.pickFileInto(ds.oldBuf) })
 			uikit.SecondaryButtonSM(i18n.TFunc("右文件…", "Right File…"), func() { ds.pickFileInto(ds.newBuf) })
 			uikit.SecondaryButtonSM(i18n.TFunc("左右交换", "Swap"), func() {
@@ -817,7 +817,7 @@ func (ds *diffSession) Render() {
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
 			ui.DynamicOn(ds.unified.Get, func(isUnified bool) {
 				ds.rebuildDiffState(isUnified)
-				editor.DiffView(ds.diffState).Style(s.Width(s.Fill), s.Height(s.Fill))
+				code.DiffView(ds.diffState).Style(s.Width(s.Fill), s.Height(s.Fill))
 			})
 		})
 	})
@@ -886,7 +886,7 @@ func (bs *base64Session) Render() {
 				ui.Text(i18n.TFunc("待转换文本 / Base64 字符串", "Source Text / Base64")).Style(uikit.SectionHeading, s.Grow(1))
 				uikit.ToggleSwitch(bs.urlSafe, "URL-Safe Base64", "URL-Safe", nil)
 				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
-					if clip := mygo.Clipboard.ReadText(); clip != "" {
+					if clip := desktop.Clipboard.ReadText(); clip != "" {
 						bs.rawText.Set(clip)
 					}
 				})
@@ -998,7 +998,7 @@ func (us *urlSession) Render() {
 					us.src.Set("https://api.example.com/v1/search?q=密码学工作台&lang=zh-CN&limit=20")
 				})
 				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
-					if clip := mygo.Clipboard.ReadText(); clip != "" {
+					if clip := desktop.Clipboard.ReadText(); clip != "" {
 						us.src.Set(clip)
 					}
 				})
@@ -1118,7 +1118,7 @@ func (js *jwtSession) Render() {
 					js.token.Set("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEwMjQiLCJuYW1lIjoibXlMNHVuY2hlciIsImlhdCI6MTczNTY4OTYwMCwiZXhwIjoxODkzNDU2MDAwfQ.signature_demo")
 				})
 				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
-					if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
+					if clip := strings.TrimSpace(desktop.Clipboard.ReadText()); clip != "" {
 						js.token.Set(strings.TrimSpace(strings.TrimPrefix(clip, "Bearer ")))
 					}
 				})
@@ -1234,7 +1234,7 @@ func newHashSession(ctx core.SessionContext) *hashSession {
 	return hs
 }
 
-func (hs *hashSession) hashFileAsync(path string, win *mygo.Window) {
+func (hs *hashSession) hashFileAsync(path string, win *desktop.Window) {
 	hs.fileMode.Set(true)
 	hs.digests.Set(hashDigests{Target: "Computing checksum for " + filepath.Base(path) + "…"})
 	go func() {
@@ -1255,9 +1255,9 @@ func (hs *hashSession) hashFileAsync(path string, win *mygo.Window) {
 }
 
 func (hs *hashSession) pickFileToHash() {
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Select File for Checksum"})
+		paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{Parent: win, Title: "Select File for Checksum"})
 		if err != nil || len(paths) == 0 {
 			return
 		}
@@ -1333,7 +1333,7 @@ func (hs *hashSession) Render() {
 	hs.pendingFile = ""
 	hs.mu.Unlock()
 	if pending != "" {
-		win := mygo.CurrentWindow()
+		win := desktop.CurrentWindow()
 		c.Post(func() { hs.hashFileAsync(pending, win) })
 	}
 
@@ -1729,7 +1729,7 @@ func (rs *regexSession) Render() {
 				}
 				re, err := regexp.Compile(pattern)
 				if err != nil {
-					ui.Text("Pattern error: " + err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+					ui.Text("Pattern error: "+err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 					return
 				}
 
@@ -1778,7 +1778,7 @@ func copyToast(ctx core.SessionContext, text, msg string) {
 	if ctx.CopyText != nil {
 		ctx.CopyText(text)
 	} else {
-		mygo.Clipboard.WriteText(text)
+		desktop.Clipboard.WriteText(text)
 	}
 	if ctx.Toast != nil {
 		ctx.Toast(msg)

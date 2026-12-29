@@ -15,13 +15,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/desktop"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Provider exposes the built-in Color Picker/Converter, Image Inspector/Palette Extractor,
@@ -84,8 +84,8 @@ func (p *Provider) Manifest() core.ToolManifest {
 				Code:       "notes.scratchpad",
 				Title:      "Markdown Notes & Encrypted Scratchpad",
 				TitleZH:    "树形便签与加密 Markdown 笔记",
-				Subtitle:   "Resizable, pinnable folder-tree native Markdown & AES-256-GCM encrypted notes window",
-				SubtitleZH: "支持左侧分类目录树、原生 .md 文件落盘、单篇加密存储、自由缩放与常显示的便签窗口",
+				Subtitle:   "Organize Markdown notes in folders with per-note password lock and Always-on-Top window",
+				SubtitleZH: "支持多级文件夹整理、单篇密码加锁、自由缩放与窗口置顶的 Markdown 便签本",
 				Keywords:   []string{"note", "notes", "pad", "scratchpad", "memo", "markdown", "随手记", "便签", "笔记", "加密笔记"},
 				Mode:       core.ModeWindow,
 				SuperPanel: true,
@@ -763,12 +763,12 @@ func (is *imageInfoSession) PreferredHeight() int { return 540 }
 func (is *imageInfoSession) Close()               {}
 
 func (is *imageInfoSession) pickImageFile() {
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{
 			Parent:  win,
 			Title:   "Select Image File",
-			Filters: []mygo.FileFilter{{Name: "Images", Extensions: []string{"png", "jpg", "jpeg", "gif"}}},
+			Filters: []desktop.FileFilter{{Name: "Images", Extensions: []string{"png", "jpg", "jpeg", "gif"}}},
 		})
 		if err != nil || len(paths) == 0 {
 			return
@@ -787,7 +787,7 @@ func (is *imageInfoSession) pickImageFile() {
 }
 
 func (is *imageInfoSession) pasteFromClipboard() {
-	data := mygo.Clipboard.ReadImage()
+	data := desktop.Clipboard.ReadImage()
 	if len(data) == 0 {
 		if is.ctx.Toast != nil {
 			is.ctx.Toast(i18n.T("剪贴板中没有图片", "No image in clipboard"))
@@ -802,10 +802,10 @@ func (is *imageInfoSession) savePNG() {
 	if len(cur.PNGData) == 0 {
 		return
 	}
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	data := slices.Clone(cur.PNGData)
 	go func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		path, err := desktop.Dialog.Save(desktop.SaveDialogOptions{
 			Parent:      win,
 			DefaultPath: "image.png",
 		})
@@ -922,4 +922,3 @@ func (is *imageInfoSession) Render() {
 		})
 	})
 }
-

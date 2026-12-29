@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-`myL4uncher` is a cross-platform desktop productivity launcher and built-in developer workbench suite built exclusively on **`github.com/egoist/mygo`** (`v1.0.0-beta.17`), **`mygo/ui`**, and the upstream atomic GPU component & OKLab theme toolkit **[`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.6.0`)**.
+`myL4uncher` is a cross-platform desktop productivity launcher and built-in developer workbench suite built exclusively on **`github.com/egoist/mygo`** (`v1.0.0-beta.17`), **`mygo/ui`**, and the upstream atomic GPU component & OKLab theme toolkit **[`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.8.0`)**.
 
 ### Core Architectural Principles
 

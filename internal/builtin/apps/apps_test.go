@@ -5,11 +5,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/egoist/mygo"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
 func TestMatchesExcludedPattern(t *testing.T) {
-	app := mygo.InstalledApp{
+	app := desktop.InstalledApp{
 		Name: "MyApp Uninstaller",
 		Path: "/opt/internal/helper-daemon.desktop",
 	}
@@ -52,7 +52,7 @@ StartupWMClass=Vitis
 	if vitisMeta.StartupWMClass != "Vitis" {
 		t.Fatalf("expected StartupWMClass=Vitis, got %q", vitisMeta.StartupWMClass)
 	}
-	vitisSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	vitisSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Vitis 2025.2",
 		ID:   filepath.Base(vitisPath),
 		Path: vitisPath,
@@ -80,7 +80,7 @@ X-Flatpak=org.telegram.desktop
 	if tgMeta.FlatpakID != "org.telegram.desktop" {
 		t.Fatalf("expected FlatpakID org.telegram.desktop, got %q", tgMeta.FlatpakID)
 	}
-	tgSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	tgSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Telegram Desktop",
 		ID:   "org.telegram.desktop.desktop",
 		Path: tgPath,
@@ -115,7 +115,7 @@ Categories=Qt;KDE;System;TerminalEmulator;
 	}
 
 	// 4. Windows UWP AppUserModelID and Win32 .exe ID.
-	uwpSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	uwpSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Windows Terminal",
 		ID:   "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
 		Path: `shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App`,
@@ -126,7 +126,7 @@ Categories=Qt;KDE;System;TerminalEmulator;
 }
 
 func TestScoreAndSelectBestWindowCandidate(t *testing.T) {
-	codeSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	codeSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Visual Studio Code",
 		ID:   "code.desktop",
 		Path: "/usr/share/applications/code.desktop",

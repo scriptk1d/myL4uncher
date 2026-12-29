@@ -20,10 +20,10 @@ import (
 const winMBErrorInvalidChars uintptr = 0x00000008
 
 var (
-	encKernel32              = syscall.NewLazyDLL("kernel32.dll")
-	procGetACP               = encKernel32.NewProc("GetACP")
-	procGetOEMCP             = encKernel32.NewProc("GetOEMCP")
-	procMultiByteToWideChar  = encKernel32.NewProc("MultiByteToWideChar")
+	encKernel32             = syscall.NewLazyDLL("kernel32.dll")
+	procGetACP              = encKernel32.NewProc("GetACP")
+	procGetOEMCP            = encKernel32.NewProc("GetOEMCP")
+	procMultiByteToWideChar = encKernel32.NewProc("MultiByteToWideChar")
 )
 
 func decodeLocalWindowsActiveCodePage(raw []byte) (string, bool) {

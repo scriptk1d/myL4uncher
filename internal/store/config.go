@@ -42,7 +42,7 @@ type Config struct {
 	SilentStartup          bool                `json:"silent_startup"`
 	HideOnBlur             bool                `json:"hide_on_blur"`
 	PanelPositionMode      string              `json:"panel_position_mode"` // "top-center", "center", "cursor", "custom"
-	PanelOffsetYPct        int                 `json:"panel_offset_y_pct"`  // 5 .. 75 (used in top-center mode)
+	PanelOffsetYPct        int                 `json:"panel_offset_y_pct"`  // 1 .. 75 (used in top-center mode)
 	PanelCustomX           int                 `json:"panel_custom_x"`
 	PanelCustomY           int                 `json:"panel_custom_y"`
 	HasCustomPanelPos      bool                `json:"has_custom_panel_pos"`
@@ -212,11 +212,9 @@ func normalizeConfig(c *Config) {
 	default:
 		c.PanelPositionMode = PositionTopCenter
 	}
-	if c.PanelOffsetYPct < 5 || c.PanelOffsetYPct > 75 {
+	if c.PanelOffsetYPct < 1 || c.PanelOffsetYPct > 75 {
 		if c.PanelOffsetYPct <= 0 {
 			c.PanelOffsetYPct = 22
-		} else if c.PanelOffsetYPct < 5 {
-			c.PanelOffsetYPct = 5
 		} else {
 			c.PanelOffsetYPct = 75
 		}

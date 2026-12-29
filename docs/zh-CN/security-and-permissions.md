@@ -1,22 +1,21 @@
-# 安全模型与权限提权
+# 隐私与权限说明
 
-> **语言**: [English](../en/security-and-permissions.md) | 简体中文 · [文档首页](./README.md)
+> **语言**: [English](../en/security-and-permissions.md) | 简体中文 · [手册首页](./README.md)
 
-## 密码学与本地存储保护
+`myL4uncher` 默认完全离线运行。除非你主动使用网页快搜、开启局域网文件共享、配置并启用了便签云同步，或点击了检查更新，否则软件不会发起任何联网请求。
 
-- **KeePass 密码库（`pkg/keepass`）**：完整实现 KDBX `3.1`、`4.0` 与 `4.1` 完整性与认证校验（KDBX 4.x Header HMAC-SHA256 + 分块流式 HMAC；KDBX 3.1 恒定时间 StreamStart 校验），支持 Argon2id、Argon2d、AES-KDF、ChaCha20 与 AES-256-CBC。保存采用临时文件写入 + 原子重命名，异常中断绝不损坏现有 `.kdbx` 文件。
-- **加密 Markdown 笔记（`.md.enc`）**：每次保存均使用 `crypto/rand` 生成独立随机盐与 Nonce，通过 `PBKDF2-HMAC-SHA256` 与 `AES-256-GCM` 进行认证加密；明文仅在解锁期间驻留内存。
-- **密码学随机数严格性（`pkg/cryptolab`）**：随机密码、UUID、密钥与 IV 生成器全部基于 `crypto/rand` 且消除取模偏差，熵源异常直接报错而不降级为伪随机。
-- **剪贴板隐私保护**：带有密码管理器敏感隐藏标记的剪贴板内容在进入内存历史与磁盘缓存前即被直接跳过。
+## 你的本地数据如何受到保护
 
-## HTTP 文件共享目录隔离
+- **复制的密码不会进入剪贴板历史**：当你从密码管理器复制带有隐私标记的密码时，`myL4uncher` 会自动忽略该条内容，不会保存到历史记录或硬盘中。
+- **KeePass 密码库保存在你自己的硬盘上**：`.kdbx` 密码库全程使用你的主密码和密钥文件离线解锁，点击 **锁定** 或关闭密码库窗口后即刻清空内存中的已解锁内容。
+- **单篇便签独立密码上锁**：在随手记中为单篇笔记上锁后，硬盘上的文件会立即使用你设定的密码加密保存；即使开启了云端同步，上传到云存储桶里的也是加密后的文件。
+- **局域网共享严格限制在所选目录内**：开启 HTTP 文件共享时，访客只能访问你指定的那个共享文件夹（指向上级目录的 `..` 路径与指向目录外的快捷方式/软链接均会被拦截），连续输错 PIN 口令的设备也会被自动限流。
 
-- **防目录穿越与防符号链接逃逸**：所有请求路径均经由 `sysfallback.ConfineLocalPathWithSymlinkCheck` 逐级校验，拦截 `..` 穿越、空字节、Windows 保留设备名（`CON`、`NUL`、`COM1` 等）以及指向共享根目录外部的符号链接。
-- **PIN 鉴权与防爆破限流**：采用 HMAC-SHA256 签名令牌与恒定时间比对，配合按客户端 IP 失败计数限流及 `http.MaxBytesReader` 请求体上限保护。
+## 什么时候会请求系统权限
 
-## 在线更新最小权限提权链（`pkg/updater`）
+日常使用 `myL4uncher` 的所有功能均只需普通用户权限。仅在以下两种场景下会看到系统授权提示：
 
-`myL4uncher` 日常运行完全无需管理员权限；仅在安装系统级软件包（`.deb` / `.rpm`）或写入受保护安装目录（如 `/opt/`、`/Applications/`、`Program Files`）时按需请求最小提权：
-1. **Linux**：依次尝试 `euid == 0` -> 设置页内联掩码 `sudo -S`（兼容 `doas`）密码输入 -> 免密 `sudo -n` / `doas -n` -> 桌面 Polkit `pkexec` 图形授权框。用户输入的 `sudo` 密码仅通过标准输入管道传递（绝不出现在进程命令行参数中），执行完毕立即从内存清空。
-2. **macOS**：目录可写时通过 `ditto` 执行 `.app` 包原子替换与失败回滚；`/Applications` 需要管理员权限时自动调用系统原生 `osascript` 授权弹窗。发布包采用固定 Bundle ID 签名（`scripts/sign_macos_bundle.sh`），避免升级后辅助功能（Accessibility）权限失效。
-3. **Windows**：通过独立分离的 PowerShell 升级脚本等待旧进程退出，预先将 `myl4uncher.exe` 重命名为 `myl4uncher.exe.old` 并保持原安装目录执行 `/S /D=<TargetDir>`；遇到 `Program Files` 权限限制时自动触发 UAC（`-Verb RunAs`），取消授权时自动回滚 `.exe.old`。
+1. **macOS 辅助功能权限（全局快捷键）**：macOS 系统要求授予辅助功能权限后，软件才能在其他程序处于前台时响应 `Alt+Space` 与 `Alt+Shift+C` 呼出热键。
+2. **安装软件更新时的管理员授权**：
+   - 当 `myL4uncher` 安装在受系统保护的目录中（例如 Linux 的 `.deb` / `.rpm` 系统软件包或 `/opt/` 目录、macOS 的 `/Applications/` 应用程序目录、Windows 的 `Program Files` 目录）时，替换旧版本需要管理员权限。
+   - 在 Linux 上会优先调用桌面自带的图形授权弹窗；若当前桌面环境没有图形授权框，设置页会直接在更新卡片内显示密码输入框供你通过 `sudo` 完成安装（安装结束后密码立即丢弃，不会留存）。macOS 与 Windows 则使用系统标准的管理员授权 / UAC 提示框。

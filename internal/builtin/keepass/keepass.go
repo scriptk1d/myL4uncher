@@ -13,9 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
@@ -24,6 +21,9 @@ import (
 	kp "github.com/scriptk1d/myL4uncher/pkg/keepass"
 	"github.com/scriptk1d/myL4uncher/pkg/totp"
 	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/desktop"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 type unlockedVault struct {
@@ -54,8 +54,8 @@ func (p *Provider) Manifest() core.ToolManifest {
 		ID:            "keepass",
 		Name:          "KeePass Vault",
 		NameZH:        "KeePass 密码库",
-		Description:   "Pure-Go KDBX 3.1/4.x KeePass vault manager with Argon2id/AES-KDF, keyfiles, and live TOTP",
-		DescriptionZH: "纯 Go 原生 KDBX 3.1/4.x 密码库管理器，支持 Argon2id、密钥文件解锁、分组树编辑与实时 TOTP 动态口令",
+		Description:   "Open and manage KeePass (.kdbx) password vaults with keyfile unlock and live 2FA codes",
+		DescriptionZH: "打开与管理 KeePass (.kdbx) 密码库，支持密钥文件解锁、分组整理与实时两步验证码",
 		Icon:          uikit.IconShield,
 		Features: []core.FeatureSpec{
 			{
@@ -220,7 +220,7 @@ func (p *Provider) DynamicCandidates(query string, _ core.Payload) []core.Candid
 							if host.HideLauncher != nil {
 								host.HideLauncher()
 							}
-							_ = mygo.Shell.OpenExternal(itCopy.urlStr)
+							_ = desktop.Shell.OpenExternal(itCopy.urlStr)
 						},
 					})
 				}
@@ -1176,19 +1176,19 @@ func (ks *keepassSession) renderAuthScreen() {
 						Label("KDBX Path").
 						Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
 					uikit.SecondaryButtonSM(i18n.TFunc("选择…", "Browse…"), func() {
-						win := mygo.CurrentWindow()
+						win := desktop.CurrentWindow()
 						isCreate := ks.panelMode.Peek() == 1
 						go func() {
 							if isCreate {
-								p, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, DefaultPath: "vault.kdbx"})
+								p, err := desktop.Dialog.Save(desktop.SaveDialogOptions{Parent: win, DefaultPath: "vault.kdbx"})
 								if err == nil && p != "" && win != nil {
 									win.Update(func() { ks.dbPathSig.Set(p) })
 								}
 							} else {
-								paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+								paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{
 									Parent:  win,
 									Title:   "Select KeePass .kdbx Database",
-									Filters: []mygo.FileFilter{{Name: "KeePass KDBX", Extensions: []string{"kdbx"}}},
+									Filters: []desktop.FileFilter{{Name: "KeePass KDBX", Extensions: []string{"kdbx"}}},
 								})
 								if err == nil && len(paths) > 0 && win != nil {
 									win.Update(func() { ks.dbPathSig.Set(paths[0]) })
@@ -1265,9 +1265,9 @@ func (ks *keepassSession) renderAuthScreen() {
 						uikit.SecondaryButtonSM(i18n.TFunc("清除", "Clear"), func() { ks.keyFileSig.Set("") })
 					})
 					uikit.SecondaryButtonSM(i18n.TFunc("选择…", "Browse…"), func() {
-						win := mygo.CurrentWindow()
+						win := desktop.CurrentWindow()
 						go func() {
-							paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Select Key File"})
+							paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{Parent: win, Title: "Select Key File"})
 							if err == nil && len(paths) > 0 && win != nil {
 								win.Update(func() { ks.keyFileSig.Set(paths[0]) })
 							}
@@ -1607,7 +1607,7 @@ func (ks *keepassSession) renderEntryListColumn() {
 						}
 						if strings.TrimSpace(rCopy.urlStr) != "" {
 							m.Item(i18n.T("在浏览器打开网址", "Open URL in Browser")).OnClick(func() {
-								_ = mygo.Shell.OpenExternal(strings.TrimSpace(rCopy.urlStr))
+								_ = desktop.Shell.OpenExternal(strings.TrimSpace(rCopy.urlStr))
 							})
 						}
 						m.Separator()
@@ -1728,7 +1728,7 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 						})
 						uikit.SecondaryButtonSM(i18n.TFunc("打开", "Open"), func() {
 							if u := strings.TrimSpace(ks.edURL.Peek()); u != "" {
-								_ = mygo.Shell.OpenExternal(u)
+								_ = desktop.Shell.OpenExternal(u)
 							}
 						})
 					})

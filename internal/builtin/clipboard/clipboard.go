@@ -7,15 +7,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/code"
+	"github.com/scriptk1d/nothing/desktop"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Provider exposes the Clipboard History Manager built-in tool.
@@ -74,10 +74,10 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		filterMode: ui.NewSignal(0),
 		chosenID:   ui.NewSignal(""),
 		splitWidth: ui.NewSignal[float32](300),
-		previewBuf: editor.NewBuffer(""),
+		previewBuf: code.NewBuffer(""),
 		bitmaps:    map[string]*ui.Bitmap{},
 	}
-	sess.previewState = &editor.State{
+	sess.previewState = &code.State{
 		Buffer:   sess.previewBuf,
 		ReadOnly: true,
 	}
@@ -96,8 +96,8 @@ type clipSession struct {
 	chosenID     *ui.Signal[string]
 	splitWidth   *ui.Signal[float32]
 	listEl       *ui.ListElement[store.ClipEntry, string]
-	previewBuf   *editor.Buffer
-	previewState *editor.State
+	previewBuf   *code.Buffer
+	previewState *code.State
 	bitmaps      map[string]*ui.Bitmap
 	postMain     atomic.Pointer[func(func())]
 	unsub        func()
@@ -160,12 +160,12 @@ func (cs *clipSession) restoreSelected() {
 	}
 	switch entry.Kind {
 	case store.ClipText:
-		mygo.Clipboard.WriteText(entry.Text)
+		desktop.Clipboard.WriteText(entry.Text)
 	case store.ClipFiles:
-		_ = mygo.Clipboard.WriteFiles(entry.Files...)
+		_ = desktop.Clipboard.WriteFiles(entry.Files...)
 	case store.ClipImage:
 		if data, err := cs.clipStore.ReadBlob(entry); err == nil {
-			_ = mygo.Clipboard.WriteImage(data)
+			_ = desktop.Clipboard.WriteImage(data)
 		}
 	}
 	if cs.ctx.Toast != nil {
@@ -307,7 +307,7 @@ func (cs *clipSession) Render() {
 	})
 }
 
-func syncPreviewBuffer(buf *editor.Buffer, items []store.ClipEntry, id string) {
+func syncPreviewBuffer(buf *code.Buffer, items []store.ClipEntry, id string) {
 	idx := slices.IndexFunc(items, func(e store.ClipEntry) bool { return e.ID == id })
 	if idx >= 0 && items[idx].Kind == store.ClipText {
 		buf.Reset(items[idx].Text)
@@ -454,7 +454,7 @@ func (cs *clipSession) renderPreviewPane() {
 
 				switch entry.Kind {
 				case store.ClipText:
-					editor.View(cs.previewState).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
+					code.View(cs.previewState).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
 				case store.ClipImage:
 					ui.ScrollView().Style(s.Grow(1)).Children(func() {
 						if bmp := cs.loadBitmap(entry); bmp != nil {
@@ -470,7 +470,7 @@ func (cs *clipSession) renderPreviewPane() {
 							ui.Row().Style(uikit.CardRow).Children(func() {
 								ui.Icon(uikit.IconFolder)
 								ui.Text(pCopy).Style(s.Grow(1), s.SingleLine(true), s.FontSize(12))
-								uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() { _ = mygo.Shell.RevealItem(pCopy) })
+								uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() { _ = desktop.Shell.RevealItem(pCopy) })
 							})
 						}
 					})

@@ -1,6 +1,6 @@
 package i18n
 
-import "github.com/egoist/mygo/ui"
+import "github.com/scriptk1d/nothing/ui"
 
 // LangSignal holds the active UI language ("zh-CN" or "en-US") shared across all views.
 var LangSignal = ui.NewSignal("zh-CN")

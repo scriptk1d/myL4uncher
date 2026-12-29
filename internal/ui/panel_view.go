@@ -6,14 +6,13 @@ import (
 	"strconv"
 	"strings"
 
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/command"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/palette"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 const (
@@ -38,7 +37,7 @@ func MatchesAccelerator(mods ui.Modifiers, key ui.Key, accel string) bool {
 	return relevant == ks.Mods && key == ks.Key
 }
 
-// PanelCallbacks connects the pure mygo/ui PanelController to OS window operations.
+// PanelCallbacks connects the pure nothing/ui PanelController to OS window operations.
 type PanelCallbacks struct {
 	OnHide           func()
 	OnDragArm        func()
@@ -68,6 +67,7 @@ type PanelController struct {
 	ChosenID       *ui.Signal[string]
 	ShortcutHint   *ui.Signal[string]
 	VisibleHeight  *ui.Signal[int]
+	Cloaked        *ui.Signal[bool]
 	FixedCanvas    bool
 
 	candidates       *ui.Memo[[]core.Candidate]
@@ -103,6 +103,7 @@ func NewPanelController(registry *core.Registry, cb PanelCallbacks) *PanelContro
 		ChosenID:       ui.NewSignal(""),
 		ShortcutHint:   ui.NewSignal("Alt+Space"),
 		VisibleHeight:  ui.NewSignal(PanelCompactHeight),
+		Cloaked:        ui.NewSignal(false),
 		paletteCtrl:    pal,
 	}
 }
@@ -256,10 +257,14 @@ func (p *PanelController) makeSessionContext(featureCode, query string, payload 
 		Payload:        payload,
 		SubInput:       p.SubInput,
 		SubPlaceholder: p.SubPlaceholder,
-		OpenSettings:   func() { if p.cb.OnOpenSettings != nil { p.cb.OnOpenSettings() } },
-		RequestHide:    p.hide,
-		RequestExit:    p.ExitSession,
-		DetachWindow:   p.DetachActive,
+		OpenSettings: func() {
+			if p.cb.OnOpenSettings != nil {
+				p.cb.OnOpenSettings()
+			}
+		},
+		RequestHide:  p.hide,
+		RequestExit:  p.ExitSession,
+		DetachWindow: p.DetachActive,
 		SwitchFeature: func(nextCode string, nextPayload core.Payload) {
 			p.MountFeature(nextCode, nextPayload)
 		},
@@ -523,8 +528,15 @@ func (p *PanelController) View() {
 					s.Overflow(s.Clip),
 					s.Dynamic(func() s.Attr {
 						h := p.VisibleHeight.Get()
+						cloaked := p.Cloaked != nil && p.Cloaked.Get()
 						if p.FixedCanvas && h > 0 {
+							if cloaked {
+								return s.Of(s.Height(float32(h)), s.Opacity(0))
+							}
 							return s.Height(float32(h))
+						}
+						if cloaked {
+							return s.Of(s.Height(s.Fill), s.Opacity(0))
 						}
 						return s.Height(s.Fill)
 					}),
@@ -983,7 +995,7 @@ func (p *PanelController) mountActionPalette() {
 			out = append(out,
 				palette.Entry{
 					ID: "sys:detach", Title: detachTitle, Detail: detachDetail,
-					Keywords: "detach window float", Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyD},
+					Keywords: "detach window float", Shortcut: palette.Shortcut{Mods: ui.Cmd, Key: ui.KeyD},
 					OnSelect: p.DetachActive,
 				},
 				palette.Entry{
@@ -1033,7 +1045,7 @@ func (p *PanelController) mountActionPalette() {
 				ID:       "sys:settings",
 				Title:    setTitle,
 				Keywords: "settings preferences hotkeys 设置",
-				Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyComma},
+				Shortcut: palette.Shortcut{Mods: ui.Cmd, Key: ui.KeyComma},
 				OnSelect: func() {
 					p.hide()
 					p.cb.OnOpenSettings()

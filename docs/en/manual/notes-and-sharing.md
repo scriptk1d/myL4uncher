@@ -1,15 +1,24 @@
-# Color & Image Inspector, Encrypted Markdown Notes & S3/OSS Cloud Sync
+# Color & Image Tools, Markdown Notes & Cloud Sync
 
-> **Language**: English | [简体中文](../../zh-CN/manual/notes-and-sharing.md) · [Docs Home](../README.md)
+> **Language**: English | [简体中文](../../zh-CN/manual/notes-and-sharing.md) · [Manual Home](../README.md)
 
-## Color Picker & Image Inspector (`color.convert`, `color.image_info`)
+## Color Picker & Converter (`color`)
 
-- **Color Converter (`color.convert`)**: Triggered automatically on `#HEX`, `rgb(...)`, or `hsl(...)` strings (or keyword `color`). Synchronizes HSV picker sliders with `HEX`, `RGB`, `HSL`, perceptual `OKLCH`, and WCAG foreground/background contrast ratios.
-- **Image Inspector & Dominant Palette (`color.image_info`)**: Triggered when an image is in the clipboard or selected as a file (or keyword `imginfo`). Displays pixel dimensions, aspect ratio, format, byte size, and extracted dominant color swatches (`HEX`, `RGB`, `OKLCH`, coverage `%`) with 1-click copy or handoff to the Color Converter.
+Paste any color value (`#4F7CFF`, `rgb(79, 124, 255)`, `hsl(...)`) into the search bar or type `color`:
+- Adjust hue, saturation, and brightness sliders interactively.
+- Copy synchronized **HEX**, **RGB**, **RGBA**, **HSL**, **OKLCH**, and **CSS Variable** formats in one click.
+- Check readability instantly with built-in white-text and black-text **Contrast Ratio** ratings (`AAA` / `AA`).
 
-## Tree Markdown Notes & Per-Note Encryption (`notes.scratchpad`)
+## Image Info & Palette Extractor (`imginfo`)
 
-Open inline via keyword `note` / `pad` (or detach with `Cmd/Ctrl+D` as an Always-on-Top scratchpad):
-- **Nested Folder Tree & View Modes**: Organize notes into nested folders, filter by title/path, and switch seamlessly between **Edit**, **Split**, and **Markdown Preview** modes.
-- **Per-Note `AES-256-GCM` Encryption (`.md.enc`)**: Lock individual sensitive notes with an independent passphrase (`PBKDF2-HMAC-SHA256` key derivation + authenticated `AES-256-GCM` payload). Plain `.md` notes remain directly readable by external editors.
-- **Multi-Vendor S3 / OSS Cloud Sync**: Configure **Aliyun OSS**, **Tencent COS**, **AWS S3**, **Cloudflare R2**, or **MinIO / Custom S3** in **Settings -> Notes & OSS Sync** (supports both virtual-hosted and path-style addressing, background periodic sync, and edit-triggered queue flushing).
+Copy a screenshot to your clipboard or select an image file, then open **Image Inspector**:
+- View pixel dimensions, aspect ratio, format, and file size, or save clipboard screenshots straight to a `.png` file.
+- Automatically extracts the image's **top 6 dominant colors** with percentage share—click any swatch to copy its HEX code or open it in the Color Picker.
+
+## Markdown Notes & Cloud Sync (`note` / `pad`)
+
+Type `note` or `pad` to open your scratchpad (press **`Cmd/Ctrl+D`** anytime to float it as an Always-on-Top sticky window):
+- **Folders & Standard `.md` Files**: Organize notes into nested folders on the left. Plain notes are saved as regular `.md` files in your notes folder so you can back them up or edit them in any external Markdown editor.
+- **Edit, Split & Preview**: Switch between distraction-free Markdown editing, side-by-side live preview, or full reading view.
+- **Per-Note Password Lock**: Need to store sensitive snippets or recovery codes? Click **Encrypt** on any individual note to lock it with its own password. Unlock it whenever you need, lock it again with one click, or remove password protection later.
+- **Cloud Object Storage Sync (Optional)**: Under **Settings -> Notes & OSS Sync**, connect **Aliyun OSS**, **Tencent COS**, **AWS S3**, **Cloudflare R2**, or **MinIO / S3-compatible storage** to sync both plain and password-locked notes across your computers automatically.

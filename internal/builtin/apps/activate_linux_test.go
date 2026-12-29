@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/godbus/dbus/v5"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
 func writeFakeProcEntry(t *testing.T, procRoot string, pid, ppid int, comm, exeTarget string, cmdline []string, env []string) {
@@ -94,7 +94,7 @@ func TestPopulateLinuxPIDsWrapperAndTerminalIsolation(t *testing.T) {
 	)
 
 	// Verify Vitis wrapper + JVM descendant matching.
-	vitisSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	vitisSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Vitis 2025.2",
 		ID:   "Vitis 2025.2_1793988255523.desktop",
 		Path: "/home/user/.local/share/applications/Vitis 2025.2_1793988255523.desktop",
@@ -116,7 +116,7 @@ func TestPopulateLinuxPIDsWrapperAndTerminalIsolation(t *testing.T) {
 	}
 
 	// Verify reparented GIO_LAUNCHED_DESKTOP_FILE matching.
-	pdmSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	pdmSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "PDM 2025.2",
 		ID:   "PDM 2025.2_1793988255539.desktop",
 		Path: "/home/user/.local/share/applications/PDM 2025.2_1793988255539.desktop",
@@ -127,7 +127,7 @@ func TestPopulateLinuxPIDsWrapperAndTerminalIsolation(t *testing.T) {
 	}
 
 	// Verify TerminalEmulator never claims child GUI apps launched inside its shell.
-	xtermSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	xtermSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "XTerm",
 		ID:   "xterm.desktop",
 		Path: "/usr/share/applications/xterm.desktop",
@@ -277,7 +277,7 @@ func TestLiveKWinDBusScriptingActivation(t *testing.T) {
 	}
 
 	// 1. Hit: Firefox window exists (minimized) -> must be selected & activated.
-	ffSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	ffSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Firefox",
 		ID:   "org.mozilla.firefox.desktop",
 		Path: "/usr/share/applications/org.mozilla.firefox.desktop",
@@ -306,7 +306,7 @@ func TestLiveKWinDBusScriptingActivation(t *testing.T) {
 	}
 
 	// 2. Miss: GIMP has no open window -> handled=true, activated=false.
-	gimpSpec := BuildAppMatchSpec(mygo.InstalledApp{
+	gimpSpec := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "GIMP",
 		ID:   "gimp.desktop",
 		Path: "/usr/share/applications/gimp.desktop",
@@ -436,7 +436,7 @@ func TestLiveX11EWMHOpenboxWindowActivation(t *testing.T) {
 	}
 
 	// Ensure Window B currently holds focus before activating Window A.
-	targetB := BuildAppMatchSpec(mygo.InstalledApp{
+	targetB := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Distraction App",
 		ID:   "distraction.desktop",
 		Path: "/usr/share/applications/distraction.desktop",
@@ -447,7 +447,7 @@ func TestLiveX11EWMHOpenboxWindowActivation(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 
 	// Now activate Window A via tryActivateX11EWMH and verify Openbox updates _NET_ACTIVE_WINDOW to widA.
-	targetA := BuildAppMatchSpec(mygo.InstalledApp{
+	targetA := BuildAppMatchSpec(desktop.InstalledApp{
 		Name: "Target Editor",
 		ID:   "targeteditor.desktop",
 		Path: "/usr/share/applications/targeteditor.desktop",

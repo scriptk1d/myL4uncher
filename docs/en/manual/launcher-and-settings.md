@@ -1,26 +1,32 @@
-# Omni-Bar Launcher, Super Panel & Visual Settings
+# Search Bar, Super Panel & Settings
 
-> **Language**: English | [简体中文](../../zh-CN/manual/launcher-and-settings.md) · [Docs Home](../README.md)
+> **Language**: English | [简体中文](../../zh-CN/manual/launcher-and-settings.md) · [Manual Home](../README.md)
 
-## Omni-Bar Workflow
+## Using the Main Search Bar
 
-- **Collapsed Summon**: Opens as a distraction-free single-line search bar (`720 x 56`). Press `Down` on an empty bar to unfold pinned and high-frecency tools.
-- **Attached Context Payloads**: Press `Cmd/Ctrl+Shift+V` (or enable **Auto-Attach Recent Clipboard Context** within `3–30s` in Settings) to attach clipboard text, files, or images as a payload token in the Omni-Bar.
-- **Action Palette & Live Theme Switcher**: Press `Cmd/Ctrl+K` inside the main panel or any detached tool window to search tool-specific actions or switch `nothing/theme` OKLab schemes live.
-- **In-Window Custom Context Menus**: Right-click the bolt handle, any text input, or any candidate row to open a solid opaque `0px` `PopoverMenu`.
+- **Summon & Dismiss**: Press `Alt+Space` once to open, and press `Alt+Space` again (or `Escape`) to close.
+- **Unfold Favorites**: Press the **Down Arrow** when the search box is empty to browse your pinned and most-used tools.
+- **Attach Clipboard Content**: Press `Cmd/Ctrl+Shift+V` to attach whatever is currently on your clipboard (text, files, or an image) to the search bar, then pick which tool should receive it. You can also turn on **Auto-Attach Recent Clipboard Context** (`3`–`30` seconds) in Settings.
+- **Right-Click Menus**: Right-click any search result to run it, open it in a separate window, pin/unpin it from the Super Panel, or copy its title/details. Right-click the lightning bolt icon to pin the bar open or jump to Settings.
+- **Quick Actions & Themes (`Cmd/Ctrl+K`)**: Press `Cmd/Ctrl+K` inside the search bar or any tool window to run tool actions or preview and switch color schemes on the fly.
 
-## Cursor-Anchored Super Panel (`Alt+Shift+C`)
+## Using the Super Panel (`Alt+Shift+C`)
 
-Summons a compact `340 x 400` floating action list at the current pointer location:
-- Automatically scores semantic triggers (`TriggerImage`, `TriggerFiles`, `TriggerRegex` for JSON/JWT/Base64/UUID/Timestamp/Color/URL/Math) above pinned defaults.
-- Press `1`–`9` or `Enter` to execute immediately; right-click any candidate in the main launcher to pin or unpin it from the Super Panel.
+Press `Alt+Shift+C` anywhere to open a compact action menu right at your mouse cursor:
+- `myL4uncher` inspects what is currently on your clipboard and puts matching tools at the top—such as **JSON Formatter** for JSON text, **JWT Decoder** for tokens, **Color Picker** for `#HEX` codes, **Image Inspector** for screenshots, or **File Checksum / Diff** for copied files.
+- Below matched actions, you will always find the tools you pinned for quick access.
+- Press number keys `1`–`9` or click any row to launch immediately.
 
-## Visual Settings Center (`Cmd/Ctrl+,`)
+## Settings Center (`Cmd/Ctrl+,`)
 
-Organized into six sections on the left navigation rail:
-1. **General & Appearance**: Interface language (`en-US` / `zh-CN`), theme mode (`System` / `Light` / `Dark` / `Preset Scheme`), 400+ `nothing` OKLab schemes, UI Zoom (`80%`–`150%`), live summon position preview & `X/Y` inputs, Silent Startup, Hide on Blur, Open at Login, and clipboard retention limits.
-2. **Global Shortcuts**: Click-to-record `ui.ShortcutRecorder` bindings for Main Summon, Super Panel, and 12 direct tool hotkeys with live duplicate-chord conflict detection (`nothing/keymap.DetectConflicts`).
-3. **Built-in Tools**: Searchable list to toggle Super Panel pinning, enable/disable individual features, and bind comma-separated custom trigger aliases.
-4. **Web Search Bangs**: Add, edit, or reset `<prefix> <query>` search shortcuts (`g`, `gh`, `ddg`, `wiki`, `pkg`, etc.).
-5. **Notes & OSS Sync**: Choose the local Markdown notes directory and configure S3-compatible cloud synchronization.
-6. **Index & About**: Configure extra application scan directories and glob exclusion patterns, rebuild the app index, clear clipboard/frecency data, and run **Online Updates (GitHub Releases)**.
+- **General & Appearance**:
+  - Switch between **English** and **简体中文**.
+  - Choose **System**, **Light**, **Dark**, or pick a specific **Color Scheme** (`Catppuccin Mocha`, `Tokyo Night`, `Dracula`, `Nord`, `Gruvbox Dark`, `Catppuccin Latte`, and many more).
+  - Adjust **Interface Zoom Scale** (`80%` to `150%`).
+  - Configure **Summon Position** (**Top Center** with height slider, **Screen Center**, **Near Cursor**, or **Custom Coordinates**) and click **Show & Preview** to see changes live.
+  - Toggle **Silent Tray Startup**, **Auto-Hide When Focus Is Lost**, **Launch at System Login**, and clipboard history retention (`50`–`500` items).
+- **Global Shortcuts**: Click any shortcut box to record a new key combination (press `Backspace` to clear or `Default` to restore). Duplicate shortcuts are highlighted automatically so you never bind two actions to the same keys.
+- **Built-in Tools**: Search all built-in tools, toggle whether each tool appears in the Super Panel or is enabled, and add your own comma-separated trigger keywords (for example, `j, fmt` for JSON Formatter).
+- **Web Search Bangs**: Customize short search prefixes (such as `g`, `gh`, `ddg`, `wiki`) or add internal company search URLs using `%s` as the query placeholder.
+- **Notes & OSS Sync**: Pick where your Markdown notes folder is stored on disk and optionally configure cloud synchronization.
+- **Index & About**: Add extra application folders to scan, exclude unwanted paths or patterns (such as `*uninstall*`), clear clipboard or usage history, open your local data folder, and check for **Online Updates** across **Stable** or **Pre-release** channels.

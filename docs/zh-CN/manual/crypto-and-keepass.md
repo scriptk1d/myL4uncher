@@ -1,21 +1,21 @@
-# 83+ 算子密码学工作台、JSON/Diff 工作室与 KeePass KDBX 密码库
+# 编码转换、JSON/文本对比与 KeePass 密码库
 
-> **语言**: [English](../../en/manual/crypto-and-keepass.md) | 简体中文 · [文档首页](../README.md)
+> **语言**: [English](../../en/manual/crypto-and-keepass.md) | 简体中文 · [手册首页](../README.md)
 
-## 密码学与编码工作台（`crypto.workbench`）
+## 密码学与编码工作台（`crypto`）
 
-基于纯 Go `pkg/cryptolab` 引擎构建，多步配方流水线在后台协程异步执行并支持代际取消（零 UI 卡顿）：
-- **83+ 内置算子分类**：
-  - **对称加密**：AES-GCM、AES-CBC、AES-CTR、ChaCha20-Poly1305、XChaCha20-Poly1305、3DES。
-  - **非对称加密与签名证书**：RSA-OAEP/PSS/PKCS1v15、ECDSA（P-256/P-384/P-521）、Ed25519 密钥生成/签名/验签、X25519 密钥交换、PEM/DER 与 X.509 证书指纹解析、SSH 公钥指纹解析、JWT 解码/签发/验签。
-  - **哈希、MAC 与密钥派生（KDF）**：MD5、SHA-1、SHA-224/256/384/512、SHA3-256/512、BLAKE2b/2s、CRC32/64、Adler32、HMAC、HKDF、PBKDF2、Argon2id/Argon2i、Scrypt、Bcrypt。
-  - **编码、压缩与生成器**：Base64/Base64URL、Base32、Base58、Hex/Hexdump、URL 编解码、HTML 实体、Unicode 转义、Punycode、Gzip/Zlib/Deflate/Zstd 压缩解压、CSPRNG 安全随机 UUIDv4/v7、NanoID、密码生成器、信息熵分析、CIDR 子网计算及自定义配方保存。
-- **JSON 格式化与路径查询（`crypto.json`）**：语法高亮美化、压缩、键排序、JSONPath 表达式提取以及一键生成 Go `struct` 类型定义。
-- **文本与代码 Diff 对比（`crypto.diff`）**：基于 `mygo/ui/editor.DiffView` 支持双栏与合并视图切换、忽略空白差异及双文件载荷自动加载对比。
+输入 `crypto`（或直接输入 `json`、`diff`、`base64`、`jwt`、`hash`、`ts`、`uuid`、`regex`）打开多标签工作台：
 
-## KeePass `.kdbx` 密码库管理器（`keepass.vault`）
+- **多步组合流水线**：从 80+ 种常用处理步骤中自由拖拽串联——涵盖 Base64/Hex/URL/HTML/Unicode 编解码、AES/ChaCha20 加解密、RSA/ECDSA/Ed25519 签名验签、SSL 证书与 SSH 公钥查看、Gzip/Zlib/Zstd 压缩解压、子网掩码 CIDR 计算以及随机密码/UUID 生成。常用步骤组合可保存为自定义配方，也可点 **反向逆推** 一键把编码流程反过来解码。
+- **JSON 格式化与提取（`json`）**：一键美化缩进、压缩单行、按字母排序字段，输入类似 `items[0].name` 的路径即可提取深层字段值，还可从 JSON 样例生成结构定义。
+- **文本与文件差异对比（`diff`）**：支持 **双栏并排** 与 **合并视图** 对比两段文字或两个本地文件，可开启 **忽略空白** 只看实质内容改动。
+- **高频独立小工具**：内置专门的 **文件/文本哈希校验**（MD5 / SHA-1 / SHA-256 / SHA-512）、**JWT 令牌查看**、**时间戳与日期互转**（平时在主搜索框直接输入 `now` 回车即可复制当前秒级时间戳）、**批量 UUID / 随机密码生成** 与 **正则表达式实时测试** 标签页。
 
-基于纯 Go `pkg/keepass` 与 `pkg/totp` 构建：
-- **完整兼容 KDBX `3.1` / `4.0` / `4.1`**：支持主密码、XML v1/v2 密钥文件（含 32 字节 SHA-256 校验）、十六进制及原始二进制密钥文件；支持高迭代 Argon2id / Argon2d（含 SIMD 快速路径及与标准 `libargon2` 一致的非整除通道兼容）与 AES-KDF，以及 AES-256-CBC / ChaCha20 加密算法。
-- **无损保存承诺**：新建、编辑分组与条目后保存时，严格保持原密码库的 KDBX 版本号、加密算法、KDF 内存/迭代/并发参数及扩展 `CustomData` 字段不被降级或丢失。
-- **实时 RFC 6238 TOTP 动态口令**：自动解析条目中的 `otpauth://totp/...` 配置（支持 `SHA1`/`SHA256`/`SHA512`、6–8 位及自定义周期），每秒实时刷新验证码并支持一键复制。
+## KeePass 密码库管理器（`kdbx` / `keepass`）
+
+输入 `kdbx` 或 `keepass`（或选中本地 `.kdbx` 文件）即可离线管理所有账号密码：
+
+- **打开或新建标准 `.kdbx` 密码库**：兼容主流 KeePass 客户端创建的 `3.1` 与 `4.x` 密码库，支持 **主密码**、**密钥文件** 或两者组合解锁。
+- **分组树整理与极速检索**：左侧按文件夹分组浏览，顶部输入关键词瞬间检索标题、用户名与网址；在任意账号条目上右键即可一键复制用户名、密码、两步验证码或直接在浏览器打开登录页。
+- **安心编辑与跨软件兼容**：支持新建/修改分组与条目、自动生成高强度随机密码；保存时完整保留密码库原有的加密格式与扩展字段，不影响你在手机或其他电脑客户端上继续打开同一个 `.kdbx` 文件。
+- **实时两步验证码 (TOTP)**：配置了两步验证密钥的条目会每秒自动刷新 6–8 位动态验证码与倒计时，点击即可复制。

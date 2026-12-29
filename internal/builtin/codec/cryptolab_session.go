@@ -16,14 +16,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/cryptolab"
+	"github.com/scriptk1d/nothing/desktop"
+	s "github.com/scriptk1d/nothing/style"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 const (
@@ -276,7 +276,7 @@ func customRecipesFilePath() string {
 	if custom := strings.TrimSpace(os.Getenv("MYL4UNCHER_DATA_DIR")); custom != "" {
 		return filepath.Join(custom, "crypto_recipes.json")
 	}
-	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil && dir != "" {
+	if dir, err := desktop.App.Path(desktop.PathUserData); err == nil && dir != "" {
 		return filepath.Join(dir, "crypto_recipes.json")
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
@@ -435,9 +435,11 @@ func newCryptoWorkbenchSession(ctx core.SessionContext) *cryptoWorkbenchSession 
 	return cw
 }
 
-func (cw *cryptoWorkbenchSession) ManifestID() string            { return "crypto_workbench" }
-func (cw *cryptoWorkbenchSession) FeatureCode() string           { return "crypto.workbench" }
-func (cw *cryptoWorkbenchSession) Title() string                 { return i18n.T("密码学与编码工作台", "Crypto & Encoding Workbench") }
+func (cw *cryptoWorkbenchSession) ManifestID() string  { return "crypto_workbench" }
+func (cw *cryptoWorkbenchSession) FeatureCode() string { return "crypto.workbench" }
+func (cw *cryptoWorkbenchSession) Title() string {
+	return i18n.T("密码学与编码工作台", "Crypto & Encoding Workbench")
+}
 func (cw *cryptoWorkbenchSession) Icon() *ui.SVG                 { return uikit.IconCode }
 func (cw *cryptoWorkbenchSession) PreferredWidth() int           { return 1240 }
 func (cw *cryptoWorkbenchSession) PreferredHeight() int          { return 700 }
@@ -733,7 +735,7 @@ func (cw *cryptoWorkbenchSession) runBake() {
 		cw.populateOutputs(res.Output, res.EntropyBitsPerByte, res.Traces, res.TotalMicros)
 	}
 
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	if win == nil {
 		res, bakeErr := cryptolab.Bake(context.Background(), inBytes, recipe)
 		applyResult(res, bakeErr)
@@ -919,9 +921,9 @@ func (cw *cryptoWorkbenchSession) copyOutput() {
 }
 
 func (cw *cryptoWorkbenchSession) loadInputFromFile() {
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Load Input File"})
+		paths, err := desktop.Dialog.Open(desktop.OpenDialogOptions{Parent: win, Title: "Load Input File"})
 		if err != nil || len(paths) == 0 {
 			return
 		}
@@ -961,9 +963,9 @@ func (cw *cryptoWorkbenchSession) saveOutputToFile() {
 	cw.mu.Lock()
 	raw := append([]byte(nil), cw.lastRawOut...)
 	cw.mu.Unlock()
-	win := mygo.CurrentWindow()
+	win := desktop.CurrentWindow()
 	go func() {
-		outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, DefaultPath: "crypto-output.bin"})
+		outPath, err := desktop.Dialog.Save(desktop.SaveDialogOptions{Parent: win, DefaultPath: "crypto-output.bin"})
 		if err != nil || outPath == "" {
 			return
 		}
@@ -1358,7 +1360,7 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 									})
 
 								ui.ButtonBase().
-									Label("Favorite " + opCopy.Name).
+									Label("Favorite "+opCopy.Name).
 									OnClick(func() { cw.toggleFavorite(opCopy.ID) }).
 									Style(uikit.SquareControl, s.Padding(0, 3), s.Cursor(s.CursorPointer)).
 									Children(func() {
@@ -1366,7 +1368,7 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 									})
 
 								ui.ButtonBase().
-									Label("Add " + opCopy.Name).
+									Label("Add "+opCopy.Name).
 									OnClick(func() { cw.appendStep(opCopy.ID, nil) }).
 									Style(uikit.SquareControl, s.Padding(0, 4), s.Cursor(s.CursorPointer)).
 									Children(func() {
@@ -1742,7 +1744,7 @@ func (cw *cryptoWorkbenchSession) renderStepCard(idx, total int, st *recipeStepU
 			if errStr != "" {
 				ui.Text(errStr).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Danger))
 			} else if badge != "" {
-				ui.Text("OK · " + badge).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+				ui.Text("OK · "+badge).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 			}
 		})
 	})
@@ -1769,7 +1771,7 @@ func (cw *cryptoWorkbenchSession) renderIOColumn() {
 					}
 				}).Label("Input format").Style(uikit.SquareControl, s.Width(100))
 				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
-					if txt := mygo.Clipboard.ReadText(); txt != "" {
+					if txt := desktop.Clipboard.ReadText(); txt != "" {
 						cw.mu.Lock()
 						cw.rawInOverride = nil
 						cw.rawInDisplaySnap = ""

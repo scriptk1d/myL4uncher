@@ -5,15 +5,15 @@ import (
 	"runtime"
 	"strings"
 
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/card"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
+	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/theme"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // Global reactive `nothing` theme and zoom controllers shared across all windows.

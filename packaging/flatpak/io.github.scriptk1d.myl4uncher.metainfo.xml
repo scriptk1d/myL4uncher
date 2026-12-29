@@ -5,7 +5,7 @@
   <project_license>MIT</project_license>
 
   <name>myL4uncher</name>
-  <summary>Pure-Go desktop productivity launcher and developer workbench</summary>
+  <summary>Desktop launcher and all-in-one productivity toolkit</summary>
 
   <developer id="io.github.scriptk1d">
     <name>scriptk1d</name>
@@ -15,16 +15,16 @@
 
   <description>
     <p>
-      myL4uncher is a pure-Go, zero-CGO native GPU desktop launcher and developer
-      efficiency suite built on MyGo and the nothing OKLab component system, with
-      zero WebView runtime dependencies.
+      myL4uncher is a fast desktop launcher and everyday productivity suite that puts
+      application search, quick calculations, clipboard management, password vaults,
+      notes, and local file sharing one shortcut away.
     </p>
     <ul>
-      <li>Instant application, filesystem, web bang, and Mandarin Pinyin launcher with frecency ranking</li>
-      <li>83-operation Crypto and Encoding Workbench with JSON Studio, Diff Viewer, JWT Inspector, and Multi-Hash</li>
-      <li>Standard KDBX 3.1, 4.0, and 4.1 KeePass Vault Manager with Argon2id/Argon2d, keyfiles, and live TOTP</li>
-      <li>Folder-tree Markdown Notes with per-note AES-256-GCM encryption and S3/OSS cloud sync</li>
-      <li>Multi-NIC HTTP Local File Share with PIN protection and interactive Local Network Topology analyzer</li>
+      <li>Launch applications, browse folders, and search the web with English and Pinyin keywords</li>
+      <li>Built-in calculator, unit converter, clipboard history, color picker, and image palette extractor</li>
+      <li>Encoding, formatting, file checksum, text comparison, and encryption workbench</li>
+      <li>KeePass (.kdbx) password vault manager with two-factor authentication codes</li>
+      <li>Folder-based Markdown notes with optional per-note password lock and cloud sync, plus LAN file sharing and network viewer</li>
     </ul>
   </description>
 
@@ -46,10 +46,16 @@
   </recommends>
 
   <releases>
-    <release version="0.2.0" date="2026-12-29">
-      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.2.0</url>
+    <release version="0.4.2" date="2026-12-29">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.4.2</url>
       <description>
-        <p>Solid opaque sharp-cornered nothing OKLab workbench, standard high-iteration KDBX compatibility, global custom menus, and cross-platform live panel positioning.</p>
+        <p>Instant zero-flash top-position search bar summon, redesigned launcher badge icon, refreshed user-focused manuals, and nothing v0.8.0 desktop platform alignment.</p>
+      </description>
+    </release>
+    <release version="0.4.1" date="2026-12-29">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.4.1</url>
+      <description>
+        <p>Improved in-app updates with administrator prompt support, smoother file browsing, shortcut conflict warnings, and complete user guides.</p>
       </description>
     </release>
   </releases>

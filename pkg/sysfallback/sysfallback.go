@@ -48,8 +48,8 @@ func PrependStandardPOSIXPath(script string) string {
 //     `/opt/homebrew/bin`, or `/run/current-system/sw/bin` are always located without hardcoded paths.
 //  2. When `useSudo`:
 //     - Tier 1 (`id -u == 0`): executes directly via `sh -c` without calling `sudo` (preventing failures on
-//       root containers, OpenWrt, Alpine root, or embedded boards where `sudo` is not installed).
-//     - Tier 2 (`sudo`): uses `sudo -n` (or `sudo -S -p ''` when `hasStdinPass` is true).
+//     root containers, OpenWrt, Alpine root, or embedded boards where `sudo` is not installed).
+//     - Tier 2 (`sudo`): uses `sudo -n` (or `sudo -S -p ”` when `hasStdinPass` is true).
 //     - Tier 3 (`doas`): automatically falls back to OpenDoas (`doas -n` or `doas`) on Alpine/BSD/Void targets.
 //     - Tier 4 (`su`): when `hasStdinPass` is true and neither `sudo` nor `doas` exists, falls back to `su root -c`.
 func WrapPOSIXPrivilegeCommand(innerCmd string, useSudo, hasStdinPass bool) string {

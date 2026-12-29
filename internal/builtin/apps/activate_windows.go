@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/egoist/mygo"
+	"github.com/scriptk1d/nothing/desktop"
 )
 
 var (
@@ -65,7 +65,7 @@ var excludedWinShellHosts = map[string]bool{
 	"lockapp":                 true,
 }
 
-func tryActivateExistingAppWindow(app mygo.InstalledApp, spec AppMatchSpec) bool {
+func tryActivateExistingAppWindow(app desktop.InstalledApp, spec AppMatchSpec) bool {
 	if strings.HasSuffix(strings.ToLower(app.Path), ".lnk") {
 		base := strings.ToLower(strings.TrimSuffix(filepath.Base(app.Path), filepath.Ext(app.Path)))
 		if !isGenericAppToken(base) {
@@ -85,8 +85,8 @@ func tryActivateExistingAppWindow(app mygo.InstalledApp, spec AppMatchSpec) bool
 	return focusWin32Window(uintptr(hwndVal))
 }
 
-func launchNewInstancePlatform(app mygo.InstalledApp) error {
-	return mygo.Shell.LaunchApp(app)
+func launchNewInstancePlatform(app desktop.InstalledApp) error {
+	return desktop.Shell.LaunchApp(app)
 }
 
 func enumerateWin32Windows() []WindowCandidate {

@@ -61,43 +61,23 @@
   },
   {
     "type": "inline",
-    "contents": "{\"Version\":\"v1.1.1\",\"Time\":\"2018-02-21T23:26:28Z\"}",
-    "dest": "go-mod-cache/cache/download/github.com/davecgh/go-spew/@v",
-    "dest-filename": "v1.1.1.info"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/github.com/davecgh/go-spew/@v/v1.1.1.mod",
-    "sha256": "bcb29393251237b79a17b6c19bf29134f43e8f438c3198988fcd461a1cdf05cc",
-    "dest": "go-mod-cache/cache/download/github.com/davecgh/go-spew/@v",
-    "dest-filename": "v1.1.1.mod"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/github.com/davecgh/go-spew/@v/v1.1.1.zip",
-    "sha256": "6b44a843951f371b7010c754ecc3cabefe815d5ced1c5b9409fb2d697e8a890d",
-    "dest": "go-mod-cache/cache/download/github.com/davecgh/go-spew/@v",
-    "dest-filename": "v1.1.1.zip"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"Version\":\"v0.11.1\",\"Time\":\"2026-09-18T20:30:34Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/ebitengine/purego\",\"Hash\":\"15800b5b0a4f3febc099cf663d75ab558a6db8f2\",\"Ref\":\"refs/tags/v0.11.1\"}}",
+    "contents": "{\"Version\":\"v0.11.3\",\"Time\":\"2026-11-01T13:56:10Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/ebitengine/purego\",\"Hash\":\"3fc0c5fee75d22b9514d778832e130f2697698a8\",\"Ref\":\"refs/tags/v0.11.3\"}}",
     "dest": "go-mod-cache/cache/download/github.com/ebitengine/purego/@v",
-    "dest-filename": "v0.11.1.info"
+    "dest-filename": "v0.11.3.info"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/ebitengine/purego/@v/v0.11.1.mod",
+    "url": "https://proxy.golang.org/github.com/ebitengine/purego/@v/v0.11.3.mod",
     "sha256": "b63c9137b0c2608c4cd43a0234cbaeb777bc0d43a29744f2058c1da82b6d358e",
     "dest": "go-mod-cache/cache/download/github.com/ebitengine/purego/@v",
-    "dest-filename": "v0.11.1.mod"
+    "dest-filename": "v0.11.3.mod"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/ebitengine/purego/@v/v0.11.1.zip",
-    "sha256": "f314003767757fd3c150029496aedbae2592b2d85b0e76db0f907f77f0170f26",
+    "url": "https://proxy.golang.org/github.com/ebitengine/purego/@v/v0.11.3.zip",
+    "sha256": "794b433246c662b29a0b48f2f07b1814bfe15ca61744de88f05d18d7795f77c2",
     "dest": "go-mod-cache/cache/download/github.com/ebitengine/purego/@v",
-    "dest-filename": "v0.11.1.zip"
+    "dest-filename": "v0.11.3.zip"
   },
   {
     "type": "inline",
@@ -161,23 +141,23 @@
   },
   {
     "type": "inline",
-    "contents": "{\"Version\":\"v5.1.0\",\"Time\":\"2022-02-27T11:53:47Z\"}",
+    "contents": "{\"Version\":\"v5.2.4\",\"Time\":\"2026-10-13T15:56:18Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/godbus/dbus\",\"Hash\":\"4e46d5eb6d1926b98ce405d4909cf3588698ace5\",\"Ref\":\"refs/tags/v5.2.4\"}}",
     "dest": "go-mod-cache/cache/download/github.com/godbus/dbus/v5/@v",
-    "dest-filename": "v5.1.0.info"
+    "dest-filename": "v5.2.4.info"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/godbus/dbus/v5/@v/v5.1.0.mod",
-    "sha256": "8743ea72fed21cc143c4a067408e21f7787610e662fdbe8d5943312ea8ae8816",
+    "url": "https://proxy.golang.org/github.com/godbus/dbus/v5/@v/v5.2.4.mod",
+    "sha256": "d008ac84f404c6fbc7a1f378099dd21794843d10d6cdc129cfc403d39656f5a6",
     "dest": "go-mod-cache/cache/download/github.com/godbus/dbus/v5/@v",
-    "dest-filename": "v5.1.0.mod"
+    "dest-filename": "v5.2.4.mod"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/godbus/dbus/v5/@v/v5.1.0.zip",
-    "sha256": "03dfa8e71089a6f477310d15c4d3a036d82d028532881b50fee254358e782ad9",
+    "url": "https://proxy.golang.org/github.com/godbus/dbus/v5/@v/v5.2.4.zip",
+    "sha256": "2a3a2996c274cbb735aa7f634dbcc0b292c0dff154447896d3a95955d078fb83",
     "dest": "go-mod-cache/cache/download/github.com/godbus/dbus/v5/@v",
-    "dest-filename": "v5.1.0.zip"
+    "dest-filename": "v5.2.4.zip"
   },
   {
     "type": "inline",
@@ -301,63 +281,23 @@
   },
   {
     "type": "inline",
-    "contents": "{\"Version\":\"v1.0.0\",\"Time\":\"2016-01-10T10:55:54Z\"}",
-    "dest": "go-mod-cache/cache/download/github.com/pmezard/go-difflib/@v",
-    "dest-filename": "v1.0.0.info"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/github.com/pmezard/go-difflib/@v/v1.0.0.mod",
-    "sha256": "74b2e766eb215377864d587badf57e95521f692d2a7860b3c7759093f9c9bec2",
-    "dest": "go-mod-cache/cache/download/github.com/pmezard/go-difflib/@v",
-    "dest-filename": "v1.0.0.mod"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/github.com/pmezard/go-difflib/@v/v1.0.0.zip",
-    "sha256": "de04cecc1a4b8d53e4357051026794bcbc54f2e6a260cfac508ce69d5d6457a0",
-    "dest": "go-mod-cache/cache/download/github.com/pmezard/go-difflib/@v",
-    "dest-filename": "v1.0.0.zip"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"Version\":\"v0.1.0\",\"Time\":\"2026-12-27T11:16:52Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/scriptk1d/nothing\",\"Hash\":\"f0f4535e7b9423915484cf18d47ef3da5c4ba0ac\",\"Ref\":\"refs/tags/v0.1.0\"}}",
+    "contents": "{\"Version\":\"v0.8.0\",\"Time\":\"2026-12-29T14:38:14Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/scriptk1d/nothing\",\"Hash\":\"d1e391da2b43f6f181015922b8c9a4f391297a69\",\"Ref\":\"refs/tags/v0.8.0\"}}",
     "dest": "go-mod-cache/cache/download/github.com/scriptk1d/nothing/@v",
-    "dest-filename": "v0.1.0.info"
+    "dest-filename": "v0.8.0.info"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.1.0.mod",
-    "sha256": "709dec07bf95b40c427b2d456f04047d0b90be2e45d8cc380d15f73a73fc44c2",
+    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.8.0.mod",
+    "sha256": "01ac286738d00165d38b03d66d518e950baf4c6b2dd90ed04f92d5ea13ccd368",
     "dest": "go-mod-cache/cache/download/github.com/scriptk1d/nothing/@v",
-    "dest-filename": "v0.1.0.mod"
+    "dest-filename": "v0.8.0.mod"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.1.0.zip",
-    "sha256": "f691204deea45c8f9fd9544edf440b506f948ece7356924922b97e8a9f1c3dc9",
+    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.8.0.zip",
+    "sha256": "1ad2b82939c7992c8bd2231a38d9b97d82052106ee5f630c462dae6e107f1a36",
     "dest": "go-mod-cache/cache/download/github.com/scriptk1d/nothing/@v",
-    "dest-filename": "v0.1.0.zip"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"Version\":\"v1.11.1\",\"Time\":\"2025-08-27T10:46:31Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/stretchr/testify\",\"Hash\":\"2a57335dc9cd6833daa820bc94d9b40c26a7917d\",\"Ref\":\"refs/tags/v1.11.1\"}}",
-    "dest": "go-mod-cache/cache/download/github.com/stretchr/testify/@v",
-    "dest-filename": "v1.11.1.info"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/github.com/stretchr/testify/@v/v1.11.1.mod",
-    "sha256": "5846af204043f29df285026109bf32db6519c3d7e1d5c3a65fefb174f9d81d33",
-    "dest": "go-mod-cache/cache/download/github.com/stretchr/testify/@v",
-    "dest-filename": "v1.11.1.mod"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/github.com/stretchr/testify/@v/v1.11.1.zip",
-    "sha256": "b7325b561ead5304b72b9f32aebc871ff49b3823667d530a49fd6c8f3adfc96e",
-    "dest": "go-mod-cache/cache/download/github.com/stretchr/testify/@v",
-    "dest-filename": "v1.11.1.zip"
+    "dest-filename": "v0.8.0.zip"
   },
   {
     "type": "inline",
@@ -638,25 +578,5 @@
     "sha256": "8709a234f7409f076fe077d6ff68952202a7a238b7212d094458efe988e7861c",
     "dest": "go-mod-cache/cache/download/golang.org/x/tools/@v",
     "dest-filename": "v0.53.0.zip"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"Version\":\"v3.0.1\",\"Time\":\"2022-05-27T08:35:30Z\"}",
-    "dest": "go-mod-cache/cache/download/gopkg.in/yaml.v3/@v",
-    "dest-filename": "v3.0.1.info"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/gopkg.in/yaml.v3/@v/v3.0.1.mod",
-    "sha256": "21579860a20306fcf43b1bd234d1fba319499c77611b71c05f9bf3ba90dab939",
-    "dest": "go-mod-cache/cache/download/gopkg.in/yaml.v3/@v",
-    "dest-filename": "v3.0.1.mod"
-  },
-  {
-    "type": "file",
-    "url": "https://proxy.golang.org/gopkg.in/yaml.v3/@v/v3.0.1.zip",
-    "sha256": "aab8fbc4e6300ea08e6afe1caea18a21c90c79f489f52c53e2f20431f1a9a015",
-    "dest": "go-mod-cache/cache/download/gopkg.in/yaml.v3/@v",
-    "dest-filename": "v3.0.1.zip"
   }
 ]

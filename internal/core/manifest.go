@@ -3,7 +3,7 @@ package core
 import (
 	"regexp"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/nothing/ui"
 )
 
 // TriggerKind classifies how a built-in feature (or future external extension) is matched.
@@ -118,21 +118,21 @@ type ActionItem struct {
 
 // SessionContext supplies host callbacks and reactive bindings to an active ToolSession.
 type SessionContext struct {
-	FeatureCode       string
-	Query             string
-	Payload           Payload
-	SubInput          *ui.Signal[string]
-	SubPlaceholder    *ui.Signal[string]
-	AlwaysOnTop       *ui.Signal[bool]
-	ToggleAlwaysOnTop func()
+	FeatureCode         string
+	Query               string
+	Payload             Payload
+	SubInput            *ui.Signal[string]
+	SubPlaceholder      *ui.Signal[string]
+	AlwaysOnTop         *ui.Signal[bool]
+	ToggleAlwaysOnTop   func()
 	OpenSettings        func()
 	OpenSettingsSection func(section string)
-	RequestHide    func()
-	RequestExit    func()
-	DetachWindow   func()
-	SwitchFeature  func(featureCode string, payload Payload)
-	Toast          func(msg string)
-	CopyText       func(text string)
+	RequestHide         func()
+	RequestExit         func()
+	DetachWindow        func()
+	SwitchFeature       func(featureCode string, payload Payload)
+	Toast               func(msg string)
+	CopyText            func(text string)
 }
 
 // ToolSession controls a live interactive tool view mounted inline or in a detached window.

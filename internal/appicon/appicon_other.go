@@ -2,8 +2,8 @@
 
 package appicon
 
-import "github.com/egoist/mygo"
+import "github.com/scriptk1d/nothing/desktop"
 
 func bootstrapPlatformAppIcon() {}
 
-func applyPlatformWindowIcon(_ *mygo.Window) {}
+func applyPlatformWindowIcon(_ *desktop.Window) {}
