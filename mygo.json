@@ -13,9 +13,7 @@
     "comment": "Pure-Go Desktop Productivity Launcher, Crypto Workbench, KeePass Vault, HTTP File Share, Network Topology & Encrypted Markdown Notes",
     "categories": [
       "Utility",
-      "Development",
-      "System",
-      "Network"
+      "Development"
     ],
     "webview": false,
     "command": "myl4uncher",
@@ -28,12 +26,17 @@
   "windows": {
     "displayName": "myL4uncher",
     "installDirName": "myL4uncher",
-    "icon": "assets/icon.ico"
+    "icon": "assets/icon.ico",
+    "installerInclude": "scripts/windows_installer_hooks.nsh"
   },
   "macos": {
     "minimumSystemVersion": "13.0",
     "dmgTitle": "myL4uncher",
-    "icon": "assets/icon.icns"
+    "icon": "assets/icon.icns",
+    "signCommand": "scripts/sign_macos_bundle.sh %1",
+    "infoPlist": {
+      "NSAccessibilityUsageDescription": "myL4uncher requires Accessibility access for global hotkeys and desktop launcher automation."
+    }
   },
   "icon": "assets/icon.png"
 }

@@ -84,7 +84,7 @@ func TestStandardHighIterKDBXUnlockRoundTripAndCustomMenu(t *testing.T) {
 	waitForTesterText(t, dt, "Prod SSH Gateway", 6*time.Second)
 	assertZeroUntracked(t, "keepass:high-iter-unlocked", dt)
 
-	// Right-click entry row: MUST open in-window custom PopoverMenu, NEVER native OS system menu.
+	// Right-click entry row: MUST open in-window custom PopoverMenu (visible in scene tree), NEVER native OS SystemMenu.
 	if err := dt.RightClick("Prod SSH Gateway"); err != nil {
 		t.Fatalf("RightClick entry failed: %v", err)
 	}
@@ -92,10 +92,10 @@ func TestStandardHighIterKDBXUnlockRoundTripAndCustomMenu(t *testing.T) {
 	if dt.SystemMenu() != nil {
 		t.Fatalf("expected custom in-window PopoverMenu on KeePass entry right-click, got native SystemMenu")
 	}
-	if len(dt.Menu()) == 0 {
-		t.Fatalf("expected non-empty custom PopoverMenu items on KeePass entry right-click")
+	if !dt.HasText("Copy Password") || !dt.HasText("Open URL in Browser") {
+		t.Fatalf("expected custom in-window PopoverMenu items ('Copy Password', 'Open URL in Browser') in scene texts: %v", dt.Texts())
 	}
-	dt.CloseMenu()
+	dt.Key(0, ui.KeyEscape)
 	dt.Advance(0)
 
 	// Create a second entry and save to verify original KDBX 4.1 + I=180 + ChaCha20 parameters are preserved.
@@ -103,7 +103,7 @@ func TestStandardHighIterKDBXUnlockRoundTripAndCustomMenu(t *testing.T) {
 		t.Fatalf("click + New Entry: %v", err)
 	}
 	dt.Advance(0)
-	if err := dt.Click("Save (.kdbx)"); err != nil {
+	if err := dt.Click("Save Vault*"); err != nil {
 		t.Fatalf("click Save (.kdbx): %v", err)
 	}
 
@@ -137,7 +137,7 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 	cfgStore, _, reg := buildTestRegistry(t)
 	i18n.Set("en-US")
 
-	// 1. Main Omni-Bar: collapsed TextInput right-click expands panel height and renders custom PopoverMenu.
+	// 1. Main Omni-Bar: collapsed TextInput right-click expands panel height and renders custom in-window PopoverMenu.
 	var lastHeight int
 	panel := NewPanelController(reg, PanelCallbacks{
 		OnResizeHeight: func(h int) { lastHeight = h },
@@ -160,32 +160,32 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 	if tt.SystemMenu() != nil {
 		t.Fatalf("Omni-Bar TextInput opened native SystemMenu instead of custom PopoverMenu")
 	}
-	if len(tt.Menu()) == 0 {
-		t.Fatalf("expected custom edit menu items on Omni-Bar TextInput right-click")
+	if !tt.HasText("Select All") && !tt.HasText("Paste") {
+		t.Fatalf("expected custom edit PopoverMenu items rendered in window, got texts=%v", tt.Texts())
 	}
 	if lastHeight < 260 {
 		t.Fatalf("expected collapsed Omni-Bar to expand height >= 260 while custom PopoverMenu is open, got %d", lastHeight)
 	}
-	tt.CloseMenu()
+	tt.Key(0, ui.KeyEscape)
 	tt.Advance(0)
 	if lastHeight != PanelCompactHeight {
 		t.Fatalf("expected Omni-Bar height to return to %d after closing custom PopoverMenu, got %d", PanelCompactHeight, lastHeight)
 	}
 
-	// Candidate row right-click -> custom PopoverMenu.
+	// Candidate row right-click -> custom in-window PopoverMenu.
 	panel.Query.Set("json")
 	tt.Advance(0)
 	if err := tt.RightClick("Crypto Workbench · JSON Formatter & Query"); err != nil {
 		t.Fatalf("RightClick candidate row failed: %v", err)
 	}
 	tt.Advance(0)
-	if tt.SystemMenu() != nil || len(tt.Menu()) == 0 {
-		t.Fatalf("expected custom PopoverMenu on candidate row right-click, system=%v items=%v", tt.SystemMenu(), tt.Menu())
+	if tt.SystemMenu() != nil || !tt.HasText("Copy Title") {
+		t.Fatalf("expected custom PopoverMenu ('Copy Title') on candidate row right-click, system=%v texts=%v", tt.SystemMenu(), tt.Texts())
 	}
-	tt.CloseMenu()
+	tt.Key(0, ui.KeyEscape)
 	tt.Advance(0)
 
-	// 2. Super Panel right-click -> custom PopoverMenu.
+	// 2. Super Panel right-click -> custom in-window PopoverMenu.
 	sp := NewSuperPanelController(reg, nil, nil, nil)
 	sp.LoadContext(core.InspectText(`{"hello":1}`))
 	spTT := ui.NewTester(sp.View, SuperPanelWidth, SuperPanelHeight)
@@ -196,12 +196,13 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 		t.Fatalf("RightClick Super Panel row failed: %v", err)
 	}
 	spTT.Advance(0)
-	if spTT.SystemMenu() != nil || len(spTT.Menu()) == 0 {
-		t.Fatalf("expected custom PopoverMenu on Super Panel right-click, system=%v items=%v", spTT.SystemMenu(), spTT.Menu())
+	if spTT.SystemMenu() != nil || !spTT.HasText("Run Action") {
+		t.Fatalf("expected custom PopoverMenu ('Run Action') on Super Panel right-click, system=%v texts=%v", spTT.SystemMenu(), spTT.Texts())
 	}
-	spTT.CloseMenu()
+	spTT.Key(0, ui.KeyEscape)
+	spTT.Advance(0)
 
-	// 3. Settings window TextInput right-click -> custom PopoverMenu.
+	// 3. Settings window TextInput right-click -> custom in-window PopoverMenu.
 	sc := NewSettingsController(cfgStore, reg, SettingsHooks{})
 	setTT := ui.NewTester(sc.View, 960, 760)
 	setTT.SetSystemMenus(true)
@@ -214,12 +215,13 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 		t.Fatalf("RightClick Settings TextInput failed: %v", err)
 	}
 	setTT.Advance(0)
-	if setTT.SystemMenu() != nil || len(setTT.Menu()) == 0 {
-		t.Fatalf("expected custom PopoverMenu on Settings TextInput right-click, system=%v items=%v", setTT.SystemMenu(), setTT.Menu())
+	if setTT.SystemMenu() != nil || (!setTT.HasText("Select All") && !setTT.HasText("Paste")) {
+		t.Fatalf("expected custom PopoverMenu on Settings TextInput right-click, system=%v texts=%v", setTT.SystemMenu(), setTT.Texts())
 	}
-	setTT.CloseMenu()
+	setTT.Key(0, ui.KeyEscape)
+	setTT.Advance(0)
 
-	// 4. Detached Crypto Workbench code editor (`editor.View`) right-click -> custom PopoverMenu.
+	// 4. Detached Crypto Workbench code editor (`editor.View`) right-click -> custom in-window PopoverMenu.
 	_, _, prov, ok := reg.LookupFeature("crypto.workbench")
 	if !ok {
 		t.Fatal("crypto.workbench missing")
@@ -236,14 +238,15 @@ func TestGlobalCustomPopoverMenusAcrossAllSurfaces(t *testing.T) {
 	edTT.SetSystemMenus(true)
 	defer edTT.Close()
 	edTT.Advance(0)
-	if err := edTT.RightClick("Pipeline raw input"); err != nil {
+	if err := edTT.RightClick("Pipeline Input"); err != nil {
 		t.Fatalf("RightClick Crypto Workbench editor.View failed: %v", err)
 	}
 	edTT.Advance(0)
-	if edTT.SystemMenu() != nil || len(edTT.Menu()) == 0 {
-		t.Fatalf("expected custom PopoverMenu on editor.View right-click, system=%v items=%v", edTT.SystemMenu(), edTT.Menu())
+	if edTT.SystemMenu() != nil || (!edTT.HasText("Select All") && !edTT.HasText("Copy")) {
+		t.Fatalf("expected custom PopoverMenu on editor.View right-click, system=%v texts=%v", edTT.SystemMenu(), edTT.Texts())
 	}
-	edTT.CloseMenu()
+	edTT.Key(0, ui.KeyEscape)
+	edTT.Advance(0)
 }
 
 func TestDisplayPositionAdjustmentPresetsSliderAndCustomXY(t *testing.T) {

@@ -25,6 +25,7 @@ type SettingsHooks struct {
 	RepositionPanel     func()
 	PreviewMainPanel    func()
 	DismissPanelPreview func()
+	DefaultCustomPos    func() (int, int)
 	PreviewActiveSig    *ui.Signal[bool]
 	RebindMainHotkey    func(accel string) error
 	RebindSuperHotkey   func(accel string) error
@@ -436,11 +437,8 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 			if mode == store.PositionCustom {
 				cfg.HasCustomPanelPos = true
 				if cfg.PanelCustomX == 0 && cfg.PanelCustomY == 0 {
-					area := mygo.Screen.PrimaryDisplay().WorkArea
-					if area.Width > 0 && area.Height > 0 {
-						pct := max(5, min(75, cfg.PanelOffsetYPct))
-						cfg.PanelCustomX = area.X + max(0, (area.Width-PanelWidth)/2)
-						cfg.PanelCustomY = area.Y + (area.Height*pct)/100
+					if sc.hooks.DefaultCustomPos != nil {
+						cfg.PanelCustomX, cfg.PanelCustomY = sc.hooks.DefaultCustomPos()
 					} else {
 						cfg.PanelCustomX = 360
 						cfg.PanelCustomY = 180

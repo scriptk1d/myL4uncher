@@ -1163,6 +1163,15 @@ func (a *Application) OpenSettings() {
 			a.previewOrRepositionFromSettings(true)
 		},
 		DismissPanelPreview: a.dismissSettingsPreview,
+		DefaultCustomPos: func() (int, int) {
+			area := mygo.Screen.DisplayNearestPoint(a.cursorScreenPoint()).WorkArea
+			if area.Width > 0 && area.Height > 0 {
+				pct := max(5, min(75, a.cfgStore.Get().PanelOffsetYPct))
+				visW, _ := a.scaledPanelSize(launcherui.PanelCompactHeight)
+				return area.X + max(0, (area.Width-visW)/2), area.Y + (area.Height*pct)/100
+			}
+			return 360, 180
+		},
 		PreviewActiveSig:    a.previewActiveSig,
 		RebindMainHotkey:    a.rebindMainHotkey,
 		RebindSuperHotkey:   a.rebindSuperHotkey,

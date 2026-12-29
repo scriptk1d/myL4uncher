@@ -264,8 +264,16 @@ func (s *ConfigStore) writerLoop() {
 	}
 }
 
-// Flush synchronously writes any pending config changes to disk.
+// Flush synchronously writes any pending config changes to disk and waits for any in-flight write to complete.
 func (s *ConfigStore) Flush() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	select {
+	case <-s.saveCh:
+	default:
+	}
+
 	s.mu.Lock()
 	if !s.dirty || s.path == "" {
 		s.mu.Unlock()
@@ -280,10 +288,7 @@ func (s *ConfigStore) Flush() error {
 	if err != nil {
 		return err
 	}
-	s.writeMu.Lock()
-	err = WriteFileAtomic(path, data)
-	s.writeMu.Unlock()
-	return err
+	return WriteFileAtomic(path, data)
 }
 
 // Update mutates the config atomically in memory, schedules coalesced async disk persistence, and notifies listeners.
