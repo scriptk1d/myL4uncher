@@ -3,7 +3,7 @@ module github.com/scriptk1d/myL4uncher
 go 1.27.5
 
 require (
-	github.com/ebitengine/purego v0.11.1
+	github.com/ebitengine/purego v0.11.3
 	github.com/egoist/mygo v1.0.0-beta.17
 	github.com/godbus/dbus/v5 v5.1.0
 	github.com/klauspost/compress v1.21.0
