@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/ebitengine/purego v0.11.3
 	github.com/egoist/mygo v1.0.0-beta.17
-	github.com/godbus/dbus/v5 v5.1.0
+	github.com/godbus/dbus/v5 v5.2.4
 	github.com/klauspost/compress v1.21.0
 	github.com/scriptk1d/nothing v0.1.0
 	golang.org/x/crypto v0.62.0
