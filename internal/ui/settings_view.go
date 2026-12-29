@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/myL4uncher/pkg/updater"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/theme"
 )
@@ -44,6 +46,8 @@ type SettingsHooks struct {
 	SetOpenAtLogin      func(enabled bool) error
 	OpenDataDir         func()
 	SetNotesDir         func(dir string) error
+	CurrentVersion      string
+	QuitApp             func()
 }
 
 // SettingsController manages the visual Settings & Built-in Tool Management Center
@@ -91,6 +95,14 @@ type SettingsController struct {
 	bangURL    *ui.Signal[string]
 	bangsList  *ui.Signal[[]store.WebBang]
 	oss        ossSettingsState
+
+	// Online Update signals
+	updChannel *ui.Signal[string]
+	updStatus  *ui.Signal[string]
+	updDetail  *ui.Signal[string]
+	updErr     *ui.Signal[bool]
+	updBusy    *ui.Signal[bool]
+	updResult  *ui.Signal[*updater.Result]
 
 	suppressLoginWatch bool
 	suppressPosWatch   bool
@@ -181,6 +193,12 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		featEnabledSig: enabledMap,
 		featPinnedSig:  pinnedMap,
 		featAliasSig:   aliasMap,
+		updChannel:     ui.NewSignal(string(updater.NormalizeChannel(cfg.UpdateChannel))),
+		updStatus:      ui.NewSignal(""),
+		updDetail:      ui.NewSignal(""),
+		updErr:         ui.NewSignal(false),
+		updBusy:        ui.NewSignal(false),
+		updResult:      ui.NewSignal[*updater.Result](nil),
 		bangPrefix:     ui.NewSignal(""),
 		bangName:       ui.NewSignal(""),
 		bangURL:        ui.NewSignal(""),
@@ -1144,6 +1162,159 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			}
 		})
 	}, s.Gap(10))
+
+	curVer := strings.TrimSpace(sc.hooks.CurrentVersion)
+	if curVer == "" {
+		curVer = "dev"
+	}
+	uikit.Card(func() {
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("在线更新（GitHub Releases）", "Online Updates (GitHub Releases)")).
+				Style(uikit.SectionHeading, s.Grow(1))
+			uikit.StatusBadge("v"+updater.NormalizeVersion(curVer), components.ToneAccent)
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("更新通道：", "Channel:")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Dynamic(func() {
+				ch := sc.updChannel.Get()
+				uikit.ChipButton(i18n.T("稳定版 (Stable)", "Stable"), "", ch == string(updater.ChannelStable), func() {
+					sc.updChannel.Set(string(updater.ChannelStable))
+					_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UpdateChannel = string(updater.ChannelStable) })
+				})
+				uikit.ChipButton(i18n.T("预览版 (Pre-release)", "Pre-release"), "", ch == string(updater.ChannelPrerelease), func() {
+					sc.updChannel.Set(string(updater.ChannelPrerelease))
+					_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UpdateChannel = string(updater.ChannelPrerelease) })
+				})
+			})
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), func() {
+				if sc.updBusy.Peek() {
+					return
+				}
+				ch := updater.NormalizeChannel(sc.updChannel.Peek())
+				sc.updBusy.Set(true)
+				sc.updErr.Set(false)
+				sc.updStatus.Set(i18n.T("正在检查 GitHub Releases…", "Checking GitHub Releases…"))
+				sc.updDetail.Set("")
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), updater.DefaultTimeout)
+					defer cancel()
+					res := updater.CheckLatest(ctx, curVer, ch)
+					c.Post(func() {
+						sc.updBusy.Set(false)
+						rCopy := res
+						sc.updResult.Set(&rCopy)
+						switch res.Status {
+						case updater.StatusUpdateAvailable:
+							sc.updErr.Set(false)
+							sc.updStatus.Set(fmt.Sprintf(i18n.T("发现新版本 v%s（当前 v%s）· 检查时间 %s", "Update available: v%s (current v%s) · checked %s"), res.LatestVersion, res.CurrentVersion, res.CheckedAt))
+							if res.AssetName != "" {
+								sc.updDetail.Set(fmt.Sprintf(i18n.T("推荐安装包: %s (%.1f MiB)", "Recommended asset: %s (%.1f MiB)"), res.AssetName, float64(res.AssetSize)/(1024*1024)))
+							}
+						case updater.StatusUpToDate:
+							sc.updErr.Set(false)
+							sc.updStatus.Set(fmt.Sprintf(i18n.T("已是最新版本 v%s · 检查时间 %s", "Up to date (v%s) · checked %s"), res.LatestVersion, res.CheckedAt))
+						case updater.StatusNoReleaseYet:
+							sc.updErr.Set(false)
+							sc.updStatus.Set(i18n.T("当前通道暂无已发布版本", "No published release found on this channel"))
+						default:
+							sc.updErr.Set(true)
+							sc.updStatus.Set(i18n.T("检查更新失败: ", "Update check failed: ") + res.ErrorMessage)
+						}
+					})
+				}()
+			})
+
+			ui.Dynamic(func() {
+				res := sc.updResult.Get()
+				busy := sc.updBusy.Get()
+				if res == nil || res.Status != updater.StatusUpdateAvailable || res.DownloadURL == "" || busy {
+					return
+				}
+				uikit.PrimaryButtonSM(i18n.T("下载并安装 v"+res.LatestVersion, "Download & Install v"+res.LatestVersion), func() {
+					if res.Env.Method == updater.InstallFlatpak {
+						sc.updErr.Set(true)
+						sc.updStatus.Set(updater.ErrFlatpakManagedUpdate.Error())
+						return
+					}
+					rSnap := *res
+					sc.updBusy.Set(true)
+					sc.updErr.Set(false)
+					sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + rSnap.AssetName + "…")
+					go func() {
+						upd, err := updater.DownloadAndVerify(context.Background(), rSnap, func(p updater.DownloadProgress) {
+							c.Post(func() {
+								if p.Verifying {
+									sc.updStatus.Set(i18n.T("正在校验 SHA-256…", "Verifying SHA-256 checksum…"))
+								} else {
+									sc.updStatus.Set(fmt.Sprintf(i18n.T("下载中 %.0f%% (%.1f / %.1f MiB)", "Downloading %.0f%% (%.1f / %.1f MiB)"), p.Percent, float64(p.Downloaded)/(1024*1024), float64(p.Total)/(1024*1024)))
+								}
+							})
+						})
+						if err != nil {
+							c.Post(func() {
+								sc.updBusy.Set(false)
+								sc.updErr.Set(true)
+								sc.updStatus.Set(i18n.T("下载或校验失败: ", "Download/verify failed: ") + err.Error())
+							})
+							return
+						}
+						c.Post(func() {
+							sc.updStatus.Set(i18n.T("校验通过，正在安装更新…", "Verified; applying update…"))
+						})
+						shouldQuit, aErr := updater.ApplyUpdate(upd, rSnap.Env)
+						c.Post(func() {
+							sc.updBusy.Set(false)
+							if aErr != nil {
+								sc.updErr.Set(true)
+								sc.updStatus.Set(i18n.T("安装失败: ", "Install failed: ") + aErr.Error())
+								return
+							}
+							sc.updErr.Set(false)
+							if shouldQuit && sc.hooks.QuitApp != nil {
+								sc.updStatus.Set(i18n.T("更新已就绪，正在重启…", "Update ready; relaunching…"))
+								sc.hooks.QuitApp()
+							} else {
+								sc.updStatus.Set(i18n.T("更新完成，重启应用后生效。", "Update installed; restart to apply."))
+							}
+						})
+					}()
+				})
+			})
+
+			uikit.SecondaryButtonSM(i18n.TFunc("打开发布页", "Open Releases"), func() {
+				url := updater.DefaultReleasesURL
+				if r := sc.updResult.Peek(); r != nil && r.HTMLURL != "" {
+					url = r.HTMLURL
+				}
+				_ = mygo.Shell.OpenExternal(url)
+			})
+		})
+
+		ui.Dynamic(func() {
+			msg := sc.updStatus.Get()
+			det := sc.updDetail.Get()
+			isErr := sc.updErr.Get()
+			if msg == "" && det == "" {
+				return
+			}
+			col := s.Palette.TextMuted
+			if isErr {
+				col = s.Palette.Danger
+			}
+			ui.Column().Style(s.Gap(2)).Children(func() {
+				if msg != "" {
+					ui.Text(msg).Style(s.FontSize(11.5), s.TextColor(col))
+				}
+				if det != "" {
+					ui.Text(det).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				}
+			})
+		})
+	}, s.Gap(8))
 
 	uikit.Card(func() {
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(12), s.Align(s.Center)).Children(func() {

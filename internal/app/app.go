@@ -1204,6 +1204,8 @@ func (a *Application) OpenSettings() {
 		SetOpenAtLogin:      mygo.App.SetOpenAtLogin,
 		OpenDataDir:         func() { _ = mygo.Shell.OpenPath(a.dataDir) },
 		SetNotesDir:         a.noteStore.SetRootDir,
+		CurrentVersion:      AppVersion,
+		QuitApp:             mygo.App.Quit,
 	})
 	a.appCountSig.Set(a.appsProv.Count())
 	ctrl.RefreshOpenAtLogin()

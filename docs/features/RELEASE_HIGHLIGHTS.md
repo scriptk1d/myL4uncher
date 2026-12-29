@@ -4,6 +4,12 @@ Detailed changelog and architectural highlights across `myL4uncher` releases.
 
 ---
 
+## v0.3.0 -- In-App Online Updates (GitHub Releases)
+
+- **Pure-Go Online Updater (`pkg/updater`)**: Non-blocking GitHub Releases checker supporting bidirectional **Stable / Pre-release** channel switching, SemVer 2.0.0 comparison, runtime install-method detection (Flatpak / DEB / RPM / macOS `.app` / Windows NSIS / Portable), and automatic OS+architecture asset matching.
+- **SHA-256 Verified Downloads & Cross-Platform Installer**: Streaming download progress reporting, constant-time `SHA256SUMS.txt` verification, 512 MiB extraction safety cap, Linux `pkexec` `.deb`/`.rpm` installation, atomic portable `.tar.gz`/`.zip`/binary replacement with detached relaunch, Windows NSIS installer handoff, macOS `.dmg` launch, and Flatpak update guidance.
+- **Settings UI Integration**: Added an **Online Updates (GitHub Releases)** card to **Data & About** with version badge, persistent channel selector (`update_channel`), **Check for Updates**, **Download & Install**, live progress/checksum status, and **Open Releases**.
+
 ## v0.2.1 -- Code Review Fixes, Scroll Preservation, ARP Neighbors & Dependency Updates
 
 - **Concurrency & Data Integrity**: Eliminated data races across `clipboard_store`, `notes_store`, `app`, `clipboard`, `keepass`, and `nettopo`; restored `dirty` flag on failed `ConfigStore.Flush`; prevented stale async writes after note rename/delete/encrypt.

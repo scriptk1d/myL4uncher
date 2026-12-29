@@ -61,6 +61,7 @@ type Config struct {
 	OSSSync                OSSSyncConfig       `json:"oss_sync"`
 	KeePassLastDBPath      string              `json:"keepass_last_db_path"`
 	KeePassLastKeyFile     string              `json:"keepass_last_key_file"`
+	UpdateChannel          string              `json:"update_channel"` // "stable" | "prerelease"
 }
 
 // DefaultWebBangs returns the built-in default web search bangs.
