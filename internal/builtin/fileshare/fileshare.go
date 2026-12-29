@@ -1,10 +1,15 @@
 package fileshare
 
 import (
+	"crypto/rand"
 	"fmt"
+	"math/big"
 	"net"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,6 +97,19 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	return newFileShareSession(p, ctx)
 }
 
+type reachableEndpoint struct {
+	Iface string
+	URL   string
+}
+
+type previewDirEntry struct {
+	Name    string
+	RelPath string
+	IsDir   bool
+	Size    uint64
+	ModTime string
+}
+
 type fileShareSession struct {
 	prov *Provider
 	ctx  core.SessionContext
@@ -99,14 +117,17 @@ type fileShareSession struct {
 	rootDirSig     *ui.Signal[string]
 	bindAddrSig    *ui.Signal[string]
 	pinSig         *ui.Signal[string]
+	showPINSig     *ui.Signal[bool]
 	allowUploadSig *ui.Signal[bool]
 
-	runningSig  *ui.Signal[bool]
-	listenSig   *ui.Signal[string]
-	shareURLSig *ui.Signal[string]
-	statsSig    *ui.Signal[string]
-	logsTextSig *ui.Signal[string]
-	errTextSig  *ui.Signal[string]
+	runningSig    *ui.Signal[bool]
+	listenSig     *ui.Signal[string]
+	shareURLSig   *ui.Signal[string]
+	statsSig      *ui.Signal[string]
+	logsTextSig   *ui.Signal[string]
+	errTextSig    *ui.Signal[string]
+	previewSubSig *ui.Signal[string]
+	previewRevSig *ui.Signal[uint64]
 
 	uiMu     sync.Mutex
 	uiCtx    *ui.Context
@@ -155,6 +176,7 @@ func newFileShareSession(prov *Provider, ctx core.SessionContext) *fileShareSess
 		rootDirSig:     ui.NewSignal(initDir),
 		bindAddrSig:    ui.NewSignal(initBind),
 		pinSig:         ui.NewSignal(initPIN),
+		showPINSig:     ui.NewSignal(false),
 		allowUploadSig: ui.NewSignal(initUpload),
 		runningSig:     ui.NewSignal(snap.Running),
 		listenSig:      ui.NewSignal(snap.ListenAddr),
@@ -162,18 +184,21 @@ func newFileShareSession(prov *Provider, ctx core.SessionContext) *fileShareSess
 		statsSig:       ui.NewSignal(formatShareStats(snap)),
 		logsTextSig:    ui.NewSignal(strings.Join(snap.RecentLogs, "\n")),
 		errTextSig:     ui.NewSignal(""),
+		previewSubSig:  ui.NewSignal(""),
+		previewRevSig:  ui.NewSignal[uint64](1),
 		stopPoll:       make(chan struct{}),
 	}
 	go fs.pollStatsLoop()
 	return fs
 }
 
-func (fs *fileShareSession) ManifestID() string   { return "fileshare" }
-func (fs *fileShareSession) FeatureCode() string  { return "fileshare.http" }
-func (fs *fileShareSession) Title() string        { return i18n.T("HTTP 局域网文件共享", "HTTP Local File Share") }
-func (fs *fileShareSession) Icon() *ui.SVG        { return uikit.IconShare }
-func (fs *fileShareSession) PreferredWidth() int  { return 880 }
-func (fs *fileShareSession) PreferredHeight() int { return 580 }
+func (fs *fileShareSession) ManifestID() string            { return "fileshare" }
+func (fs *fileShareSession) FeatureCode() string           { return "fileshare.http" }
+func (fs *fileShareSession) Title() string                 { return i18n.T("HTTP 局域网文件共享", "HTTP Local File Share") }
+func (fs *fileShareSession) Icon() *ui.SVG                 { return uikit.IconShare }
+func (fs *fileShareSession) PreferredWidth() int           { return 1040 }
+func (fs *fileShareSession) PreferredHeight() int          { return 660 }
+func (fs *fileShareSession) HideDetachedSearchInput() bool { return true }
 
 func (fs *fileShareSession) Close() {
 	fs.stopOnce.Do(func() {
@@ -206,18 +231,25 @@ func (fs *fileShareSession) postUI(fn func()) {
 func (fs *fileShareSession) pollStatsLoop() {
 	tk := time.NewTicker(1 * time.Second)
 	defer tk.Stop()
+	var prevUp, prevDown uint64
 	for {
 		select {
 		case <-fs.stopPoll:
 			return
 		case <-tk.C:
 			snap := fs.prov.srv.Stats()
+			changedFiles := snap.UploadedFiles != prevUp || snap.DownloadedFiles != prevDown
+			prevUp = snap.UploadedFiles
+			prevDown = snap.DownloadedFiles
 			fs.postUI(func() {
 				fs.runningSig.Set(snap.Running)
 				fs.listenSig.Set(snap.ListenAddr)
 				fs.shareURLSig.Set(snap.ShareURL)
 				fs.statsSig.Set(formatShareStats(snap))
 				fs.logsTextSig.Set(strings.Join(snap.RecentLogs, "\n"))
+				if changedFiles {
+					fs.previewRevSig.Set(fs.previewRevSig.Peek() + 1)
+				}
 			})
 		}
 	}
@@ -241,6 +273,167 @@ func humanBytes(b uint64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
+func generateNumericPIN(digits int) string {
+	if digits <= 0 {
+		digits = 6
+	}
+	out := make([]byte, digits)
+	ten := big.NewInt(10)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, ten)
+		if err != nil {
+			out[i] = byte('0' + (i % 10))
+			continue
+		}
+		out[i] = byte('0' + n.Int64())
+	}
+	return string(out)
+}
+
+func isLoopbackBind(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func enumerateReachableURLs(listenAddr, primaryURL string) []reachableEndpoint {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || port == "" {
+		if primaryURL != "" {
+			return []reachableEndpoint{{Iface: "Primary", URL: primaryURL}}
+		}
+		return nil
+	}
+	host, _, _ := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
+		lbl := "Bound"
+		if ip.IsLoopback() {
+			lbl = "Loopback"
+		}
+		return []reachableEndpoint{{Iface: lbl, URL: fmt.Sprintf("http://%s", net.JoinHostPort(host, port))}}
+	}
+
+	var list []reachableEndpoint
+	seen := map[string]bool{}
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, ifc := range ifaces {
+			if ifc.Flags&net.FlagUp == 0 {
+				continue
+			}
+			addrs, aErr := ifc.Addrs()
+			if aErr != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				ip4 := ip.To4()
+				if ip4 == nil || ip4.IsLoopback() {
+					continue
+				}
+				u := fmt.Sprintf("http://%s:%s", ip4.String(), port)
+				if !seen[u] {
+					seen[u] = true
+					list = append(list, reachableEndpoint{Iface: ifc.Name, URL: u})
+				}
+			}
+		}
+	}
+	loopURL := fmt.Sprintf("http://127.0.0.1:%s", port)
+	if !seen[loopURL] {
+		list = append(list, reachableEndpoint{Iface: "lo (本机)", URL: loopURL})
+	}
+	return list
+}
+
+func readDirectoryPreview(rootDir, relSub string) ([]previewDirEntry, int, string) {
+	cleanRoot := core.ExpandUserPath(strings.TrimSpace(rootDir))
+	if cleanRoot == "" {
+		return nil, 0, ""
+	}
+	cleanSub := strings.Trim(filepath.ToSlash(relSub), "/")
+	if strings.Contains(cleanSub, "..") {
+		cleanSub = ""
+	}
+	target := cleanRoot
+	if cleanSub != "" {
+		target = filepath.Join(cleanRoot, filepath.FromSlash(cleanSub))
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return nil, 0, err.Error()
+	}
+	total := len(entries)
+	out := make([]previewDirEntry, 0, min(len(entries), 120))
+	for _, de := range entries {
+		name := de.Name()
+		isDir := de.IsDir()
+		var sz uint64
+		modStr := ""
+		if info, iErr := de.Info(); iErr == nil {
+			if !isDir && info.Size() > 0 {
+				sz = uint64(info.Size())
+			}
+			modStr = info.ModTime().Local().Format("01-02 15:04")
+		}
+		rel := name
+		if cleanSub != "" {
+			rel = cleanSub + "/" + name
+		}
+		out = append(out, previewDirEntry{
+			Name:    name,
+			RelPath: rel,
+			IsDir:   isDir,
+			Size:    sz,
+			ModTime: modStr,
+		})
+		if len(out) >= 160 {
+			break
+		}
+	}
+	slices.SortFunc(out, func(a, b previewDirEntry) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+	if len(out) > 120 {
+		out = out[:120]
+	}
+	return out, total, ""
+}
+
+func buildItemDownloadURL(baseURL, relPath string, isDir bool) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" || relPath == "" {
+		return ""
+	}
+	segs := strings.Split(strings.Trim(relPath, "/"), "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	query := "?dl=1"
+	if isDir {
+		query = "?zip=1"
+	}
+	return base + "/" + strings.Join(segs, "/") + query
 }
 
 func (fs *fileShareSession) startServer() {
@@ -279,6 +472,7 @@ func (fs *fileShareSession) startServer() {
 	fs.shareURLSig.Set(shareURL)
 	fs.statsSig.Set(formatShareStats(snap))
 	fs.logsTextSig.Set(strings.Join(snap.RecentLogs, "\n"))
+	fs.previewRevSig.Set(fs.previewRevSig.Peek() + 1)
 
 	if fs.ctx.CopyText != nil && shareURL != "" {
 		fs.ctx.CopyText(shareURL)
@@ -309,6 +503,8 @@ func (fs *fileShareSession) applyDirectory(dir string) {
 		clean = filepath.Dir(clean)
 	}
 	fs.rootDirSig.Set(clean)
+	fs.previewSubSig.Set("")
+	fs.previewRevSig.Set(fs.previewRevSig.Peek() + 1)
 	fs.prov.mu.Lock()
 	fs.prov.rootDir = clean
 	fs.prov.mu.Unlock()
@@ -321,6 +517,18 @@ func (fs *fileShareSession) applyDirectory(dir string) {
 		fs.errTextSig.Set("")
 		snap := fs.prov.srv.Stats()
 		fs.logsTextSig.Set(strings.Join(snap.RecentLogs, "\n"))
+	}
+}
+
+func (fs *fileShareSession) copyToast(val, msg string) {
+	if val == "" {
+		return
+	}
+	if fs.ctx.CopyText != nil {
+		fs.ctx.CopyText(val)
+	}
+	if fs.ctx.Toast != nil && msg != "" {
+		fs.ctx.Toast(msg)
 	}
 }
 
@@ -346,11 +554,13 @@ func (fs *fileShareSession) Actions() []core.ActionItem {
 			}
 		}},
 		{ID: "copy-url", Title: i18n.T("复制局域网共享链接", "Copy LAN Share URL"), Run: func() {
-			if u := fs.shareURLSig.Peek(); u != "" && fs.ctx.CopyText != nil {
-				fs.ctx.CopyText(u)
-				if fs.ctx.Toast != nil {
-					fs.ctx.Toast(i18n.T("已复制链接 ", "Copied ") + u)
-				}
+			if u := fs.shareURLSig.Peek(); u != "" {
+				fs.copyToast(u, i18n.T("已复制链接 ", "Copied ")+u)
+			}
+		}},
+		{ID: "open-folder", Title: i18n.T("在文件管理器打开共享目录", "Open Shared Folder in File Manager"), Run: func() {
+			if d := core.ExpandUserPath(strings.TrimSpace(fs.rootDirSig.Peek())); d != "" {
+				_ = mygo.Shell.OpenPath(d)
 			}
 		}},
 	}
@@ -375,8 +585,8 @@ func (fs *fileShareSession) Render() {
 		fs.prov.srv.UpdateAccessPIN(pin)
 	})
 
-	ui.ScrollView().Style(uikit.PageFill, s.Padding(16, 20)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 18)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			// 1. Service Header & Start/Stop Controls
 			uikit.Card(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Width(s.Fill)).Children(func() {
@@ -385,14 +595,16 @@ func (fs *fileShareSession) Render() {
 						ui.Text(i18n.TFunc("HTTP 局域网文件共享服务", "LAN HTTP File Share Server")).
 							Style(s.FontSize(14.5), s.FontWeight(s.Bold))
 						ui.Text(i18n.TFunc(
-							"零配置浏览器文件浏览、流式上传、整目录 ZIP 打包下载与 curl -T 命令行直传（关闭窗口后服务仍可在后台保持运行）",
+							"零配置浏览器文件浏览、拖拽流式上传、整目录 ZIP 打包下载与 curl -T 直传（关闭窗口后服务仍可在后台保持运行）",
 							"Browser file explorer, multipart & curl -T uploads, folder ZIP download, and PIN auth",
 						)).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 					})
 
 					ui.Dynamic(func() {
 						running := fs.runningSig.Get()
+						stats := fs.statsSig.Get()
 						if running {
+							ui.Text(stats).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
 							uikit.StatusBadge(i18n.T("运行中", "RUNNING"), components.ToneSuccess)
 							uikit.DangerButtonSM(i18n.TFunc("停止共享", "Stop Server"), fs.stopServer)
 						} else {
@@ -405,7 +617,27 @@ func (fs *fileShareSession) Render() {
 
 			// 2. Shared Folder, Listen Address, PIN & Upload Permissions
 			uikit.Card(func() {
-				ui.Text(i18n.TFunc("共享根目录 (Shared Directory)", "Shared Root Directory")).Style(uikit.SectionHeading)
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+					ui.Text(i18n.TFunc("共享根目录 (Shared Directory)", "Shared Root Directory")).Style(uikit.SectionHeading, s.Grow(1))
+					if home, err := os.UserHomeDir(); err == nil && home != "" {
+						for _, pair := range []struct {
+							label string
+							path  string
+						}{
+							{"Home (~)", home},
+							{"Downloads", filepath.Join(home, "Downloads")},
+							{"Desktop", filepath.Join(home, "Desktop")},
+							{"Documents", filepath.Join(home, "Documents")},
+						} {
+							if info, sErr := os.Stat(pair.path); sErr == nil && info.IsDir() {
+								pCopy := pair.path
+								lblCopy := pair.label
+								uikit.ChipButton(lblCopy, pCopy, false, func() { fs.applyDirectory(pCopy) })
+							}
+						}
+					}
+				})
+
 				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 					ui.TextInput(fs.rootDirSig).
 						Placeholder("~/Downloads").
@@ -415,7 +647,7 @@ func (fs *fileShareSession) Render() {
 					uikit.SecondaryButtonSM(i18n.TFunc("应用", "Apply"), func() {
 						fs.applyDirectory(fs.rootDirSig.Peek())
 					})
-					uikit.SecondaryButtonSM(i18n.TFunc("选择文件夹…", "Browse…"), func() {
+					uikit.SecondaryButtonSM(i18n.TFunc("选择目录…", "Browse…"), func() {
 						win := mygo.CurrentWindow()
 						go func() {
 							paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -428,31 +660,16 @@ func (fs *fileShareSession) Render() {
 							}
 						}()
 					})
-				})
-
-				// Quick directory chips
-				if home, err := os.UserHomeDir(); err == nil && home != "" {
-					ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Wrap(true)).Children(func() {
-						for _, pair := range []struct {
-							label string
-							path  string
-						}{
-							{"Home (~)", home},
-							{"Downloads", filepath.Join(home, "Downloads")},
-							{"Desktop", filepath.Join(home, "Desktop")},
-							{"Documents", filepath.Join(home, "Documents")},
-						} {
-							if info, sErr := os.Stat(pair.path); sErr == nil && info.IsDir() {
-								pCopy := pair.path
-								uikit.SecondaryButtonSM(pair.label, func() { fs.applyDirectory(pCopy) })
-							}
+					uikit.SecondaryButtonSM(i18n.TFunc("打开目录", "Reveal"), func() {
+						if d := core.ExpandUserPath(strings.TrimSpace(fs.rootDirSig.Peek())); d != "" {
+							_ = mygo.Shell.OpenPath(d)
 						}
 					})
-				}
+				})
 
 				ui.Divider()
 
-				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(12), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(14), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						ui.Text(i18n.TFunc("监听地址与端口 (0.0.0.0 允许局域网访问)", "Bind Address & Port")).
 							Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
@@ -464,6 +681,7 @@ func (fs *fileShareSession) Render() {
 									if fs.prov.srv.IsRunning() && isValidBindHostPort(addr) {
 										if u, err := fs.prov.srv.Rebind(addr, true); err == nil {
 											fs.shareURLSig.Set(u)
+											fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
 											fs.errTextSig.Set("")
 										} else {
 											fs.errTextSig.Set(err.Error())
@@ -472,37 +690,63 @@ func (fs *fileShareSession) Render() {
 								}).
 								Label("Bind address").
 								Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
-							uikit.SecondaryButtonSM("0.0.0.0:8799", func() {
+							uikit.SecondaryButtonSM(i18n.TFunc("局域网 0.0.0.0", "LAN 0.0.0.0"), func() {
 								fs.bindAddrSig.Set("0.0.0.0:8799")
 								if fs.prov.srv.IsRunning() {
 									if u, err := fs.prov.srv.Rebind("0.0.0.0:8799", true); err == nil {
 										fs.shareURLSig.Set(u)
+										fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
 									}
 								}
 							})
-							uikit.SecondaryButtonSM("127.0.0.1:8799", func() {
+							uikit.SecondaryButtonSM(i18n.TFunc("仅本机 127.0.0.1", "Localhost"), func() {
 								fs.bindAddrSig.Set("127.0.0.1:8799")
 								if fs.prov.srv.IsRunning() {
 									if u, err := fs.prov.srv.Rebind("127.0.0.1:8799", true); err == nil {
 										fs.shareURLSig.Set(u)
+										fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
 									}
 								}
 							})
 						})
 					})
 
-					ui.Column().Style(s.Width(240), s.Gap(4)).Children(func() {
-						ui.Text(i18n.TFunc("访问 PIN 口令（留空则免密访问）", "Access PIN (Optional)")).
+					ui.Column().Style(s.Width(350), s.NoShrink(true), s.Gap(4)).Children(func() {
+						ui.Text(i18n.TFunc("访问 PIN 口令（留空免密；支持运行中热更新）", "Access PIN (Optional; live hot-reload)")).
 							Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-						ui.TextInput(fs.pinSig).
-							Password(true).
-							Placeholder(i18n.TFunc("设置访问口令…", "Optional PIN…")).
-							Label("Access PIN").
-							Style(uikit.SquareInput, s.Width(s.Fill), s.Font("monospace"), s.FontSize(12))
+						ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
+							ui.Dynamic(func() {
+								show := fs.showPINSig.Get()
+								inp := ui.TextInput(fs.pinSig).
+									Placeholder(i18n.TFunc("免密访问…", "No PIN…"))
+								if !show {
+									inp.Password(true)
+								}
+								inp.Label("Access PIN").Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
+							})
+							uikit.SecondaryButtonSM(func() string {
+								if fs.showPINSig.Get() {
+									return i18n.T("隐藏", "Hide")
+								}
+								return i18n.T("显示", "Show")
+							}, func() {
+								fs.showPINSig.Set(!fs.showPINSig.Peek())
+							})
+							uikit.SecondaryButtonSM(i18n.TFunc("随机 PIN", "Gen PIN"), func() {
+								pin := generateNumericPIN(6)
+								fs.showPINSig.Set(true)
+								fs.pinSig.Set(pin)
+							})
+							ui.Show(func() bool { return strings.TrimSpace(fs.pinSig.Get()) != "" }, func() {
+								uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
+									fs.pinSig.Set("")
+								})
+							})
+						})
 					})
 				})
 
-				ui.Dynamic(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
 					uikit.ToggleSwitch(
 						fs.allowUploadSig,
 						"Allow Remote Uploads",
@@ -517,64 +761,176 @@ func (fs *fileShareSession) Render() {
 				})
 
 				ui.Dynamic(func() {
+					bind := fs.bindAddrSig.Get()
+					pin := strings.TrimSpace(fs.pinSig.Get())
+					if !isLoopbackBind(bind) && pin == "" {
+						ui.Row().Style(
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Gap(8),
+							s.Padding(6, 10),
+							s.Width(s.Fill),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1, 1, 1, 3),
+							s.BorderColor(s.Palette.Warning),
+						).Children(func() {
+							ui.Text(i18n.T(
+								"提示：当前监听全部局域网网卡且未设置 PIN 口令，同一局域网内设备均可直接浏览文件。公共 Wi-Fi 环境建议设置随机 PIN。",
+								"Notice: Bound to non-loopback interfaces without an Access PIN. Anyone on the local network can browse shared files.",
+							)).Style(s.FontSize(11.5), s.TextColor(s.Palette.Warning))
+						})
+					}
 					if eStr := fs.errTextSig.Get(); eStr != "" {
 						ui.Text(eStr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 					}
 				})
-			}, s.Gap(10))
+			}, s.Gap(8))
 
-			// 3. Live Share URL, CLI Upload Snippet & Access Telemetry
+			// 3. Multi-NIC Reachable URLs & CLI Upload Snippet (visible while running)
 			ui.Show(fs.runningSig.Get, func() {
 				uikit.Card(func() {
 					ui.Dynamic(func() {
 						shareURL := fs.shareURLSig.Get()
 						listenAddr := fs.listenSig.Get()
-						stats := fs.statsSig.Get()
+						pin := strings.TrimSpace(fs.pinSig.Get())
+						endpoints := enumerateReachableURLs(listenAddr, shareURL)
 
-						uikit.RenderKVCard(i18n.T("局域网访问链接", "LAN Share URL"), shareURL, i18n.T("复制链接", "Copy URL"), func(v string) {
-							if fs.ctx.CopyText != nil {
-								fs.ctx.CopyText(v)
-							}
-							if fs.ctx.Toast != nil {
-								fs.ctx.Toast(i18n.T("已复制访问链接", "Copied Share URL"))
-							}
+						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+							ui.Text(i18n.T("可达访问地址矩阵 (Multi-NIC Endpoints)", "Reachable Network URLs")).Style(uikit.SectionHeading, s.Grow(1))
+							ui.Text("Listen: " + listenAddr).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
 						})
 
-						curlCmd := fmt.Sprintf("curl -T ./file.bin %s/", strings.TrimRight(shareURL, "/"))
-						if pin := strings.TrimSpace(fs.pinSig.Get()); pin != "" {
-							curlCmd = fmt.Sprintf("curl -u :%s -T ./file.bin %s/", pin, strings.TrimRight(shareURL, "/"))
-						}
-						uikit.RenderKVCard(i18n.T("命令行直传示例", "CLI PUT Upload"), curlCmd, i18n.T("复制命令", "Copy CLI"), func(v string) {
-							if fs.ctx.CopyText != nil {
-								fs.ctx.CopyText(v)
-							}
-							if fs.ctx.Toast != nil {
-								fs.ctx.Toast(i18n.T("已复制 curl 上传命令", "Copied curl upload command"))
-							}
-						})
-
-						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
-							ui.Text(fmt.Sprintf("Listen: %s   ·   Traffic: %s", listenAddr, stats)).
-								Style(s.Font("monospace"), s.FontSize(11.5), s.TextColor(s.Palette.Accent), s.Grow(1))
-							uikit.SecondaryButtonSM(i18n.TFunc("在浏览器打开", "Open in Browser"), func() {
-								if shareURL != "" {
-									_ = mygo.Shell.OpenExternal(shareURL)
-								}
+						for _, ep := range endpoints {
+							epCopy := ep
+							ui.Row().Style(uikit.CardRow, s.Padding(6, 10)).Children(func() {
+								ui.Text("[" + epCopy.Iface + "]").
+									Style(s.Width(108), s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+								ui.Text(epCopy.URL).Style(uikit.MonoValue).Selectable()
+								uikit.SecondaryButtonSM(i18n.T("复制链接", "Copy URL"), func() {
+									fs.copyToast(epCopy.URL, i18n.T("已复制访问链接: ", "Copied URL: ")+epCopy.URL)
+								})
+								uikit.SecondaryButtonSM(i18n.T("浏览器打开", "Open"), func() {
+									_ = mygo.Shell.OpenExternal(epCopy.URL)
+								})
 							})
-						})
+						}
+
+						if fs.allowUploadSig.Get() && shareURL != "" {
+							curlCmd := fmt.Sprintf("curl -T ./file.bin %s/", strings.TrimRight(shareURL, "/"))
+							if pin != "" {
+								curlCmd = fmt.Sprintf("curl -u :%s -T ./file.bin %s/", pin, strings.TrimRight(shareURL, "/"))
+							}
+							uikit.RenderKVCard(i18n.T("命令行直传 (PUT)", "CLI PUT Upload"), curlCmd, i18n.T("复制命令", "Copy CLI"), func(v string) {
+								fs.copyToast(v, i18n.T("已复制 curl 上传命令", "Copied curl upload command"))
+							})
+						}
 					})
-				}, s.Gap(8))
+				}, s.Gap(6))
 			})
 
-			// 4. Recent HTTP Access Logs
-			uikit.Card(func() {
-				ui.Text(i18n.TFunc("实时访问与传输日志", "Live Access & Transfer Logs")).Style(uikit.SectionHeading)
-				ui.TextArea(fs.logsTextSig).
-					ReadOnly(true).
-					Placeholder(i18n.TFunc("等待客户端连接…", "Waiting for HTTP requests…")).
-					Label("Access logs").
-					Style(uikit.SquareInput, s.Width(s.Fill), s.Height(128), s.Font("monospace"), s.FontSize(11.5))
-			}, s.Gap(6))
+			// 4. Two-Column Live Directory Preview & Access Logs
+			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(10), s.Width(s.Fill), s.Align(s.Start)).Children(func() {
+				// Left: Shared Directory File Preview
+				uikit.Card(func() {
+					ui.Dynamic(func() {
+						_ = fs.previewRevSig.Get()
+						root := fs.rootDirSig.Get()
+						sub := fs.previewSubSig.Get()
+						running := fs.runningSig.Get()
+						shareURL := fs.shareURLSig.Get()
+						items, total, readErr := readDirectoryPreview(root, sub)
+
+						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Width(s.Fill)).Children(func() {
+							title := i18n.T("共享目录内容预览", "Shared Folder Contents")
+							if sub != "" {
+								title += "  /" + sub
+							}
+							ui.Text(fmt.Sprintf("%s (%d)", title, total)).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
+							if sub != "" {
+								uikit.SecondaryButtonSM(i18n.T("↑ 上级", "↑ Up"), func() {
+									parent := path.Dir(sub)
+									if parent == "." || parent == "/" {
+										parent = ""
+									}
+									fs.previewSubSig.Set(parent)
+								})
+							}
+							uikit.SecondaryButtonSM(i18n.T("刷新", "Refresh"), func() {
+								fs.previewRevSig.Set(fs.previewRevSig.Peek() + 1)
+							})
+						})
+
+						if readErr != "" {
+							ui.Text(readErr).Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger))
+							return
+						}
+
+						ui.ScrollView().Style(s.Width(s.Fill), s.Height(196), s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Padding(4, 6)).Children(func() {
+							if len(items) == 0 {
+								ui.Text(i18n.T("目录为空", "Directory is empty")).
+									Style(s.Padding(10), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+								return
+							}
+							for _, item := range items {
+								itCopy := item
+								ui.Row().Style(
+									s.Direction(s.Horizontal),
+									s.Align(s.Center),
+									s.Gap(8),
+									s.Height(26),
+									s.Padding(0, 6),
+									s.Width(s.Fill),
+									s.Hover(s.Background(s.Palette.SurfaceHover)),
+								).Children(func() {
+									if itCopy.IsDir {
+										ui.Icon(uikit.IconFolder).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+										ui.ButtonBase().
+											Label(itCopy.Name).
+											Style(uikit.SquareControl, s.Grow(1), s.Justify(s.Start), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+											OnClick(func() { fs.previewSubSig.Set(itCopy.RelPath) }).
+											Children(func() {
+												ui.Text(itCopy.Name + "/").
+													Style(s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.SingleLine(true))
+											})
+										ui.Text("DIR").Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+										if running && shareURL != "" {
+											zipURL := buildItemDownloadURL(shareURL, itCopy.RelPath, true)
+											uikit.ChipButton("ZIP", zipURL, false, func() {
+												fs.copyToast(zipURL, i18n.T("已复制目录 ZIP 下载直链", "Copied folder ZIP download URL"))
+											})
+										}
+									} else {
+										ui.Icon(uikit.IconFile).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+										ui.Text(itCopy.Name).Style(s.Font("monospace"), s.FontSize(11.5), s.Grow(1), s.SingleLine(true))
+										ui.Text(humanBytes(itCopy.Size)).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+										if running && shareURL != "" {
+											dlURL := buildItemDownloadURL(shareURL, itCopy.RelPath, false)
+											uikit.ChipButton(i18n.T("复制直链", "Copy URL"), dlURL, false, func() {
+												fs.copyToast(dlURL, i18n.T("已复制文件下载直链", "Copied file download URL"))
+											})
+										}
+									}
+								})
+							}
+						})
+					})
+				}, s.Grow(1), s.Width(0), s.Gap(6))
+
+				// Right: Live HTTP Access & Transfer Logs
+				uikit.Card(func() {
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+						ui.Text(i18n.TFunc("实时访问与传输日志", "Live Access & Transfer Logs")).Style(uikit.SectionHeading, s.Grow(1))
+						uikit.SecondaryButtonSM(i18n.TFunc("复制日志", "Copy Logs"), func() {
+							fs.copyToast(fs.logsTextSig.Peek(), i18n.T("已复制访问日志", "Copied access logs"))
+						})
+					})
+					ui.TextArea(fs.logsTextSig).
+						ReadOnly(true).
+						Placeholder(i18n.TFunc("启动服务后将在此实时显示客户端访问、文件下载与上传记录…", "Start the server to inspect live HTTP requests and file transfers…")).
+						Label("Access logs").
+						Style(uikit.SquareInput, s.Width(s.Fill), s.Height(196), s.Font("monospace"), s.FontSize(11.5))
+				}, s.Grow(1), s.Width(0), s.Gap(6))
+			})
 		})
 	})
 }

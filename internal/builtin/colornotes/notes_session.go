@@ -33,15 +33,16 @@ type notesSession struct {
 	titleDraft  *ui.Signal[string]
 	folderDraft *ui.Signal[string]
 
-	showNewFolder  *ui.Signal[bool]
-	newFolderDraft *ui.Signal[string]
-	showRenFolder  *ui.Signal[bool]
-	renFolderDraft *ui.Signal[string]
-
-	showEncryptBar *ui.Signal[bool]
-	encryptPass    *ui.Signal[string]
-	unlockPass     *ui.Signal[string]
-	unlockErr      *ui.Signal[string]
+	showNewFolder   *ui.Signal[bool]
+	newFolderDraft  *ui.Signal[string]
+	showRenFolder   *ui.Signal[bool]
+	renFolderDraft  *ui.Signal[string]
+	confirmDelNote  *ui.Signal[bool]
+	showEncryptBar  *ui.Signal[bool]
+	encryptPass     *ui.Signal[string]
+	showEncryptPass *ui.Signal[bool]
+	unlockPass      *ui.Signal[string]
+	unlockErr       *ui.Signal[string]
 
 	viewMode   *ui.Signal[int] // 0: Edit, 1: Split, 2: Preview
 	splitRatio *ui.Signal[float32]
@@ -51,6 +52,15 @@ type notesSession struct {
 	switching  bool
 }
 
+func isNoteTriggerKeyword(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "note", "notes", "memo", "scratch", "scratchpad", "md", "markdown", "便签", "随手记", "笔记":
+		return true
+	default:
+		return false
+	}
+}
+
 func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, ctx core.SessionContext) *notesSession {
 	if cfgStore != nil {
 		if customDir := strings.TrimSpace(cfgStore.Get().NotesDir); customDir != "" && customDir != notesStore.RootDir() {
@@ -58,7 +68,8 @@ func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, 
 		}
 	}
 
-	if !ctx.Payload.IsEmpty() && strings.TrimSpace(ctx.Payload.Text) != "" && ctx.Payload.Text != ctx.Query {
+	payText := strings.TrimSpace(ctx.Payload.Text)
+	if !ctx.Payload.IsEmpty() && payText != "" && payText != strings.TrimSpace(ctx.Query) && !isNoteTriggerKeyword(payText) {
 		_, _ = notesStore.CreateNote("", "", ctx.Payload.Text)
 	}
 
@@ -79,38 +90,41 @@ func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, 
 	buf.SetLanguage(editor.LanguageFor("note.md"))
 
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set(i18n.T("过滤文件树中的分类与笔记…", "Filter folders & Markdown notes…"))
+		ctx.SubPlaceholder.Set(i18n.T("过滤文件树中的分类与 Markdown 笔记…", "Filter folders & Markdown notes…"))
 	}
 	if ctx.SubInput != nil {
 		ctx.SubInput.Set("")
 	}
 
 	ns := &notesSession{
-		store:          notesStore,
-		cfgStore:       cfgStore,
-		ctx:            ctx,
-		folders:        ui.NewSignalFunc(folders, nil),
-		notes:          ui.NewSignalFunc(notes, nil),
-		collapsed:      ui.NewSignalFunc(map[string]bool{}, nil),
-		selFolder:      ui.NewSignal(initialNote.Folder),
-		activePath:     ui.NewSignal(initialNote.RelPath),
-		titleDraft:     ui.NewSignal(initialNote.Title),
-		folderDraft:    ui.NewSignal(initialNote.Folder),
-		showNewFolder:  ui.NewSignal(false),
-		newFolderDraft: ui.NewSignal(""),
-		showRenFolder:  ui.NewSignal(false),
-		renFolderDraft: ui.NewSignal(""),
-		showEncryptBar: ui.NewSignal(false),
-		encryptPass:    ui.NewSignal(""),
-		unlockPass:     ui.NewSignal(""),
-		unlockErr:      ui.NewSignal(""),
-		viewMode:       ui.NewSignal(1),
-		splitRatio:     ui.NewSignal[float32](52),
-		buf:            buf,
-		// NoAutoClose: true strictly disables backtick/bracket/quote auto-pairing so typing ``` code blocks never inserts extra symbols.
+		store:           notesStore,
+		cfgStore:        cfgStore,
+		ctx:             ctx,
+		folders:         ui.NewSignalFunc(folders, nil),
+		notes:           ui.NewSignalFunc(notes, nil),
+		collapsed:       ui.NewSignalFunc(map[string]bool{}, nil),
+		selFolder:       ui.NewSignal(initialNote.Folder),
+		activePath:      ui.NewSignal(initialNote.RelPath),
+		titleDraft:      ui.NewSignal(initialNote.Title),
+		folderDraft:     ui.NewSignal(initialNote.Folder),
+		showNewFolder:   ui.NewSignal(false),
+		newFolderDraft:  ui.NewSignal(""),
+		showRenFolder:   ui.NewSignal(false),
+		renFolderDraft:  ui.NewSignal(""),
+		confirmDelNote:  ui.NewSignal(false),
+		showEncryptBar:  ui.NewSignal(false),
+		encryptPass:     ui.NewSignal(""),
+		showEncryptPass: ui.NewSignal(false),
+		unlockPass:      ui.NewSignal(""),
+		unlockErr:       ui.NewSignal(""),
+		viewMode:        ui.NewSignal(1),
+		splitRatio:      ui.NewSignal[float32](52),
+		buf:             buf,
+		// NoAutoClose strictly disables bracket/quote/backtick auto-pairing so typing ``` code blocks never inserts extra symbols.
 		edState: &editor.State{
 			Buffer:      buf,
 			NoAutoClose: true,
+			SoftWrap:    true,
 			Theme:       &editor.Theme{Transparent: true},
 		},
 		mdText: ui.NewSignal(initText),
@@ -137,8 +151,8 @@ func (ns *notesSession) ManifestID() string   { return "color_notes" }
 func (ns *notesSession) FeatureCode() string  { return "notes.scratchpad" }
 func (ns *notesSession) Title() string        { return i18n.T("随手记 · Markdown 笔记", "Markdown Notes") }
 func (ns *notesSession) Icon() *ui.SVG        { return uikit.IconNote }
-func (ns *notesSession) PreferredWidth() int  { return 1060 }
-func (ns *notesSession) PreferredHeight() int { return 640 }
+func (ns *notesSession) PreferredWidth() int  { return 1080 }
+func (ns *notesSession) PreferredHeight() int { return 660 }
 func (ns *notesSession) Close()               { ns.store.Flush() }
 
 func (ns *notesSession) currentNotePeek() (store.NoteItem, bool) {
@@ -162,6 +176,11 @@ func (ns *notesSession) refreshSignalsKeepSelection(targetRel string) {
 	}
 	if len(list) > 0 {
 		ns.selectNote(list[0].RelPath)
+	} else {
+		ns.activePath.Set("")
+		ns.titleDraft.Set("")
+		ns.buf.Reset("")
+		ns.mdText.Set("")
 	}
 }
 
@@ -171,6 +190,7 @@ func (ns *notesSession) selectNote(relPath string) {
 		return
 	}
 	ns.switching = true
+	ns.confirmDelNote.Set(false)
 	ns.activePath.Set(item.RelPath)
 	ns.selFolder.Set(item.Folder)
 	ns.titleDraft.Set(item.Title)
@@ -191,7 +211,10 @@ func (ns *notesSession) selectNote(relPath string) {
 }
 
 func (ns *notesSession) createNewNote() {
-	folder := ns.selFolder.Peek()
+	ns.createNewNoteInFolder(ns.selFolder.Peek())
+}
+
+func (ns *notesSession) createNewNoteInFolder(folder string) {
 	created, err := ns.store.CreateNote(folder, "", "# ")
 	if err != nil {
 		ns.toast(err.Error())
@@ -204,18 +227,59 @@ func (ns *notesSession) createNewNote() {
 	ns.selectNote(created.RelPath)
 }
 
-func (ns *notesSession) duplicateCurrentNote() {
-	cur, ok := ns.currentNotePeek()
+func (ns *notesSession) duplicateNoteByPath(relPath string) {
+	cur, ok := ns.store.GetNote(relPath)
 	if !ok || (cur.Encrypted && !cur.Unlocked) {
 		return
 	}
-	created, err := ns.store.CreateNote(cur.Folder, cur.Title+"-copy", ns.buf.String())
+	body := cur.Content
+	if relPath == ns.activePath.Peek() {
+		body = ns.buf.String()
+	}
+	created, err := ns.store.CreateNote(cur.Folder, cur.Title+"-copy", body)
 	if err != nil {
 		ns.toast(err.Error())
 		return
 	}
 	ns.refreshSignalsKeepSelection(created.RelPath)
 	ns.selectNote(created.RelPath)
+}
+
+func (ns *notesSession) duplicateCurrentNote() {
+	ns.duplicateNoteByPath(ns.activePath.Peek())
+}
+
+func (ns *notesSession) deleteNoteByPath(relPath string) {
+	if relPath == "" {
+		return
+	}
+	remaining := ns.store.DeleteNote(relPath)
+	ns.confirmDelNote.Set(false)
+	ns.folders.Set(ns.store.Folders())
+	ns.notes.Set(remaining)
+	if len(remaining) > 0 {
+		if ns.activePath.Peek() == relPath {
+			ns.selectNote(remaining[0].RelPath)
+		}
+	} else {
+		ns.activePath.Set("")
+		ns.titleDraft.Set("")
+		ns.switching = true
+		ns.buf.Reset("")
+		ns.mdText.Set("")
+		ns.switching = false
+	}
+	ns.toast(i18n.T("已删除笔记: ", "Deleted note: ") + relPath)
+}
+
+func (ns *notesSession) insertMarkdownSnippet(snippet string) {
+	cur, ok := ns.currentNotePeek()
+	if !ok || (cur.Encrypted && !cur.Unlocked) {
+		return
+	}
+	if ns.edState != nil {
+		ns.edState.Insert(snippet)
+	}
 }
 
 func (ns *notesSession) createNewFolderConfirm() {
@@ -265,19 +329,24 @@ func (ns *notesSession) renameSelectedFolderConfirm() {
 	}
 }
 
-func (ns *notesSession) deleteSelectedFolder() {
-	curFolder := ns.selFolder.Peek()
-	if curFolder == "" {
+func (ns *notesSession) deleteFolderByPath(folderPath string) {
+	if folderPath == "" {
 		return
 	}
-	if err := ns.store.DeleteFolder(curFolder); err != nil {
+	if err := ns.store.DeleteFolder(folderPath); err != nil {
 		ns.toast(err.Error())
 		return
 	}
-	ns.selFolder.Set("")
+	if ns.selFolder.Peek() == folderPath {
+		ns.selFolder.Set("")
+	}
 	ns.showRenFolder.Set(false)
-	ns.refreshSignalsKeepSelection("")
-	ns.toast(i18n.T("已删除分类文件夹: ", "Deleted folder: ") + curFolder)
+	ns.refreshSignalsKeepSelection(ns.activePath.Peek())
+	ns.toast(i18n.T("已删除分类文件夹: ", "Deleted folder: ") + folderPath)
+}
+
+func (ns *notesSession) deleteSelectedFolder() {
+	ns.deleteFolderByPath(ns.selFolder.Peek())
 }
 
 func (ns *notesSession) applyNoteRenameOrMove() {
@@ -397,27 +466,33 @@ func (ns *notesSession) removeEncryptionFromActiveNote() {
 	ns.toast(i18n.T("已解除加密并恢复为原生 .md 文件", "Restored native plaintext .md file"))
 }
 
+func (ns *notesSession) openOSSSettings() {
+	if ns.ctx.OpenSettingsSection != nil {
+		ns.ctx.OpenSettingsSection("oss")
+		return
+	}
+	if ns.ctx.OpenSettings != nil {
+		ns.ctx.OpenSettings()
+	}
+}
+
 func (ns *notesSession) triggerOSSSync() {
 	if ns.cfgStore == nil {
-		if ns.ctx.OpenSettings != nil {
-			ns.ctx.OpenSettings()
-		}
+		ns.openOSSSettings()
 		ns.toast(i18n.T("请在设置 -> 便签与 OSS 同步中配置同步参数", "Configure OSS parameters in Settings -> Notes & OSS Sync"))
 		return
 	}
 	ossCfg := ns.cfgStore.Get().OSSSync
 	if !ossCfg.Enabled {
-		if ns.ctx.OpenSettings != nil {
-			ns.ctx.OpenSettings()
-		}
-		ns.toast(i18n.T("请先在设置 -> 便签与 OSS 同步中启用并填写 OSS 配置", "Enable and configure OSS sync in Settings first"))
+		ns.openOSSSettings()
+		ns.toast(i18n.T("已打开设置 -> 便签与 OSS 同步，请启用并填写 OSS 配置", "Opened Settings -> Notes & OSS Sync; enable and configure OSS"))
 		return
 	}
+	win := mygo.CurrentWindow()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		rep, err := ns.store.SyncWithOSS(ctx, ossCfg)
-		win := mygo.CurrentWindow()
 		notify := func(msg string) {
 			if win != nil {
 				win.Update(func() {
@@ -440,14 +515,17 @@ func (ns *notesSession) triggerOSSSync() {
 	}()
 }
 
-func (ns *notesSession) exportToFile() {
-	cur, ok := ns.currentNotePeek()
+func (ns *notesSession) exportNoteByPath(relPath string) {
+	cur, ok := ns.store.GetNote(relPath)
 	if !ok || (cur.Encrypted && !cur.Unlocked) {
 		return
 	}
 	win := mygo.CurrentWindow()
 	defaultName := cur.Title + ".md"
-	content := ns.buf.String()
+	content := cur.Content
+	if relPath == ns.activePath.Peek() {
+		content = ns.buf.String()
+	}
 	go func() {
 		outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Parent:      win,
@@ -461,6 +539,10 @@ func (ns *notesSession) exportToFile() {
 			win.Update(func() { ns.toast(i18n.T("已导出至 ", "Exported to ") + outPath) })
 		}
 	}()
+}
+
+func (ns *notesSession) exportToFile() {
+	ns.exportNoteByPath(ns.activePath.Peek())
 }
 
 func (ns *notesSession) importFromFile() {
@@ -519,6 +601,7 @@ func (ns *notesSession) Actions() []core.ActionItem {
 		{ID: "rescan", Title: i18n.T("从磁盘重新扫描 .md 目录", "Rescan Native .md Folder"), Run: ns.rescanFromDisk},
 		{ID: "open-dir", Title: i18n.T("在文件管理器打开笔记目录", "Reveal Notes Folder in File Manager"), Run: ns.openNotesDirectory},
 		{ID: "oss-sync", Title: i18n.T("执行 OSS 笔记同步", "Trigger OSS Notes Sync"), Run: ns.triggerOSSSync},
+		{ID: "oss-settings", Title: i18n.T("打开 OSS 同步设置", "Open OSS Sync Settings"), Run: ns.openOSSSettings},
 		{ID: "export", Title: i18n.T("另存导出当前笔记…", "Export Active Note…"), Run: ns.exportToFile},
 		{ID: "import", Title: i18n.T("从外部文件导入笔记…", "Import External Markdown File…"), Run: ns.importFromFile},
 		{ID: "copy-note", Title: i18n.T("复制当前笔记全文", "Copy Active Note Content"), Run: func() {
@@ -552,7 +635,7 @@ func (ns *notesSession) Render() {
 
 func (ns *notesSession) renderLeftFileTree() {
 	ui.Column().Style(
-		s.Width(244),
+		s.Width(252),
 		s.Height(s.Fill),
 		s.NoShrink(true),
 		s.Background(s.Palette.Surface),
@@ -569,6 +652,7 @@ func (ns *notesSession) renderLeftFileTree() {
 			uikit.SecondaryButtonSM(i18n.TFunc("+ 分类", "+ Folder"), func() {
 				ns.showNewFolder.Set(!ns.showNewFolder.Peek())
 			})
+			ui.Spacer()
 			uikit.IconButton(uikit.IconRefresh, i18n.T("刷新目录", "Rescan"), nil, ns.rescanFromDisk)
 			uikit.IconButton(uikit.IconFolderOp, i18n.T("打开本地目录", "Open Folder"), nil, ns.openNotesDirectory)
 		})
@@ -602,7 +686,7 @@ func (ns *notesSession) renderLeftFileTree() {
 						ns.renFolderDraft.Set(path.Base(selF))
 						ns.showRenFolder.Set(!ns.showRenFolder.Peek())
 					})
-					uikit.DangerButtonSM(i18n.TFunc("删目录", "Del Dir"), ns.deleteSelectedFolder)
+					uikit.DangerButtonSM(i18n.TFunc("删空目录", "Del Dir"), ns.deleteSelectedFolder)
 				})
 				if ns.showRenFolder.Get() {
 					ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4), s.Width(s.Fill)).Children(func() {
@@ -630,8 +714,6 @@ func (ns *notesSession) renderLeftFileTree() {
 				selFolder := ns.selFolder.Get()
 				activeRel := ns.activePath.Get()
 
-				ns.renderFolderRow("", i18n.T("/ 根目录", "/ Root"), 0, false, selFolder == "")
-
 				notesByFolder := map[string][]store.NoteItem{}
 				for _, n := range notes {
 					if filter != "" {
@@ -645,6 +727,8 @@ func (ns *notesSession) renderLeftFileTree() {
 					notesByFolder[n.Folder] = append(notesByFolder[n.Folder], n)
 				}
 
+				ns.renderFolderRow("", i18n.T("/ 根目录", "/ Root"), 0, len(notesByFolder[""]), false, selFolder == "")
+
 				for _, f := range folders {
 					if filter == "" && isAncestorCollapsed(f, collapsed) {
 						continue
@@ -652,7 +736,7 @@ func (ns *notesSession) renderLeftFileTree() {
 					depth := strings.Count(f, "/")
 					isCol := filter == "" && collapsed[f]
 					fCopy := f
-					ns.renderFolderRow(fCopy, path.Base(fCopy), depth, isCol, selFolder == fCopy)
+					ns.renderFolderRow(fCopy, path.Base(fCopy), depth, len(notesByFolder[fCopy]), isCol, selFolder == fCopy)
 					if !isCol {
 						for _, item := range notesByFolder[fCopy] {
 							ns.renderNoteTreeRow(item, depth+1, item.RelPath == activeRel)
@@ -679,13 +763,15 @@ func isAncestorCollapsed(relFolder string, collapsed map[string]bool) bool {
 	return false
 }
 
-func (ns *notesSession) renderFolderRow(relFolder, label string, depth int, isCollapsed, isSelected bool) {
+func (ns *notesSession) renderFolderRow(relFolder, label string, depth, count int, isCollapsed, isSelected bool) {
 	indent := 8 + depth*14
 	bg := s.Transparent
 	fg := s.Palette.Text
+	cntCol := s.Palette.TextMuted
 	if isSelected {
 		bg = s.Palette.SurfaceHover
 		fg = s.Palette.Accent
+		cntCol = s.Palette.Accent
 	}
 	arrow := "▾"
 	if isCollapsed {
@@ -699,14 +785,15 @@ func (ns *notesSession) renderFolderRow(relFolder, label string, depth int, isCo
 		ic = uikit.IconFolder
 	}
 
-	ui.ButtonBase().
+	relCopy := relFolder
+	btn := ui.ButtonBase().
 		Label(label).
 		Style(uikit.SquareControl, s.Width(s.Fill)).
 		OnClick(func() {
-			ns.selFolder.Set(relFolder)
+			ns.selFolder.Set(relCopy)
 			ns.showRenFolder.Set(false)
-			if relFolder != "" {
-				ns.toggleFolderCollapse(relFolder)
+			if relCopy != "" {
+				ns.toggleFolderCollapse(relCopy)
 			}
 		}).
 		Children(func() {
@@ -724,8 +811,33 @@ func (ns *notesSession) renderFolderRow(relFolder, label string, depth int, isCo
 				ui.Text(arrow).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(10))
 				ui.Icon(ic).Style(s.Width(13), s.Height(13), s.TextColor(fg), s.NoShrink(true))
 				ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
+				ui.Text(fmt.Sprintf("%d", count)).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(cntCol), s.NoShrink(true))
 			})
 		})
+
+	btn.ContextMenu(func(m *ui.Menu) {
+		m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
+		m.ItemStyle(s.Radius(0))
+		m.Item(i18n.T("在此分类新建笔记", "New Note in Folder")).OnClick(func() {
+			ns.selFolder.Set(relCopy)
+			ns.createNewNoteInFolder(relCopy)
+		})
+		m.Item(i18n.T("新建子分类…", "New Subfolder…")).OnClick(func() {
+			ns.selFolder.Set(relCopy)
+			ns.showNewFolder.Set(true)
+		})
+		if relCopy != "" {
+			m.Item(i18n.T("重命名分类…", "Rename Folder…")).OnClick(func() {
+				ns.selFolder.Set(relCopy)
+				ns.renFolderDraft.Set(path.Base(relCopy))
+				ns.showRenFolder.Set(true)
+			})
+			m.Separator()
+			m.Item(i18n.T("删除空分类目录", "Delete Empty Folder")).Danger().Disabled(count > 0).OnClick(func() {
+				ns.deleteFolderByPath(relCopy)
+			})
+		}
+	})
 }
 
 func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActive bool) {
@@ -752,12 +864,12 @@ func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActi
 		}
 	}
 
-	relCopy := item.RelPath
-	ui.ButtonBase().
-		Label(item.Title).
+	itCopy := item
+	btn := ui.ButtonBase().
+		Label(itCopy.Title).
 		Style(uikit.SquareControl, s.Width(s.Fill)).
 		OnClick(func() {
-			ns.selectNote(relCopy)
+			ns.selectNote(itCopy.RelPath)
 		}).
 		Children(func() {
 			ui.Row().Style(
@@ -772,15 +884,42 @@ func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActi
 				s.Hover(s.Background(hoverBg)),
 			).Children(func() {
 				ui.Icon(ic).Style(s.Width(12.5), s.Height(12.5), s.TextColor(fg), s.NoShrink(true))
-				ui.Text(item.Title).Style(s.FontSize(12.5), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
+				ui.Text(itCopy.Title).Style(s.FontSize(12.5), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
 				ui.Text(suffix).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(subCol))
 			})
 		})
+
+	btn.ContextMenu(func(m *ui.Menu) {
+		m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
+		m.ItemStyle(s.Radius(0))
+		canRead := !itCopy.Encrypted || itCopy.Unlocked
+		m.Item(i18n.T("复制笔记全文", "Copy Note Content")).Disabled(!canRead).OnClick(func() {
+			body := itCopy.Content
+			if itCopy.RelPath == ns.activePath.Peek() {
+				body = ns.buf.String()
+			}
+			if ns.ctx.CopyText != nil {
+				ns.ctx.CopyText(body)
+			}
+			ns.toast(i18n.T("已复制笔记全文", "Copied note content"))
+		})
+		m.Item(i18n.T("创建笔记副本", "Duplicate Note")).Disabled(!canRead).OnClick(func() {
+			ns.duplicateNoteByPath(itCopy.RelPath)
+		})
+		m.Item(i18n.T("另存导出 .md…", "Export as .md…")).Disabled(!canRead).OnClick(func() {
+			ns.exportNoteByPath(itCopy.RelPath)
+		})
+		m.Separator()
+		m.Item(i18n.T("删除此笔记", "Delete Note")).Danger().OnClick(func() {
+			ns.deleteNoteByPath(itCopy.RelPath)
+		})
+	})
 }
 
 func (ns *notesSession) renderRightWorkspace() {
 	ui.Column().Style(s.Grow(1), s.Width(0), s.Height(s.Fill), s.Gap(0)).Children(func() {
-		ui.Row().Style(uikit.ToolbarRow, s.Wrap(false)).Children(func() {
+		// Row 1: Primary document & encryption/sync toolbar
+		ui.Row().Style(uikit.ToolbarRow, s.Background(s.Palette.Surface), s.Wrap(false)).Children(func() {
 			ui.TextInput(ns.titleDraft).
 				Placeholder(i18n.TFunc("笔记文件名…", "Note filename…")).
 				OnSubmit(ns.applyNoteRenameOrMove).
@@ -831,20 +970,27 @@ func (ns *notesSession) renderRightWorkspace() {
 
 			uikit.SecondaryButtonSM(i18n.TFunc("OSS 同步", "OSS Sync"), ns.triggerOSSSync)
 
-			uikit.DangerButtonSM(i18n.TFunc("删除", "Delete"), func() {
-				rel := ns.activePath.Peek()
-				if rel != "" {
-					remaining := ns.store.DeleteNote(rel)
-					ns.folders.Set(ns.store.Folders())
-					ns.notes.Set(remaining)
-					if len(remaining) > 0 {
-						ns.selectNote(remaining[0].RelPath)
-					}
+			ui.Dynamic(func() {
+				if !ns.confirmDelNote.Get() {
+					uikit.DangerButtonSM(i18n.TFunc("删除", "Delete"), func() {
+						if ns.activePath.Peek() != "" {
+							ns.confirmDelNote.Set(true)
+						}
+					})
+				} else {
+					uikit.DangerButtonSM(i18n.TFunc("确认删除", "Confirm"), func() {
+						ns.deleteNoteByPath(ns.activePath.Peek())
+					})
+					uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
+						ns.confirmDelNote.Set(false)
+					})
 				}
 			})
 		})
 
+		// Optional AES-256-GCM Encryption Password Bar
 		ui.Show(ns.showEncryptBar.Get, func() {
+			ui.Divider()
 			ui.Row().Style(
 				s.Direction(s.Horizontal),
 				s.Padding(6, 12),
@@ -855,30 +1001,102 @@ func (ns *notesSession) renderRightWorkspace() {
 			).Children(func() {
 				ui.Icon(uikit.IconLock).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
 				ui.Text(i18n.TFunc("AES-256-GCM 笔记加密密码:", "AES-256-GCM Password:")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
-				ui.TextInput(ns.encryptPass).
-					Password(true).
-					Placeholder(i18n.TFunc("设置该篇笔记的独立解锁密码…", "Set password for this note…")).
-					OnSubmit(ns.confirmEncryptActiveNote).
-					Label("Encryption password").
-					Style(uikit.SquareInput, s.Grow(1))
+				ui.Dynamic(func() {
+					show := ns.showEncryptPass.Get()
+					inp := ui.TextInput(ns.encryptPass).
+						Placeholder(i18n.TFunc("设置该篇笔记的独立解锁密码…", "Set password for this note…")).
+						OnSubmit(ns.confirmEncryptActiveNote)
+					if !show {
+						inp.Password(true)
+					}
+					inp.Label("Encryption password").Style(uikit.SquareInput, s.Grow(1))
+				})
+				uikit.SecondaryButtonSM(func() string {
+					if ns.showEncryptPass.Get() {
+						return i18n.T("隐藏", "Hide")
+					}
+					return i18n.T("显示", "Show")
+				}, func() {
+					ns.showEncryptPass.Set(!ns.showEncryptPass.Peek())
+				})
 				uikit.PrimaryButtonSM(i18n.TFunc("确认加密落盘", "Encrypt Now"), ns.confirmEncryptActiveNote)
 				uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
 					ns.showEncryptBar.Set(false)
 					ns.encryptPass.Set("")
 				})
 			})
+		})
+
+		// Row 2: Compact Markdown Quick-Insert Bar (shown in Edit & Split modes when unlocked)
+		ui.Dynamic(func() {
+			_ = ns.notes.Get()
+			rel := ns.activePath.Get()
+			mode := ns.viewMode.Get()
+			cur, ok := ns.store.GetNote(rel)
+			if !ok || mode == 2 || (cur.Encrypted && !cur.Unlocked) {
+				return
+			}
 			ui.Divider()
+			ui.Row().Style(
+				s.Direction(s.Horizontal),
+				s.Padding(4, 12),
+				s.Gap(6),
+				s.Align(s.Center),
+				s.Width(s.Fill),
+				s.Background(s.Palette.Background),
+			).Children(func() {
+				ui.Text("MD").Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
+				for _, ins := range []struct {
+					labelZH string
+					labelEN string
+					tipZH   string
+					tipEN   string
+					snippet string
+				}{
+					{"# H1", "# H1", "插入一级标题", "Insert Heading 1", "\n# "},
+					{"## H2", "## H2", "插入二级标题", "Insert Heading 2", "\n## "},
+					{"**粗体**", "**Bold**", "插入加粗标记", "Insert Bold", "****"},
+					{"`代码`", "`Code`", "插入行内代码", "Insert Inline Code", "``"},
+					{"``` 代码块", "``` Code Block", "插入多行围栏代码块", "Insert Fenced Code Block", "\n```\n\n```\n"},
+					{"- [ ] 待办", "- [ ] Task", "插入待办复选框", "Insert Task Item", "\n- [ ] "},
+					{"> 引用", "> Quote", "插入引用块", "Insert Blockquote", "\n> "},
+					{"表格", "Table", "插入 Markdown 表格模板", "Insert Markdown Table", "\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n"},
+				} {
+					insCopy := ins
+					uikit.ChipButton(
+						i18n.T(insCopy.labelZH, insCopy.labelEN),
+						i18n.T(insCopy.tipZH, insCopy.tipEN),
+						false,
+						func() { ns.insertMarkdownSnippet(insCopy.snippet) },
+					)
+				}
+				ui.Spacer()
+				uikit.ChipButton(i18n.T("复制全文", "Copy All"), i18n.T("复制当前 Markdown 源码", "Copy Markdown source"), false, func() {
+					if ns.ctx.CopyText != nil {
+						ns.ctx.CopyText(ns.buf.String())
+					}
+					ns.toast(i18n.T("已复制笔记全文", "Copied note content"))
+				})
+			})
 		})
 
 		ui.Divider()
 
+		// Main Editor / Split / Preview Body
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
 			ui.Dynamic(func() {
 				_ = ns.notes.Get()
 				rel := ns.activePath.Get()
 				mode := ns.viewMode.Get()
 				cur, ok := ns.store.GetNote(rel)
-				if ok && cur.Encrypted && !cur.Unlocked {
+				if !ok {
+					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+						ui.Text(i18n.T("暂无笔记，点击左上角“+ 笔记”新建第一篇 Markdown 笔记", "No notes yet. Click '+ Note' to create your first Markdown note.")).
+							Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+					})
+					return
+				}
+				if cur.Encrypted && !cur.Unlocked {
 					ns.renderLockedNoteScreen(cur)
 					return
 				}
@@ -887,15 +1105,24 @@ func (ns *notesSession) renderRightWorkspace() {
 					editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
 				case 1:
 					ui.SplitPercent(ns.splitRatio,
-						func() { editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill)) },
 						func() {
-							ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 16)).Children(func() {
+							editor.View(ns.edState).AutoFocus().Style(s.Width(s.Fill), s.Height(s.Fill))
+						},
+						func() {
+							ui.ScrollView().Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Padding(14, 18),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(0, 0, 0, 1),
+								s.BorderColor(s.Palette.Border),
+							).Children(func() {
 								markdown.View(ns.mdText, nil)
 							})
 						},
 					).Style(s.Width(s.Fill), s.Height(s.Fill))
 				default:
-					ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(14, 18)).Children(func() {
+					ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16, 22), s.Background(s.Palette.Surface)).Children(func() {
 						markdown.View(ns.mdText, nil)
 					})
 				}
@@ -904,6 +1131,7 @@ func (ns *notesSession) renderRightWorkspace() {
 
 		ui.Divider()
 
+		// Bottom Status Bar
 		ui.Row().Style(
 			s.Direction(s.Horizontal),
 			s.Height(28),
@@ -911,6 +1139,7 @@ func (ns *notesSession) renderRightWorkspace() {
 			s.Gap(12),
 			s.Align(s.Center),
 			s.Width(s.Fill),
+			s.Background(s.Palette.Surface),
 		).Children(func() {
 			ui.Text(func() string {
 				_ = ns.notes.Get()
@@ -959,7 +1188,7 @@ func (ns *notesSession) renderLockedNoteScreen(cur store.NoteItem) {
 	).Children(func() {
 		ui.Column().Style(
 			uikit.CardBox,
-			s.Width(420),
+			s.Width(430),
 			s.Padding(24),
 			s.Gap(12),
 		).Children(func() {

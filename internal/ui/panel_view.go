@@ -323,7 +323,18 @@ func (p *PanelController) effectivePayload() core.Payload {
 	if !att.IsEmpty() {
 		return att
 	}
-	return core.InspectText(p.Query.Peek())
+	q := strings.TrimSpace(p.Query.Peek())
+	if q == "" {
+		return core.Payload{}
+	}
+	ins := core.InspectText(q)
+	if ins.Primary != core.PayloadEmpty && ins.Primary != core.PayloadText {
+		return ins
+	}
+	if strings.Contains(q, "\n") {
+		return ins
+	}
+	return core.Payload{}
 }
 
 func (p *PanelController) copyText(t string) {

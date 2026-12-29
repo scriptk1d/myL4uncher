@@ -70,25 +70,25 @@ func TestPopulateLinuxPIDsWrapperAndTerminalIsolation(t *testing.T) {
 		},
 	)
 
-	// Case 3: Terminal emulator Konsole (PID 5000) -> zsh (PID 5001) -> firefox (PID 5002).
-	writeFakeProcEntry(t, procRoot, 5000, 1, "konsole", "/usr/bin/konsole",
-		[]string{"/usr/bin/konsole"},
+	// Case 3: Terminal emulator XTerm (PID 5000) -> zsh (PID 5001) -> firefox (PID 5002).
+	writeFakeProcEntry(t, procRoot, 5000, 1, "xterm", "/usr/bin/xterm",
+		[]string{"/usr/bin/xterm"},
 		[]string{
-			"GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/org.kde.konsole.desktop",
+			"GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/xterm.desktop",
 			"GIO_LAUNCHED_DESKTOP_FILE_PID=5000",
 		},
 	)
 	writeFakeProcEntry(t, procRoot, 5001, 5000, "zsh", "/usr/bin/zsh",
 		[]string{"/usr/bin/zsh"},
 		[]string{
-			"GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/org.kde.konsole.desktop",
+			"GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/xterm.desktop",
 			"GIO_LAUNCHED_DESKTOP_FILE_PID=5000",
 		},
 	)
 	writeFakeProcEntry(t, procRoot, 5002, 5001, "firefox", "/usr/lib/firefox/firefox",
 		[]string{"/usr/lib/firefox/firefox"},
 		[]string{
-			"GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/org.kde.konsole.desktop",
+			"GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/xterm.desktop",
 			"GIO_LAUNCHED_DESKTOP_FILE_PID=5000",
 		},
 	)
@@ -127,22 +127,22 @@ func TestPopulateLinuxPIDsWrapperAndTerminalIsolation(t *testing.T) {
 	}
 
 	// Verify TerminalEmulator never claims child GUI apps launched inside its shell.
-	konsoleSpec := BuildAppMatchSpec(mygo.InstalledApp{
-		Name: "Konsole",
-		ID:   "org.kde.konsole.desktop",
-		Path: "/usr/share/applications/org.kde.konsole.desktop",
+	xtermSpec := BuildAppMatchSpec(mygo.InstalledApp{
+		Name: "XTerm",
+		ID:   "xterm.desktop",
+		Path: "/usr/share/applications/xterm.desktop",
 	}, DesktopEntryMeta{
-		Name:               "Konsole",
-		ExecPath:           "/usr/bin/konsole",
-		ExecBase:           "konsole",
+		Name:               "XTerm",
+		ExecPath:           "/usr/bin/xterm",
+		ExecBase:           "xterm",
 		IsTerminalEmulator: true,
 	})
-	populateLinuxPIDs(procRoot, -1, &konsoleSpec)
-	if !konsoleSpec.PIDs[5000] {
-		t.Fatalf("expected konsole PID 5000 in direct PIDs")
+	populateLinuxPIDs(procRoot, -1, &xtermSpec)
+	if !xtermSpec.PIDs[5000] {
+		t.Fatalf("expected xterm PID 5000 in direct PIDs")
 	}
-	if konsoleSpec.PIDs[5002] || konsoleSpec.DescendantPIDs[5002] {
-		t.Fatalf("terminal child firefox (5002) must NOT be claimed by konsole: PIDs=%v Desc=%v", konsoleSpec.PIDs, konsoleSpec.DescendantPIDs)
+	if xtermSpec.PIDs[5002] || xtermSpec.DescendantPIDs[5002] {
+		t.Fatalf("terminal child firefox (5002) must NOT be claimed by xterm: PIDs=%v Desc=%v", xtermSpec.PIDs, xtermSpec.DescendantPIDs)
 	}
 }
 

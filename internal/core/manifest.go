@@ -125,7 +125,8 @@ type SessionContext struct {
 	SubPlaceholder    *ui.Signal[string]
 	AlwaysOnTop       *ui.Signal[bool]
 	ToggleAlwaysOnTop func()
-	OpenSettings      func()
+	OpenSettings        func()
+	OpenSettingsSection func(section string)
 	RequestHide    func()
 	RequestExit    func()
 	DetachWindow   func()
@@ -150,6 +151,13 @@ type ToolSession interface {
 type SizedToolSession interface {
 	ToolSession
 	PreferredWidth() int
+}
+
+// HeaderSearchFreeSession is an optional extension for standalone workbenches that render their own
+// dedicated internal search/filter controls and therefore omit the duplicate outer DetachedHost search box.
+type HeaderSearchFreeSession interface {
+	ToolSession
+	HideDetachedSearchInput() bool
 }
 
 // HostContext allows instant features and dynamic candidates to interact with the desktop shell.

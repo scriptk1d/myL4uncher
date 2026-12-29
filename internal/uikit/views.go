@@ -198,6 +198,52 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 		c.Root().Style(s.Radius(0))
 	}
 
+	ui.ToastViewportBase(
+		func(v ui.Element) {
+			v.Style(
+				s.Position(s.Absolute),
+				s.Right(14),
+				s.Bottom(14),
+				s.Gap(6),
+				s.Align(s.End),
+			)
+		},
+		func(t ui.ToastParts) {
+			borderCol := s.Palette.Accent
+			if t.Type == "error" {
+				borderCol = s.Palette.Danger
+			}
+			t.Root.Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(10),
+				s.Padding(8, 12),
+				s.Radius(0),
+				s.MaxWidth(420),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1, 1, 1, 3),
+				s.BorderColor(borderCol),
+			)
+			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+				ui.Text(t.Title).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				if t.Description != "" {
+					ui.Text(t.Description).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				}
+			})
+			if t.Action != "" {
+				t.ActionButton().Style(
+					s.Radius(0),
+					s.Padding(3, 8),
+					s.Background(s.Palette.SurfaceHover),
+					s.BorderWidth(1),
+					s.BorderColor(borderCol),
+				).Children(func() {
+					ui.Text(t.Action).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(borderCol))
+				})
+			}
+		},
+	)
+
 	c.SetZoom(float32(ZoomCtrl.Percent.Peek()) / 100.0)
 	ui.Effect(func() {
 		c.SetZoom(ZoomCtrl.Factor())
@@ -672,4 +718,55 @@ func WatchChange[T comparable](sig *ui.Signal[T], fn func(T)) {
 			fn(cur)
 		}
 	})
+}
+
+// SquareSlider renders a 0px sharp-cornered horizontal slider built on ui.SliderBase.
+func SquareSlider(sig *ui.Signal[float64], lo, hi float64, label string, extraStyle ...s.Attr) ui.Element {
+	sl := ui.SliderBase(sig, lo, hi, ui.SliderOptions{Step: 1}).
+		Label(label).
+		Style(
+			s.Height(22),
+			s.Width(180),
+			s.Radius(0),
+			s.Cursor(s.CursorPointer),
+			s.Of(extraStyle...),
+		)
+	sl.Draw(func(p *ui.Painter, r ui.Rect) {
+		th := p.Theme()
+		span := hi - lo
+		t := 0.0
+		if span > 0 {
+			t = (sig.Peek() - lo) / span
+		}
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+		trackH := float32(6)
+		trackY := r.Y + (r.H-trackH)/2
+		trackRect := ui.Rect{X: r.X, Y: trackY, W: r.W, H: trackH}
+		p.Fill(trackRect, th.Surface, 0)
+		p.Border(trackRect, th.BorderStrong, 1, 0)
+
+		thumbW := float32(10)
+		thumbH := float32(16)
+		usableW := r.W - thumbW
+		if usableW < 0 {
+			usableW = 0
+		}
+		thumbX := r.X + float32(t)*usableW
+		fillW := thumbX + thumbW/2 - r.X
+		if fillW > 0 {
+			p.Fill(ui.Rect{X: r.X, Y: trackY, W: fillW, H: trackH}, th.Accent, 0)
+		}
+		thumbRect := ui.Rect{X: thumbX, Y: r.Y + (r.H-thumbH)/2, W: thumbW, H: thumbH}
+		p.Fill(thumbRect, s.RGB(255, 255, 255), 0)
+		p.Border(thumbRect, th.Accent, 1, 0)
+	})
+	ui.Effect(func() {
+		_ = sig.Get()
+		sl.Repaint()
+	})
+	return sl
 }

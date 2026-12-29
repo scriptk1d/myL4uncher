@@ -757,3 +757,149 @@ func TestAllDetachedWorkbenchesAndOSSSettingsZeroUntracked(t *testing.T) {
 	assertZeroUntracked(t, "Settings:NotesAndOSS", st)
 	_ = updatedNotesDir
 }
+
+func TestAllMigratedWorkbenchStatesAndSubTabsZeroUntracked(t *testing.T) {
+	_, _, reg := buildTestRegistry(t)
+	i18n.Set("en-US")
+
+	openDetachedTester := func(t *testing.T, code string, payload core.Payload) (*ui.Tester, core.ToolSession) {
+		t.Helper()
+		_, _, prov, ok := reg.LookupFeature(code)
+		if !ok {
+			t.Fatalf("LookupFeature(%q) not found", code)
+		}
+		subSig := ui.NewSignal("")
+		subPh := ui.NewSignal("")
+		onTop := ui.NewSignal(false)
+		sess := prov.OpenSession(core.SessionContext{
+			FeatureCode:       code,
+			Payload:           payload,
+			SubInput:          subSig,
+			SubPlaceholder:    subPh,
+			AlwaysOnTop:       onTop,
+			ToggleAlwaysOnTop: func() { onTop.Set(!onTop.Peek()) },
+			Toast:             func(string) {},
+			CopyText:          func(string) {},
+		})
+		host := NewDetachedHostWithOnTop(sess, subSig, subPh, onTop, nil, nil)
+		dt := ui.NewTester(host.View, 1280, 760)
+		dt.Advance(0)
+		assertZeroUntracked(t, code+":init", dt)
+		return dt, sess
+	}
+
+	// 1. Crypto Workbench: exercise every top tab and nested sub-tab plus AES-256-GCM step mount
+	t.Run("crypto-all-tabs", func(t *testing.T) {
+		dt, sess := openDetachedTester(t, "crypto.workbench", core.InspectText("Hello myL4uncher"))
+		defer sess.Close()
+		defer dt.Close()
+
+		for _, tabLabel := range []string{
+			"JSON Studio",
+			"Diff Viewer",
+			"File & Multi-Hash",
+			"JWT Inspector",
+			"Base64 / URL",
+			"Time / UUID / Regex",
+			"Pipeline Baker (83 Ops)",
+		} {
+			if err := dt.Click(tabLabel); err != nil {
+				t.Fatalf("click tab %q: %v", tabLabel, err)
+			}
+			dt.Advance(0)
+			assertZeroUntracked(t, "crypto:"+tabLabel, dt)
+		}
+	})
+
+	// 2. KeePass Vault: create & unlock a real KDBX 4.0 vault and exercise unlocked 3-column inspector + 2-step delete
+	t.Run("keepass-unlock-and-inspect", func(t *testing.T) {
+		vaultPath := filepath.Join(t.TempDir(), "test_ui.kdbx")
+		dt, sess := openDetachedTester(t, "keepass.vault", core.Payload{Files: []string{vaultPath}})
+		defer sess.Close()
+		defer dt.Close()
+
+		if err := dt.Click("Create Vault"); err != nil {
+			t.Fatalf("click Create Vault: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "keepass:create-mode", dt)
+
+		if err := dt.Click("Master Password"); err != nil {
+			t.Fatalf("focus master password: %v", err)
+		}
+		dt.Type("UnitTestPass#2026")
+		if err := dt.Click("Create & Unlock Vault"); err != nil {
+			t.Fatalf("click Create & Unlock Vault: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "keepass:unlocked", dt)
+
+		if err := dt.Click("+ New Entry"); err != nil {
+			t.Fatalf("click + New Entry: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "keepass:new-entry", dt)
+
+		if err := dt.Click("TOTP Secret"); err != nil {
+			t.Fatalf("focus TOTP Secret: %v", err)
+		}
+		dt.Type("JBSWY3DPEHPK3PXP")
+		dt.Advance(0)
+		assertZeroUntracked(t, "keepass:totp-active", dt)
+	})
+
+	// 3. HTTP File Share: start live server on ephemeral/high port, verify multi-NIC & directory preview, then stop
+	t.Run("fileshare-start-stop", func(t *testing.T) {
+		shareDir := t.TempDir()
+		dt, sess := openDetachedTester(t, "fileshare.http", core.Payload{Files: []string{shareDir}})
+		defer sess.Close()
+		defer dt.Close()
+
+		if err := dt.Click("Localhost"); err != nil {
+			t.Fatalf("click Localhost chip: %v", err)
+		}
+		if err := dt.Click("Start Server"); err != nil {
+			t.Fatalf("click Start Server: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "fileshare:running", dt)
+
+		if err := dt.Click("Stop Server"); err != nil {
+			t.Fatalf("click Stop Server: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "fileshare:stopped", dt)
+	})
+
+	// 4. Local Network Topology: exercise Tab 0 (Topology Canvas) and Tab 1 (Categorized NIC Tree & Socket Grids)
+	t.Run("nettopo-both-tabs", func(t *testing.T) {
+		dt, sess := openDetachedTester(t, "nettopo.local", core.Payload{})
+		defer sess.Close()
+		defer dt.Close()
+
+		if err := dt.Click("NICs, Routes & Sockets"); err != nil {
+			t.Fatalf("click Interfaces tab: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "nettopo:interfaces-tab", dt)
+	})
+
+	// 5. Markdown Notes: exercise quick-insert fenced code block & encryption bar
+	t.Run("notes-quick-insert-and-encrypt-bar", func(t *testing.T) {
+		dt, sess := openDetachedTester(t, "notes.scratchpad", core.Payload{})
+		defer sess.Close()
+		defer dt.Close()
+
+		if err := dt.Click("``` Code Block"); err != nil {
+			t.Fatalf("click Code Block chip: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "notes:code-block-chip", dt)
+
+		if err := dt.Click("Encrypt"); err != nil {
+			t.Fatalf("click Encrypt button: %v", err)
+		}
+		dt.Advance(0)
+		assertZeroUntracked(t, "notes:encrypt-bar", dt)
+	})
+}

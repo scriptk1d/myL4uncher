@@ -597,7 +597,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 		ui.Show(func() bool { return sc.posMode.Get() == store.PositionTopCenter }, func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
 				ui.Text(i18n.TFunc("屏幕顶部垂直偏移比例 (5% - 75%)", "Vertical Offset from Top (5% - 75%)")).Style(s.Grow(1), s.FontSize(12.5))
-				ui.Slider(sc.posOffsetYPct, 5, 75).Label("Vertical Position").Style(s.Width(180))
+				uikit.SquareSlider(sc.posOffsetYPct, 5, 75, "Vertical Position", s.Width(180))
 				ui.Text(func() string {
 					return fmt.Sprintf("%.0f%%", sc.posOffsetYPct.Get())
 				}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))

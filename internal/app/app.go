@@ -754,7 +754,8 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 				toggleOnTopFn()
 			}
 		},
-		OpenSettings:   a.OpenSettings,
+		OpenSettings:        a.OpenSettings,
+		OpenSettingsSection: a.OpenSettingsSection,
 		CopyText:       a.safeCopyText,
 		Toast: func(msg string) {
 			if toastFn != nil && msg != "" {
@@ -856,6 +857,22 @@ func (a *Application) openDetachedWindowFull(
 	win.Show()
 	win.Focus()
 	return closeWin
+}
+
+// OpenSettingsSection opens or focuses the Settings window directly on the given section ID.
+func (a *Application) OpenSettingsSection(section string) {
+	a.OpenSettings()
+	if section != "" && a.settingsCtrl != nil {
+		if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
+			a.settingsWin.Update(func() {
+				if a.settingsCtrl != nil {
+					a.settingsCtrl.OpenSection(section)
+				}
+			})
+		} else {
+			a.settingsCtrl.OpenSection(section)
+		}
+	}
 }
 
 // OpenSettings opens or focuses the visual Settings & Tool Management window, always hiding

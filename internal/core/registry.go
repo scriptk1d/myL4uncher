@@ -133,12 +133,18 @@ func (r *Registry) Search(query string, attached Payload, limit int, unfoldEmpty
 			if cfg.DisabledFeatures[feat.Code] || seenFeature[feat.Code] {
 				continue
 			}
-			score, badge, matched := r.matchFeature(feat, man, qTrimmed, attached, effectivePayload, cfg, zh, showEmpty)
+			score, badge, matched, payloadTriggered := r.matchFeature(feat, man, qTrimmed, attached, effectivePayload, cfg, zh, showEmpty)
 			if !matched {
 				continue
 			}
 			seenFeature[feat.Code] = true
-			cand := r.featureToCandidate(p, man, feat, query, effectivePayload, score+r.frecencyBoost("feat:"+feat.Code), badge, zh)
+			candPayload := attached
+			if candPayload.IsEmpty() && payloadTriggered {
+				candPayload = effectivePayload
+			} else if candPayload.IsEmpty() && feat.Mode != ModeWindow {
+				candPayload = effectivePayload
+			}
+			cand := r.featureToCandidate(p, man, feat, query, candPayload, score+r.frecencyBoost("feat:"+feat.Code), badge, zh)
 			candidates = append(candidates, cand)
 		}
 	}
@@ -246,9 +252,10 @@ func (r *Registry) matchFeature(
 	cfg store.Config,
 	zh bool,
 	showEmpty bool,
-) (int, string, bool) {
+) (int, string, bool, bool) {
 	bestScore := -1
 	badge := man.LocalizedName(zh)
+	payloadTriggered := false
 
 	var aliases []string
 	if feat.Title != "" {
@@ -267,13 +274,13 @@ func (r *Registry) matchFeature(
 
 	if qTrimmed == "" && attached.IsEmpty() {
 		if !showEmpty {
-			return 0, "", false
+			return 0, "", false, false
 		}
 		boost := r.frecencyBoost("feat:" + feat.Code)
 		if boost > 0 || feat.SuperPanel || cfg.PinnedSuperPanel[feat.Code] {
-			return 220 + boost, badge, true
+			return 220 + boost, badge, true, false
 		}
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	displayTitle := feat.LocalizedTitle(zh)
@@ -311,6 +318,7 @@ func (r *Registry) matchFeature(
 				}
 				if s > bestScore {
 					bestScore = s
+					payloadTriggered = true
 					if zh {
 						badge = "智能识别"
 					} else {
@@ -322,9 +330,9 @@ func (r *Registry) matchFeature(
 	}
 
 	if bestScore < 0 {
-		return 0, "", false
+		return 0, "", false, false
 	}
-	return bestScore, badge, true
+	return bestScore, badge, true, payloadTriggered
 }
 
 func evalPayloadTrigger(tr TriggerRule, p Payload) (int, bool) {

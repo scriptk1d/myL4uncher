@@ -137,7 +137,11 @@ func (d *DetachedHost) View() {
 					ui.Text(d.Session.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 				})
 
-				uikit.SearchInput(d.SubInput, func() string { return d.SubPlaceholder.Get() }, nil)
+				if hf, ok := d.Session.(core.HeaderSearchFreeSession); ok && hf.HideDetachedSearchInput() {
+					ui.Spacer()
+				} else {
+					uikit.SearchInput(d.SubInput, func() string { return d.SubPlaceholder.Get() }, nil)
+				}
 
 				if len(d.Session.Actions()) > 0 {
 					uikit.SecondaryButtonSM(i18n.TFunc("动作", "Actions"), func() { d.paletteCtrl.Open() })

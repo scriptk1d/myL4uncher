@@ -21,6 +21,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	kp "github.com/scriptk1d/myL4uncher/pkg/keepass"
 	"github.com/scriptk1d/myL4uncher/pkg/totp"
+	"github.com/scriptk1d/nothing/components"
 )
 
 type unlockedVault struct {
@@ -253,16 +254,17 @@ type keepassSession struct {
 	vaultRev    *ui.Signal[uint64]
 	dirtySig    *ui.Signal[bool]
 
-	// Unlock / Create form signals
-	panelMode   *ui.Signal[int] // 0: Open .kdbx, 1: Create new .kdbx
-	dbPathSig   *ui.Signal[string]
-	keyFileSig  *ui.Signal[string]
-	masterPass  *ui.Signal[string]
-	newDBName   *ui.Signal[string]
-	newKDF      *ui.Signal[string]
-	newCipher   *ui.Signal[string]
-	headerBadge *ui.Signal[string]
-	authErrSig  *ui.Signal[string]
+	// Unlock and create form signals
+	panelMode    *ui.Signal[int] // 0: Open .kdbx, 1: Create new .kdbx
+	dbPathSig    *ui.Signal[string]
+	keyFileSig   *ui.Signal[string]
+	masterPass   *ui.Signal[string]
+	showAuthPass *ui.Signal[bool]
+	newDBName    *ui.Signal[string]
+	newKDF       *ui.Signal[string]
+	newCipher    *ui.Signal[string]
+	headerBadge  *ui.Signal[string]
+	authErrSig   *ui.Signal[string]
 
 	// Unlocked vault browser signals
 	selGroupPath   *ui.Signal[string] // "__all__" or slash group path ("" for Root)
@@ -272,15 +274,21 @@ type keepassSession struct {
 	entryFilterSig *ui.Signal[string]
 
 	// Entry editor signals
-	edTitle    *ui.Signal[string]
-	edUser     *ui.Signal[string]
-	edPass     *ui.Signal[string]
-	edShowPass *ui.Signal[bool]
-	edURL      *ui.Signal[string]
-	edOTP      *ui.Signal[string]
-	edNotes    *ui.Signal[string]
-	liveOTP    *ui.Signal[string]
-	liveOTPRem *ui.Signal[int]
+	edTitle         *ui.Signal[string]
+	edGroup         *ui.Signal[string]
+	edUser          *ui.Signal[string]
+	edPass          *ui.Signal[string]
+	edShowPass      *ui.Signal[bool]
+	passGenLen      *ui.Signal[int]
+	passGenSymbols  *ui.Signal[bool]
+	edURL           *ui.Signal[string]
+	edOTP           *ui.Signal[string]
+	edShowOTP       *ui.Signal[bool]
+	edNotes         *ui.Signal[string]
+	edUpdatedAt     *ui.Signal[string]
+	confirmDelEntry *ui.Signal[bool]
+	liveOTP         *ui.Signal[string]
+	liveOTPRem      *ui.Signal[int]
 
 	uiMu     sync.Mutex
 	uiCtx    *ui.Context
@@ -314,35 +322,42 @@ func newKeePassSession(prov *Provider, ctx core.SessionContext) *keepassSession 
 	}
 
 	ks := &keepassSession{
-		prov:           prov,
-		ctx:            ctx,
-		unlockedSig:    ui.NewSignal(isOpen),
-		vaultRev:       ui.NewSignal[uint64](1),
-		dirtySig:       ui.NewSignal(isDirty),
-		panelMode:      ui.NewSignal(0),
-		dbPathSig:      ui.NewSignal(initPath),
-		keyFileSig:     ui.NewSignal(initKeyFile),
-		masterPass:     ui.NewSignal(""),
-		newDBName:      ui.NewSignal("MyVault"),
-		newKDF:         ui.NewSignal(string(kp.KDFArgon2id)),
-		newCipher:      ui.NewSignal(string(kp.CipherAES256)),
-		headerBadge:    ui.NewSignal(""),
-		authErrSig:     ui.NewSignal(""),
-		selGroupPath:   ui.NewSignal("__all__"),
-		showNewGroup:   ui.NewSignal(false),
-		newGroupDraft:  ui.NewSignal(""),
-		selEntryID:     ui.NewSignal(""),
-		entryFilterSig: ui.NewSignal(""),
-		edTitle:        ui.NewSignal(""),
-		edUser:         ui.NewSignal(""),
-		edPass:         ui.NewSignal(""),
-		edShowPass:     ui.NewSignal(false),
-		edURL:          ui.NewSignal(""),
-		edOTP:          ui.NewSignal(""),
-		edNotes:        ui.NewSignal(""),
-		liveOTP:        ui.NewSignal(""),
-		liveOTPRem:     ui.NewSignal(0),
-		stopTick:       make(chan struct{}),
+		prov:            prov,
+		ctx:             ctx,
+		unlockedSig:     ui.NewSignal(isOpen),
+		vaultRev:        ui.NewSignal[uint64](1),
+		dirtySig:        ui.NewSignal(isDirty),
+		panelMode:       ui.NewSignal(0),
+		dbPathSig:       ui.NewSignal(initPath),
+		keyFileSig:      ui.NewSignal(initKeyFile),
+		masterPass:      ui.NewSignal(""),
+		showAuthPass:    ui.NewSignal(false),
+		newDBName:       ui.NewSignal("MyVault"),
+		newKDF:          ui.NewSignal(string(kp.KDFArgon2id)),
+		newCipher:       ui.NewSignal(string(kp.CipherAES256)),
+		headerBadge:     ui.NewSignal(""),
+		authErrSig:      ui.NewSignal(""),
+		selGroupPath:    ui.NewSignal("__all__"),
+		showNewGroup:    ui.NewSignal(false),
+		newGroupDraft:   ui.NewSignal(""),
+		selEntryID:      ui.NewSignal(""),
+		entryFilterSig:  ui.NewSignal(""),
+		edTitle:         ui.NewSignal(""),
+		edGroup:         ui.NewSignal(""),
+		edUser:          ui.NewSignal(""),
+		edPass:          ui.NewSignal(""),
+		edShowPass:      ui.NewSignal(false),
+		passGenLen:      ui.NewSignal(24),
+		passGenSymbols:  ui.NewSignal(true),
+		edURL:           ui.NewSignal(""),
+		edOTP:           ui.NewSignal(""),
+		edShowOTP:       ui.NewSignal(false),
+		edNotes:         ui.NewSignal(""),
+		edUpdatedAt:     ui.NewSignal(""),
+		confirmDelEntry: ui.NewSignal(false),
+		liveOTP:         ui.NewSignal(""),
+		liveOTPRem:      ui.NewSignal(0),
+		stopTick:        make(chan struct{}),
 	}
 
 	ks.inspectSelectedHeader(initPath)
@@ -353,12 +368,13 @@ func newKeePassSession(prov *Provider, ctx core.SessionContext) *keepassSession 
 	return ks
 }
 
-func (ks *keepassSession) ManifestID() string   { return "keepass" }
-func (ks *keepassSession) FeatureCode() string  { return "keepass.vault" }
-func (ks *keepassSession) Title() string        { return i18n.T("KeePass 密码库", "KeePass Vault") }
-func (ks *keepassSession) Icon() *ui.SVG        { return uikit.IconShield }
-func (ks *keepassSession) PreferredWidth() int  { return 1120 }
-func (ks *keepassSession) PreferredHeight() int { return 660 }
+func (ks *keepassSession) ManifestID() string            { return "keepass" }
+func (ks *keepassSession) FeatureCode() string           { return "keepass.vault" }
+func (ks *keepassSession) Title() string                 { return i18n.T("KeePass 密码库", "KeePass Vault") }
+func (ks *keepassSession) Icon() *ui.SVG                 { return uikit.IconShield }
+func (ks *keepassSession) PreferredWidth() int           { return 1140 }
+func (ks *keepassSession) PreferredHeight() int          { return 680 }
+func (ks *keepassSession) HideDetachedSearchInput() bool { return true }
 
 func (ks *keepassSession) Close() {
 	ks.stopOnce.Do(func() {
@@ -435,6 +451,25 @@ func (ks *keepassSession) refreshLiveOTPNow() {
 	ks.liveOTPRem.Set(rem)
 }
 
+func formatOTPDisplay(code string) string {
+	if len(code) == 6 && isDigits(code) {
+		return code[:3] + " " + code[3:]
+	}
+	if len(code) == 8 && isDigits(code) {
+		return code[:4] + " " + code[4:]
+	}
+	return code
+}
+
+func isDigits(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return len(v) > 0
+}
+
 func (ks *keepassSession) inspectSelectedHeader(p string) {
 	clean := core.ExpandUserPath(strings.TrimSpace(p))
 	if clean == "" {
@@ -489,7 +524,6 @@ func (ks *keepassSession) unlockOrCreateVault() {
 	}
 
 	if ks.panelMode.Peek() == 1 {
-		// Create new KDBX 4.0 database
 		name := strings.TrimSpace(ks.newDBName.Peek())
 		if name == "" {
 			name = "MyVault"
@@ -516,7 +550,6 @@ func (ks *keepassSession) unlockOrCreateVault() {
 		return
 	}
 
-	// Open existing KDBX 3.1 / 4.x database
 	f, err := os.Open(dbPath)
 	if err != nil {
 		ks.authErrSig.Set(err.Error())
@@ -600,12 +633,15 @@ func (ks *keepassSession) lockVault() {
 	ks.unlockedSig.Set(false)
 	ks.dirtySig.Set(false)
 	ks.selEntryID.Set("")
+	ks.confirmDelEntry.Set(false)
 	ks.edTitle.Set("")
+	ks.edGroup.Set("")
 	ks.edUser.Set("")
 	ks.edPass.Set("")
 	ks.edURL.Set("")
 	ks.edOTP.Set("")
 	ks.edNotes.Set("")
+	ks.edUpdatedAt.Set("")
 	ks.liveOTP.Set("")
 	ks.toast(i18n.T("已锁定 KeePass 密码库并清除内存密钥", "KeePass vault locked & memory wiped"))
 }
@@ -622,7 +658,26 @@ func (ks *keepassSession) selectFirstAvailableEntry() {
 	ks.prov.mu.RUnlock()
 	if firstID != "" {
 		ks.loadEntryIntoEditor(firstID)
+	} else {
+		ks.selEntryID.Set("")
 	}
+}
+
+func findEntryGroupPath(db *kp.Database, id kp.UUID) (*kp.Entry, string) {
+	if db == nil {
+		return nil, ""
+	}
+	var matched *kp.Entry
+	var matchedGroup string
+	db.WalkEntries(func(groupPath string, e *kp.Entry) bool {
+		if e.UUID == id {
+			matched = e
+			matchedGroup = groupPath
+			return false
+		}
+		return true
+	})
+	return matched, matchedGroup
 }
 
 func (ks *keepassSession) loadEntryIntoEditor(uuidStr string) {
@@ -632,8 +687,9 @@ func (ks *keepassSession) loadEntryIntoEditor(uuidStr string) {
 	}
 	ks.prov.mu.RLock()
 	var found *kp.Entry
+	var groupPath string
 	if ks.prov.vault != nil && ks.prov.vault.db != nil {
-		found, _ = ks.prov.vault.db.FindEntry(id)
+		found, groupPath = findEntryGroupPath(ks.prov.vault.db, id)
 	}
 	if found == nil {
 		ks.prov.mu.RUnlock()
@@ -645,16 +701,24 @@ func (ks *keepassSession) loadEntryIntoEditor(uuidStr string) {
 	uStr := found.URL()
 	otp := found.TOTPSecret()
 	notes := found.Notes()
+	updStr := ""
+	if !found.UpdatedAt.IsZero() {
+		updStr = found.UpdatedAt.Local().Format("2006-01-02 15:04:05")
+	}
 	ks.prov.mu.RUnlock()
 
+	ks.confirmDelEntry.Set(false)
 	ks.selEntryID.Set(uuidStr)
 	ks.edTitle.Set(title)
+	ks.edGroup.Set(groupPath)
 	ks.edUser.Set(user)
 	ks.edPass.Set(pass)
 	ks.edShowPass.Set(false)
 	ks.edURL.Set(uStr)
 	ks.edOTP.Set(otp)
+	ks.edShowOTP.Set(false)
 	ks.edNotes.Set(notes)
+	ks.edUpdatedAt.Set(updStr)
 	ks.refreshLiveOTPNow()
 }
 
@@ -663,13 +727,23 @@ func (ks *keepassSession) createNewEntry() {
 	if grpPath == "__all__" {
 		grpPath = ""
 	}
+	ks.createNewEntryInGroup(grpPath)
+}
+
+func (ks *keepassSession) createNewEntryInGroup(grpPath string) {
 	var newID string
+	genLen := ks.passGenLen.Peek()
+	if genLen <= 0 {
+		genLen = 24
+	}
+	useSym := ks.passGenSymbols.Peek()
+
 	ks.prov.mu.Lock()
 	if ks.prov.vault != nil && ks.prov.vault.db != nil {
 		grp := ks.prov.vault.db.EnsureGroupPath(grpPath)
 		ent := kp.NewEntry(i18n.T("新账号条目", "New Account"))
 		ent.SetField("UserName", "", false)
-		ent.SetField("Password", generateStrongPass(20), true)
+		ent.SetField("Password", generateStrongPassOpts(genLen, useSym), true)
 		ent.SetField("URL", "", false)
 		ent.SetField("Notes", "", false)
 		grp.Entries = append(grp.Entries, ent)
@@ -713,6 +787,59 @@ func (ks *keepassSession) createNewGroupConfirm() {
 	ks.vaultRev.Set(ks.vaultRev.Peek() + 1)
 }
 
+func (ks *keepassSession) deleteEmptyGroup(groupPath string) {
+	clean := strings.Trim(groupPath, "/")
+	if clean == "" || clean == "__all__" {
+		return
+	}
+	var errMsg string
+	removed := false
+	ks.prov.mu.Lock()
+	if ks.prov.vault != nil && ks.prov.vault.db != nil && ks.prov.vault.db.Root != nil {
+		removed, errMsg = removeEmptySubgroup(ks.prov.vault.db.Root, "", clean)
+		if removed {
+			ks.prov.vault.dirty = true
+		}
+	}
+	ks.prov.mu.Unlock()
+
+	if errMsg != "" {
+		ks.toast(errMsg)
+		return
+	}
+	if removed {
+		if ks.selGroupPath.Peek() == clean {
+			ks.selGroupPath.Set("__all__")
+		}
+		ks.dirtySig.Set(true)
+		ks.vaultRev.Set(ks.vaultRev.Peek() + 1)
+		ks.saveDatabaseToDisk()
+	}
+}
+
+func removeEmptySubgroup(parent *kp.Group, prefix, target string) (bool, string) {
+	if parent == nil {
+		return false, ""
+	}
+	for i, sub := range parent.Groups {
+		cur := sub.Name
+		if prefix != "" {
+			cur = prefix + "/" + sub.Name
+		}
+		if cur == target {
+			if len(sub.Entries) > 0 || len(sub.Groups) > 0 {
+				return false, i18n.T("仅可删除不含条目与子分组的空分组", "Only empty groups without entries or subgroups can be deleted")
+			}
+			parent.Groups = append(parent.Groups[:i], parent.Groups[i+1:]...)
+			return true, ""
+		}
+		if strings.HasPrefix(target, cur+"/") {
+			return removeEmptySubgroup(sub, cur, target)
+		}
+	}
+	return false, ""
+}
+
 func (ks *keepassSession) commitActiveEntryEdits() {
 	id, err := kp.ParseUUID(ks.selEntryID.Peek())
 	if err != nil {
@@ -722,15 +849,18 @@ func (ks *keepassSession) commitActiveEntryEdits() {
 	if title == "" {
 		title = "Untitled"
 	}
+	targetGroup := strings.Trim(ks.edGroup.Peek(), "/")
 	user := ks.edUser.Peek()
 	pass := ks.edPass.Peek()
 	uStr := ks.edURL.Peek()
 	otp := strings.TrimSpace(ks.edOTP.Peek())
 	notes := ks.edNotes.Peek()
+	nowUTC := time.Now().UTC().Truncate(time.Second)
 
 	ks.prov.mu.Lock()
 	if ks.prov.vault != nil && ks.prov.vault.db != nil {
-		if ent, ok := ks.prov.vault.db.FindEntry(id); ok {
+		ent, curGroup := findEntryGroupPath(ks.prov.vault.db, id)
+		if ent != nil {
 			ent.SetField("Title", title, false)
 			ent.SetField("UserName", user, false)
 			ent.SetField("Password", pass, true)
@@ -741,20 +871,27 @@ func (ks *keepassSession) commitActiveEntryEdits() {
 			} else if ent.Fields != nil {
 				delete(ent.Fields, "otp")
 			}
-			ent.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+			ent.UpdatedAt = nowUTC
+			if curGroup != targetGroup && ks.prov.vault.db.Root != nil {
+				if removeEntryFromGroup(ks.prov.vault.db.Root, id) {
+					dst := ks.prov.vault.db.EnsureGroupPath(targetGroup)
+					dst.Entries = append(dst.Entries, ent)
+				}
+			}
 			ks.prov.vault.dirty = true
 		}
 	}
 	ks.prov.mu.Unlock()
 
+	ks.edUpdatedAt.Set(nowUTC.Local().Format("2006-01-02 15:04:05"))
 	ks.dirtySig.Set(true)
 	ks.vaultRev.Set(ks.vaultRev.Peek() + 1)
 	ks.refreshLiveOTPNow()
 	ks.saveDatabaseToDisk()
 }
 
-func (ks *keepassSession) deleteActiveEntry() {
-	id, err := kp.ParseUUID(ks.selEntryID.Peek())
+func (ks *keepassSession) deleteEntryByUUID(uuidStr string) {
+	id, err := kp.ParseUUID(uuidStr)
 	if err != nil {
 		return
 	}
@@ -769,12 +906,21 @@ func (ks *keepassSession) deleteActiveEntry() {
 	ks.prov.mu.Unlock()
 
 	if removed {
-		ks.selEntryID.Set("")
+		ks.confirmDelEntry.Set(false)
+		if ks.selEntryID.Peek() == uuidStr {
+			ks.selEntryID.Set("")
+		}
 		ks.dirtySig.Set(true)
 		ks.vaultRev.Set(ks.vaultRev.Peek() + 1)
-		ks.selectFirstAvailableEntry()
+		if ks.selEntryID.Peek() == "" {
+			ks.selectFirstAvailableEntry()
+		}
 		ks.saveDatabaseToDisk()
 	}
+}
+
+func (ks *keepassSession) deleteActiveEntry() {
+	ks.deleteEntryByUUID(ks.selEntryID.Peek())
 }
 
 func removeEntryFromGroup(g *kp.Group, id kp.UUID) bool {
@@ -882,7 +1028,7 @@ func (ks *keepassSession) renderAuthScreen() {
 	).Children(func() {
 		ui.Column().Style(
 			uikit.CardBox,
-			s.Width(520),
+			s.Width(580),
 			s.Padding(22, 24),
 			s.Gap(12),
 		).Children(func() {
@@ -899,7 +1045,6 @@ func (ks *keepassSession) renderAuthScreen() {
 				})
 			})
 
-			// Database file path
 			ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 					ui.Text(i18n.TFunc("密码库路径 (.kdbx)", "Database File (.kdbx)")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
@@ -935,7 +1080,6 @@ func (ks *keepassSession) renderAuthScreen() {
 				})
 			})
 
-			// Create-mode extra options (Vault Name, KDF, Outer Cipher)
 			ui.Show(func() bool { return ks.panelMode.Get() == 1 }, func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 					ui.Text(i18n.TFunc("库名称", "Vault Name")).Style(s.Width(76), s.FontSize(12))
@@ -967,19 +1111,30 @@ func (ks *keepassSession) renderAuthScreen() {
 				})
 			})
 
-			// Master password
 			ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
 				ui.Text(i18n.TFunc("主密码 (Master Password)", "Master Password")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
-				ui.TextInput(ks.masterPass).
-					Password(true).
-					Placeholder(i18n.TFunc("输入密码库主密码…", "Enter master password…")).
-					OnSubmit(ks.unlockOrCreateVault).
-					AutoFocus().
-					Label("Master Password").
-					Style(uikit.SquareInput, s.Width(s.Fill))
+				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
+					ui.Dynamic(func() {
+						show := ks.showAuthPass.Get()
+						inp := ui.TextInput(ks.masterPass).
+							Placeholder(i18n.TFunc("输入密码库主密码…", "Enter master password…")).
+							OnSubmit(ks.unlockOrCreateVault)
+						if !show {
+							inp.Password(true)
+						}
+						inp.AutoFocus().Label("Master Password").Style(uikit.SquareInput, s.Grow(1))
+					})
+					uikit.SecondaryButtonSM(func() string {
+						if ks.showAuthPass.Get() {
+							return i18n.T("隐藏", "Hide")
+						}
+						return i18n.T("显示", "Show")
+					}, func() {
+						ks.showAuthPass.Set(!ks.showAuthPass.Peek())
+					})
+				})
 			})
 
-			// Optional Key File
 			ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
 				ui.Text(i18n.TFunc("密钥文件 Key File（可选）", "Key File (Optional)")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
@@ -987,6 +1142,9 @@ func (ks *keepassSession) renderAuthScreen() {
 						Placeholder(i18n.TFunc("可选：XML / 二进制密钥文件路径…", "Optional key file path…")).
 						Label("Key File Path").
 						Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
+					ui.Show(func() bool { return strings.TrimSpace(ks.keyFileSig.Get()) != "" }, func() {
+						uikit.SecondaryButtonSM(i18n.TFunc("清除", "Clear"), func() { ks.keyFileSig.Set("") })
+					})
 					uikit.SecondaryButtonSM(i18n.TFunc("选择…", "Browse…"), func() {
 						win := mygo.CurrentWindow()
 						go func() {
@@ -1005,7 +1163,7 @@ func (ks *keepassSession) renderAuthScreen() {
 				}
 			})
 
-			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
 				uikit.PrimaryButton(func() string {
 					if ks.panelMode.Get() == 1 {
 						return i18n.T("创建并解锁密码库", "Create & Unlock Vault")
@@ -1019,9 +1177,8 @@ func (ks *keepassSession) renderAuthScreen() {
 
 func (ks *keepassSession) renderVaultWorkspace() {
 	ui.Column().Style(uikit.PageFill).Children(func() {
-		// Top vault status & action bar
 		ui.Row().Style(uikit.ToolbarRow, s.Background(s.Palette.Surface)).Children(func() {
-			ui.Icon(uikit.IconUnlock).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Success))
+			uikit.StatusBadge(i18n.T("已解锁", "UNLOCKED"), components.ToneSuccess)
 			ui.Text(func() string {
 				_ = ks.vaultRev.Get()
 				ks.prov.mu.RLock()
@@ -1030,7 +1187,18 @@ func (ks *keepassSession) renderVaultWorkspace() {
 					return ""
 				}
 				v := ks.prov.vault
-				return fmt.Sprintf("%s  (%s · %s)", filepath.Base(v.path), v.saveOpts.Cipher, v.saveOpts.KDF)
+				total := 0
+				v.db.WalkEntries(func(_ string, _ *kp.Entry) bool {
+					total++
+					return true
+				})
+				return fmt.Sprintf("%s  (%s · %s · %d %s)",
+					filepath.Base(v.path),
+					v.saveOpts.Cipher,
+					v.saveOpts.KDF,
+					total,
+					i18n.T("条记录", "entries"),
+				)
 			}).Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.SingleLine(true))
 
 			uikit.PrimaryButtonSM(i18n.TFunc("+ 新建条目", "+ New Entry"), ks.createNewEntry)
@@ -1044,7 +1212,7 @@ func (ks *keepassSession) renderVaultWorkspace() {
 				if ks.dirtySig.Get() {
 					uikit.PrimaryButtonSM(i18n.TFunc("保存更改*", "Save Vault*"), ks.saveDatabaseToDisk)
 				} else {
-					uikit.SecondaryButtonSM(i18n.TFunc("已保存", "Saved"), ks.saveDatabaseToDisk)
+					uikit.SecondaryButtonSM(i18n.TFunc("已加密保存", "Saved"), ks.saveDatabaseToDisk)
 				}
 			})
 			uikit.SecondaryButtonSM(i18n.TFunc("锁定密码库", "Lock Vault"), ks.lockVault)
@@ -1063,22 +1231,30 @@ func (ks *keepassSession) renderVaultWorkspace() {
 
 func (ks *keepassSession) renderGroupColumn() {
 	ui.Column().Style(
-		s.Width(210),
+		s.Width(220),
 		s.Height(s.Fill),
 		s.NoShrink(true),
 		s.Background(s.Palette.Surface),
 		s.Gap(0),
 	).Children(func() {
+		ui.Row().Style(s.Direction(s.Horizontal), s.Height(34), s.Padding(0, 10), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			ui.Text(i18n.TFunc("分组目录树", "GROUPS")).Style(uikit.SectionHeading, s.Grow(1))
+		})
+		ui.Divider()
+
 		ui.Show(ks.showNewGroup.Get, func() {
 			ui.Column().Style(s.Padding(6, 8), s.Gap(4), s.Width(s.Fill)).Children(func() {
 				ui.TextInput(ks.newGroupDraft).
-					Placeholder(i18n.TFunc("分组名…", "Group name…")).
+					Placeholder(i18n.TFunc("分组名 (支持 A/B)…", "Group name…")).
 					OnSubmit(ks.createNewGroupConfirm).
 					Label("New group name").
 					Style(uikit.SquareInput, s.Width(s.Fill), s.FontSize(12))
 				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4)).Children(func() {
 					uikit.PrimaryButtonSM(i18n.TFunc("创建", "Add"), ks.createNewGroupConfirm)
-					uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() { ks.showNewGroup.Set(false) })
+					uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
+						ks.showNewGroup.Set(false)
+						ks.newGroupDraft.Set("")
+					})
 				})
 			})
 			ui.Divider()
@@ -1090,37 +1266,46 @@ func (ks *keepassSession) renderGroupColumn() {
 				selGrp := ks.selGroupPath.Get()
 
 				var groups []string
+				counts := map[string]int{}
+				totalCount := 0
 				ks.prov.mu.RLock()
 				if ks.prov.vault != nil && ks.prov.vault.db != nil && ks.prov.vault.db.Root != nil {
 					collectGroupPaths(ks.prov.vault.db.Root, "", &groups)
+					ks.prov.vault.db.WalkEntries(func(gp string, _ *kp.Entry) bool {
+						totalCount++
+						counts[gp]++
+						return true
+					})
 				}
 				ks.prov.mu.RUnlock()
 
-				ks.renderGroupRow("__all__", i18n.T("全部条目", "All Entries"), 0, selGrp == "__all__")
-				ks.renderGroupRow("", i18n.T("/ 根分组", "/ Root"), 0, selGrp == "")
+				ks.renderGroupRow("__all__", i18n.T("全部条目", "All Entries"), 0, totalCount, selGrp == "__all__")
+				ks.renderGroupRow("", i18n.T("/ 根分组", "/ Root"), 0, counts[""], selGrp == "")
 				for _, gp := range groups {
 					depth := strings.Count(gp, "/") + 1
 					base := gp
 					if idx := strings.LastIndexByte(gp, '/'); idx >= 0 {
 						base = gp[idx+1:]
 					}
-					ks.renderGroupRow(gp, base, depth, selGrp == gp)
+					ks.renderGroupRow(gp, base, depth, counts[gp], selGrp == gp)
 				}
 			})
 		})
 	})
 }
 
-func (ks *keepassSession) renderGroupRow(groupPath, label string, depth int, active bool) {
+func (ks *keepassSession) renderGroupRow(groupPath, label string, depth, count int, active bool) {
 	indent := 8 + depth*12
 	bg := s.Transparent
 	fg := s.Palette.Text
+	countFg := s.Palette.TextMuted
 	if active {
 		bg = s.Palette.SurfaceHover
 		fg = s.Palette.Accent
+		countFg = s.Palette.Accent
 	}
 	gpCopy := groupPath
-	ui.ButtonBase().
+	btn := ui.ButtonBase().
 		Label(label).
 		Style(uikit.SquareControl, s.Width(s.Fill)).
 		OnClick(func() { ks.selGroupPath.Set(gpCopy) }).
@@ -1138,22 +1323,43 @@ func (ks *keepassSession) renderGroupRow(groupPath, label string, depth int, act
 			).Children(func() {
 				ui.Icon(uikit.IconFolder).Style(s.Width(13), s.Height(13), s.TextColor(fg), s.NoShrink(true))
 				ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
+				ui.Text(fmt.Sprintf("%d", count)).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(countFg), s.NoShrink(true))
 			})
 		})
+
+	btn.ContextMenu(func(m *ui.Menu) {
+		m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
+		m.ItemStyle(s.Radius(0))
+		targetGrp := gpCopy
+		if targetGrp == "__all__" {
+			targetGrp = ""
+		}
+		m.Item(i18n.T("在此分组新建条目", "New Entry in Group")).OnClick(func() {
+			ks.selGroupPath.Set(gpCopy)
+			ks.createNewEntryInGroup(targetGrp)
+		})
+		m.Item(i18n.T("新建子分组…", "New Subgroup…")).OnClick(func() {
+			ks.selGroupPath.Set(gpCopy)
+			ks.showNewGroup.Set(true)
+		})
+		if gpCopy != "" && gpCopy != "__all__" {
+			m.Separator()
+			m.Item(i18n.T("删除空分组", "Delete Empty Group")).Danger().Disabled(count > 0).OnClick(func() {
+				ks.deleteEmptyGroup(gpCopy)
+			})
+		}
+	})
 }
 
 func (ks *keepassSession) renderEntryListColumn() {
 	ui.Column().Style(
-		s.Width(276),
+		s.Width(288),
 		s.Height(s.Fill),
 		s.NoShrink(true),
 		s.Gap(0),
 	).Children(func() {
-		ui.Box().Style(s.Padding(8), s.Width(s.Fill)).Children(func() {
-			ui.TextInput(ks.entryFilterSig).
-				Placeholder(i18n.TFunc("过滤条目…", "Filter entries…")).
-				Label("Filter KeePass entries").
-				Style(uikit.SquareInput, s.Width(s.Fill), s.FontSize(12))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Padding(6, 8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			uikit.SearchInput(ks.entryFilterSig, i18n.TFunc("过滤条目标题、账号、网址…", "Filter title, user, URL…"), nil)
 		})
 		ui.Divider()
 
@@ -1165,11 +1371,13 @@ func (ks *keepassSession) renderEntryListColumn() {
 				activeID := ks.selEntryID.Get()
 
 				type rowItem struct {
-					id     string
-					group  string
-					title  string
-					user   string
-					hasOTP bool
+					id      string
+					group   string
+					title   string
+					user    string
+					pass    string
+					urlStr  string
+					otpSeed string
 				}
 				var rows []rowItem
 				ks.prov.mu.RLock()
@@ -1180,18 +1388,21 @@ func (ks *keepassSession) renderEntryListColumn() {
 						}
 						t := e.Title()
 						u := e.Username()
+						urlVal := e.URL()
 						if q != "" {
-							hay := strings.ToLower(t + " " + u + " " + e.URL() + " " + gp)
+							hay := strings.ToLower(t + " " + u + " " + urlVal + " " + gp)
 							if !strings.Contains(hay, q) {
 								return true
 							}
 						}
 						rows = append(rows, rowItem{
-							id:     e.UUID.String(),
-							group:  gp,
-							title:  t,
-							user:   u,
-							hasOTP: e.TOTPSecret() != "",
+							id:      e.UUID.String(),
+							group:   gp,
+							title:   t,
+							user:    u,
+							pass:    e.Password(),
+							urlStr:  urlVal,
+							otpSeed: e.TOTPSecret(),
 						})
 						return true
 					})
@@ -1199,7 +1410,7 @@ func (ks *keepassSession) renderEntryListColumn() {
 				ks.prov.mu.RUnlock()
 
 				if len(rows) == 0 {
-					ui.Text(i18n.TFunc("当前分组无条目", "No entries in this group")).
+					ui.Text(i18n.TFunc("当前分组或筛选条件下暂无条目", "No matching entries in this group")).
 						Style(s.Padding(12), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					return
 				}
@@ -1217,7 +1428,7 @@ func (ks *keepassSession) renderEntryListColumn() {
 						subFg = s.Palette.AccentText
 						hoverBg = s.Palette.Accent
 					}
-					ui.ButtonBase().
+					btn := ui.ButtonBase().
 						Label(rCopy.title).
 						Style(uikit.SquareControl, s.Width(s.Fill)).
 						OnClick(func() { ks.loadEntryIntoEditor(rCopy.id) }).
@@ -1233,8 +1444,8 @@ func (ks *keepassSession) renderEntryListColumn() {
 								ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Width(s.Fill)).Children(func() {
 									ui.Icon(uikit.IconKey).Style(s.Width(12), s.Height(12), s.TextColor(fg), s.NoShrink(true))
 									ui.Text(rCopy.title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
-									if rCopy.hasOTP {
-										ui.Text("2FA").Style(s.Font("monospace"), s.FontSize(10), s.TextColor(subFg))
+									if rCopy.otpSeed != "" {
+										ui.Text("2FA").Style(s.Font("monospace"), s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(subFg))
 									}
 								})
 								if rCopy.user != "" || rCopy.group != "" {
@@ -1248,6 +1459,33 @@ func (ks *keepassSession) renderEntryListColumn() {
 								}
 							})
 						})
+
+					btn.ContextMenu(func(m *ui.Menu) {
+						m.Style(s.Radius(0), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong))
+						m.ItemStyle(s.Radius(0))
+						m.Item(i18n.T("复制密码", "Copy Password")).Disabled(rCopy.pass == "").OnClick(func() {
+							ks.copySecret(i18n.T("密码", "password"), rCopy.pass)
+						})
+						m.Item(i18n.T("复制账号 / 用户名", "Copy Username")).Disabled(rCopy.user == "").OnClick(func() {
+							ks.copySecret(i18n.T("用户名", "username"), rCopy.user)
+						})
+						if rCopy.otpSeed != "" {
+							m.Item(i18n.T("复制 TOTP 动态验证码", "Copy Current TOTP Code")).OnClick(func() {
+								if code, _, err := totp.GenerateNow(rCopy.otpSeed); err == nil {
+									ks.copySecret("TOTP", code)
+								}
+							})
+						}
+						if strings.TrimSpace(rCopy.urlStr) != "" {
+							m.Item(i18n.T("在浏览器打开网址", "Open URL in Browser")).OnClick(func() {
+								_ = mygo.Shell.OpenExternal(strings.TrimSpace(rCopy.urlStr))
+							})
+						}
+						m.Separator()
+						m.Item(i18n.T("删除此条目", "Delete Entry")).Danger().OnClick(func() {
+							ks.deleteEntryByUUID(rCopy.id)
+						})
+					})
 				}
 			})
 		})
@@ -1259,16 +1497,41 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 		ui.Dynamic(func() {
 			selID := ks.selEntryID.Get()
 			if selID == "" {
-				ui.Text(i18n.TFunc("在左侧选择一条账号记录或点击“+ 新建条目”", "Select an entry or click '+ New Entry'")).
-					Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+				ui.Column().Style(s.Width(s.Fill), s.Padding(24), s.Gap(8)).Children(func() {
+					ui.Text(i18n.TFunc("在左侧选择一条账号记录或点击“+ 新建条目”", "Select an entry on the left or click '+ New Entry'")).
+						Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+				})
 				return
 			}
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				// Title
-				ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
-					ui.Text(i18n.TFunc("标题 (Title)", "Title")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					ui.TextInput(ks.edTitle).Label("Entry Title").Style(uikit.SquareInput, s.Width(s.Fill))
+				// Title & Assigned Group
+				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(10), s.Width(s.Fill)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+						ui.Text(i18n.TFunc("标题 (Title)", "Title")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+						ui.TextInput(ks.edTitle).Label("Entry Title").Style(uikit.SquareInput, s.Width(s.Fill))
+					})
+					ui.Column().Style(s.Width(190), s.NoShrink(true), s.Gap(4)).Children(func() {
+						ui.Text(i18n.TFunc("所属分组 (Group)", "Group")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+						ui.Dynamic(func() {
+							_ = ks.vaultRev.Get()
+							var groups []string
+							ks.prov.mu.RLock()
+							if ks.prov.vault != nil && ks.prov.vault.db != nil && ks.prov.vault.db.Root != nil {
+								collectGroupPaths(ks.prov.vault.db.Root, "", &groups)
+							}
+							ks.prov.mu.RUnlock()
+							opts := make([]string, 0, len(groups)+1)
+							opts = append(opts, "")
+							opts = append(opts, groups...)
+							ui.SelectNamed(ks.edGroup, opts, func(v string) string {
+								if v == "" {
+									return i18n.T("/ 根分组", "/ Root")
+								}
+								return v
+							}).Label("Entry Group").Style(uikit.SquareControl, s.Width(s.Fill))
+						})
+					})
 				})
 
 				// Username
@@ -1282,9 +1545,24 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 					})
 				})
 
-				// Password
-				ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
-					ui.Text(i18n.TFunc("密码 (Password)", "Password")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				// Password & Generator Policy Strip
+				ui.Column().Style(s.Gap(5), s.Width(s.Fill)).Children(func() {
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Width(s.Fill)).Children(func() {
+						ui.Text(i18n.TFunc("密码 (Password)", "Password")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+						ui.Dynamic(func() {
+							curLen := ks.passGenLen.Get()
+							for _, ln := range []int{16, 24, 32} {
+								lnCopy := ln
+								uikit.ChipButton(fmt.Sprintf("%d", lnCopy), i18n.T("生成密码长度", "Password length"), curLen == lnCopy, func() {
+									ks.passGenLen.Set(lnCopy)
+								})
+							}
+							useSym := ks.passGenSymbols.Get()
+							uikit.ChipButton(i18n.T("!@# 符号", "Symbols"), i18n.T("生成密码包含特殊字符", "Include symbols"), useSym, func() {
+								ks.passGenSymbols.Set(!ks.passGenSymbols.Peek())
+							})
+						})
+					})
 					ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
 						ui.Dynamic(func() {
 							show := ks.edShowPass.Get()
@@ -1303,7 +1581,7 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 							ks.edShowPass.Set(!ks.edShowPass.Peek())
 						})
 						uikit.SecondaryButtonSM(i18n.TFunc("随机生成", "Generate"), func() {
-							ks.edPass.Set(generateStrongPass(24))
+							ks.edPass.Set(generateStrongPassOpts(ks.passGenLen.Peek(), ks.passGenSymbols.Peek()))
 						})
 						uikit.PrimaryButtonSM(i18n.TFunc("复制密码", "Copy Pass"), func() {
 							ks.copySecret(i18n.T("密码", "password"), ks.edPass.Peek())
@@ -1316,6 +1594,9 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 					ui.Text(i18n.TFunc("网址 (URL)", "URL")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 					ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
 						ui.TextInput(ks.edURL).Placeholder("https://...").Label("Entry URL").Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"))
+						uikit.SecondaryButtonSM(i18n.TFunc("复制", "Copy"), func() {
+							ks.copySecret("URL", strings.TrimSpace(ks.edURL.Peek()))
+						})
 						uikit.SecondaryButtonSM(i18n.TFunc("打开", "Open"), func() {
 							if u := strings.TrimSpace(ks.edURL.Peek()); u != "" {
 								_ = mygo.Shell.OpenExternal(u)
@@ -1324,14 +1605,29 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 					})
 				})
 
-				// TOTP Secret + Live 6-digit code
-				ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
+				// TOTP Secret + Live 6-digit code & visual 30s countdown bar
+				ui.Column().Style(s.Gap(5), s.Width(s.Fill)).Children(func() {
 					ui.Text(i18n.TFunc("TOTP 动态口令密钥 (Base32 或 otpauth://)", "TOTP Secret (Base32 or otpauth://)")).
 						Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					ui.TextInput(ks.edOTP).
-						Placeholder("JBSWY3DPEHPK3PXP / otpauth://totp/...").
-						Label("TOTP Secret").
-						Style(uikit.SquareInput, s.Width(s.Fill), s.Font("monospace"), s.FontSize(12))
+					ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
+						ui.Dynamic(func() {
+							showOTP := ks.edShowOTP.Get()
+							inp := ui.TextInput(ks.edOTP).
+								Placeholder("JBSWY3DPEHPK3PXP / otpauth://totp/...")
+							if !showOTP {
+								inp.Password(true)
+							}
+							inp.Label("TOTP Secret").Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
+						})
+						uikit.SecondaryButtonSM(func() string {
+							if ks.edShowOTP.Get() {
+								return i18n.T("隐藏密钥", "Hide")
+							}
+							return i18n.T("显示密钥", "Show")
+						}, func() {
+							ks.edShowOTP.Set(!ks.edShowOTP.Peek())
+						})
+					})
 
 					ui.Dynamic(func() {
 						code := ks.liveOTP.Get()
@@ -1339,16 +1635,38 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 						if code == "" {
 							return
 						}
-						ui.Row().Style(uikit.CardRow, s.Width(s.Fill)).Children(func() {
-							ui.Text("TOTP").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-							ui.Text(code).Style(s.Font("monospace"), s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent))
-							if rem > 0 {
-								ui.Text(fmt.Sprintf("(%ds)", rem)).Style(s.Font("monospace"), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-							}
-							ui.Spacer()
-							uikit.PrimaryButtonSM(i18n.TFunc("复制验证码", "Copy OTP"), func() {
-								ks.copySecret("TOTP", code)
+						barCol := s.Palette.Accent
+						if rem > 0 && rem <= 5 {
+							barCol = s.Palette.Warning
+						}
+						pct := float32(rem) / 30.0
+						if pct < 0 {
+							pct = 0
+						} else if pct > 1 {
+							pct = 1
+						}
+						ui.Column().Style(uikit.CardBox, s.Padding(8, 12), s.Gap(6)).Children(func() {
+							ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Width(s.Fill)).Children(func() {
+								ui.Text("TOTP 2FA").Style(s.Font("monospace"), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(formatOTPDisplay(code)).Style(s.Font("monospace"), s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(barCol))
+								if rem > 0 {
+									ui.Text(fmt.Sprintf("%ds", rem)).Style(s.Font("monospace"), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+								}
+								ui.Spacer()
+								uikit.PrimaryButtonSM(i18n.TFunc("复制验证码", "Copy OTP"), func() {
+									if isDigits(code) {
+										ks.copySecret("TOTP", code)
+									}
+								})
 							})
+							if rem > 0 {
+								ui.Row().Style(s.Width(s.Fill), s.Height(3), s.Background(s.Palette.Background), s.Gap(0)).Children(func() {
+									ui.Box().Style(s.Grow(pct*100), s.Height(3), s.Background(barCol))
+									if pct < 1 {
+										ui.Box().Style(s.Grow((1-pct)*100), s.Height(3))
+									}
+								})
+							}
 						})
 					})
 				})
@@ -1357,13 +1675,36 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 				ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
 					ui.Text(i18n.TFunc("备注 (Notes)", "Notes")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 					ui.TextArea(ks.edNotes).
+						Placeholder(i18n.TFunc("备用恢复码、SSH 指纹或附加说明…", "Recovery codes, SSH fingerprints, or extra notes…")).
 						Label("Entry Notes").
-						Style(uikit.SquareInput, s.Width(s.Fill), s.Height(120), s.Font("monospace"), s.FontSize(12))
+						Style(uikit.SquareInput, s.Width(s.Fill), s.Height(104), s.Font("monospace"), s.FontSize(12))
 				})
 
-				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8)).Children(func() {
+				// Bottom Action Row with 2-step delete confirmation & UpdatedAt metadata
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill), s.Wrap(true)).Children(func() {
 					uikit.PrimaryButton(i18n.TFunc("保存条目并写入密码库", "Save Entry to Vault"), ks.commitActiveEntryEdits)
-					uikit.DangerButtonSM(i18n.TFunc("删除条目", "Delete Entry"), ks.deleteActiveEntry)
+
+					ui.Dynamic(func() {
+						if !ks.confirmDelEntry.Get() {
+							uikit.DangerButtonSM(i18n.TFunc("删除条目", "Delete Entry"), func() {
+								ks.confirmDelEntry.Set(true)
+							})
+						} else {
+							uikit.DangerButtonSM(i18n.TFunc("确认永久删除", "Confirm Delete"), ks.deleteActiveEntry)
+							uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
+								ks.confirmDelEntry.Set(false)
+							})
+						}
+					})
+
+					ui.Spacer()
+					ui.Text(func() string {
+						u := ks.edUpdatedAt.Get()
+						if u == "" {
+							return ""
+						}
+						return i18n.T("更新于 ", "Updated ") + u
+					}).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 				})
 			})
 		})
@@ -1371,7 +1712,19 @@ func (ks *keepassSession) renderEntryInspectorColumn() {
 }
 
 func generateStrongPass(length int) string {
-	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+"
+	return generateStrongPassOpts(length, true)
+}
+
+func generateStrongPassOpts(length int, includeSymbols bool) string {
+	const alphaNum = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+	const fullSet = alphaNum + "!@#$%^&*()-_=+"
+	alphabet := alphaNum
+	if includeSymbols {
+		alphabet = fullSet
+	}
+	if length <= 0 {
+		length = 24
+	}
 	out := make([]byte, length)
 	maxIdx := big.NewInt(int64(len(alphabet)))
 	for i := range out {

@@ -10,45 +10,48 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
 type ossSettingsState struct {
-	notesDir   *ui.Signal[string]
-	enabled    *ui.Signal[bool]
-	provider   *ui.Signal[string]
-	endpoint   *ui.Signal[string]
-	region     *ui.Signal[string]
-	bucket     *ui.Signal[string]
-	prefix     *ui.Signal[string]
-	accessKey  *ui.Signal[string]
-	secretKey  *ui.Signal[string]
-	pathStyle  *ui.Signal[bool]
-	autoSync   *ui.Signal[bool]
-	intervalM  *ui.Signal[string]
-	statusText *ui.Signal[string]
-	statusErr  *ui.Signal[bool]
+	notesDir      *ui.Signal[string]
+	enabled       *ui.Signal[bool]
+	provider      *ui.Signal[string]
+	endpoint      *ui.Signal[string]
+	region        *ui.Signal[string]
+	bucket        *ui.Signal[string]
+	prefix        *ui.Signal[string]
+	accessKey     *ui.Signal[string]
+	secretKey     *ui.Signal[string]
+	showSecretKey *ui.Signal[bool]
+	pathStyle     *ui.Signal[bool]
+	autoSync      *ui.Signal[bool]
+	intervalM     *ui.Signal[string]
+	statusText    *ui.Signal[string]
+	statusErr     *ui.Signal[bool]
 }
 
 func newOSSSettingsState(cfg store.Config) ossSettingsState {
 	oss := cfg.OSSSync
 	return ossSettingsState{
-		notesDir:   ui.NewSignal(cfg.NotesDir),
-		enabled:    ui.NewSignal(oss.Enabled),
-		provider:   ui.NewSignal(oss.Provider),
-		endpoint:   ui.NewSignal(oss.Endpoint),
-		region:     ui.NewSignal(oss.Region),
-		bucket:     ui.NewSignal(oss.Bucket),
-		prefix:     ui.NewSignal(oss.Prefix),
-		accessKey:  ui.NewSignal(oss.AccessKeyID),
-		secretKey:  ui.NewSignal(oss.SecretAccessKey),
-		pathStyle:  ui.NewSignal(oss.PathStyle),
-		autoSync:   ui.NewSignal(oss.AutoSync),
-		intervalM:  ui.NewSignal(strconv.Itoa(max(1, oss.SyncIntervalMin))),
-		statusText: ui.NewSignal(""),
-		statusErr:  ui.NewSignal(false),
+		notesDir:      ui.NewSignal(cfg.NotesDir),
+		enabled:       ui.NewSignal(oss.Enabled),
+		provider:      ui.NewSignal(oss.Provider),
+		endpoint:      ui.NewSignal(oss.Endpoint),
+		region:        ui.NewSignal(oss.Region),
+		bucket:        ui.NewSignal(oss.Bucket),
+		prefix:        ui.NewSignal(oss.Prefix),
+		accessKey:     ui.NewSignal(oss.AccessKeyID),
+		secretKey:     ui.NewSignal(oss.SecretAccessKey),
+		showSecretKey: ui.NewSignal(false),
+		pathStyle:     ui.NewSignal(oss.PathStyle),
+		autoSync:      ui.NewSignal(oss.AutoSync),
+		intervalM:     ui.NewSignal(strconv.Itoa(max(1, oss.SyncIntervalMin))),
+		statusText:    ui.NewSignal(""),
+		statusErr:     ui.NewSignal(false),
 	}
 }
 
@@ -111,7 +114,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			ui.TextInput(sc.oss.notesDir).
 				Placeholder(i18n.TFunc("默认: <用户数据目录>/notes", "Default: <userData>/notes")).
 				Label("Notes directory").
-				Style(uikit.SquareInput, s.Grow(1))
+				Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
 			uikit.SecondaryButtonSM(i18n.TFunc("选择目录…", "Browse…"), func() {
 				win := mygo.CurrentWindow()
 				go func() {
@@ -129,6 +132,14 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 						})
 					}
 				}()
+			})
+			uikit.SecondaryButtonSM(i18n.TFunc("打开目录", "Reveal"), func() {
+				dir := core.ExpandUserPath(strings.TrimSpace(sc.oss.notesDir.Peek()))
+				if dir != "" {
+					_ = mygo.Shell.OpenPath(dir)
+				} else if sc.hooks.OpenDataDir != nil {
+					sc.hooks.OpenDataDir()
+				}
 			})
 			uikit.PrimaryButtonSM(i18n.TFunc("应用目录", "Apply"), func() {
 				sc.saveOSSConfig()
@@ -154,7 +165,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
-			ui.Text(i18n.TFunc("对象存储服务商", "Storage Vendor")).Style(s.Width(148), s.FontSize(12.5))
+			ui.Text(i18n.TFunc("对象存储服务商", "Storage Vendor")).Style(s.Width(156), s.FontSize(12.5), s.NoShrink(true))
 			providerIDs := []string{
 				store.OSSProviderAliyun,
 				store.OSSProviderAWSS3,
@@ -188,15 +199,34 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			}).Label("OSS Provider").Style(uikit.SquareControl, s.Grow(1))
 		})
 
-		renderOSSFieldRow("Endpoint 接入域名", "Endpoint URL", sc.oss.endpoint, "oss-cn-hangzhou.aliyuncs.com", false)
-		renderOSSFieldRow("Region 区域标识", "Region", sc.oss.region, "cn-hangzhou / ap-southeast-1 / auto", false)
-		renderOSSFieldRow("Bucket 存储桶名", "Bucket Name", sc.oss.bucket, "my-notes-bucket", false)
-		renderOSSFieldRow("Prefix 对象路径前缀", "Object Key Prefix", sc.oss.prefix, "myl4uncher/notes/", false)
-		renderOSSFieldRow("AccessKey ID", "AccessKey ID", sc.oss.accessKey, "LTAI...", false)
-		renderOSSFieldRow("SecretAccessKey", "SecretAccessKey", sc.oss.secretKey, "••••••••••••", true)
+		renderOSSFieldRow("Endpoint 接入域名", "Endpoint URL", sc.oss.endpoint, "oss-cn-hangzhou.aliyuncs.com")
+		renderOSSFieldRow("Region 区域标识", "Region", sc.oss.region, "cn-hangzhou / ap-southeast-1 / auto")
+		renderOSSFieldRow("Bucket 存储桶名", "Bucket Name", sc.oss.bucket, "my-notes-bucket")
+		renderOSSFieldRow("Prefix 对象路径前缀", "Object Key Prefix", sc.oss.prefix, "myl4uncher/notes/")
+		renderOSSFieldRow("AccessKey ID", "AccessKey ID", sc.oss.accessKey, "LTAI...")
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
-			ui.Text(i18n.TFunc("后台自动同步周期 (分钟)", "Auto-Sync Interval (minutes)")).Style(s.Width(148), s.FontSize(12.5))
+			ui.Text("SecretAccessKey").Style(s.Width(156), s.FontSize(12.5), s.NoShrink(true))
+			ui.Dynamic(func() {
+				show := sc.oss.showSecretKey.Get()
+				inp := ui.TextInput(sc.oss.secretKey).Placeholder("••••••••••••")
+				if !show {
+					inp.Password(true)
+				}
+				inp.Label("SecretAccessKey").Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
+			})
+			uikit.SecondaryButtonSM(func() string {
+				if sc.oss.showSecretKey.Get() {
+					return i18n.T("隐藏", "Hide")
+				}
+				return i18n.T("显示", "Show")
+			}, func() {
+				sc.oss.showSecretKey.Set(!sc.oss.showSecretKey.Peek())
+			})
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
+			ui.Text(i18n.TFunc("后台自动同步周期 (分钟)", "Auto-Sync Interval (minutes)")).Style(s.Width(156), s.FontSize(12.5), s.NoShrink(true))
 			ui.Select(sc.oss.intervalM, []string{"5", "15", "30", "60"}).Label("Sync Interval").Style(uikit.SquareControl, s.Width(140))
 		})
 
@@ -218,7 +248,16 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			if sc.oss.statusErr.Get() {
 				col = s.Palette.Danger
 			}
-			ui.Text(msg).Style(s.FontSize(12), s.TextColor(col))
+			ui.Row().Style(
+				s.Direction(s.Horizontal),
+				s.Padding(6, 10),
+				s.Width(s.Fill),
+				s.Background(s.Palette.Background),
+				s.BorderWidth(1, 1, 1, 3),
+				s.BorderColor(col),
+			).Children(func() {
+				ui.Text(msg).Style(s.FontSize(12), s.TextColor(col))
+			})
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -252,13 +291,12 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 	}, s.Gap(10))
 }
 
-func renderOSSFieldRow(labelZH, labelEN string, sig *ui.Signal[string], placeholder string, secret bool) {
+func renderOSSFieldRow(labelZH, labelEN string, sig *ui.Signal[string], placeholder string) {
 	ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
-		ui.Text(i18n.TFunc(labelZH, labelEN)).Style(s.Width(148), s.FontSize(12.5))
-		inp := ui.TextInput(sig).Placeholder(placeholder)
-		if secret {
-			inp.Password(true)
-		}
-		inp.Label(labelEN).Style(uikit.SquareInput, s.Grow(1))
+		ui.Text(i18n.TFunc(labelZH, labelEN)).Style(s.Width(156), s.FontSize(12.5), s.NoShrink(true))
+		ui.TextInput(sig).
+			Placeholder(placeholder).
+			Label(labelEN).
+			Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
 	})
 }

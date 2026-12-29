@@ -96,22 +96,22 @@ X-Flatpak=org.telegram.desktop
 	}
 
 	// 3. TerminalEmulator category flag.
-	konsolePath := filepath.Join(tmp, "org.kde.konsole.desktop")
-	konsoleContent := `[Desktop Entry]
+	xtermPath := filepath.Join(tmp, "xterm.desktop")
+	xtermContent := `[Desktop Entry]
 Type=Application
-Name=Konsole
-Exec=env QT_QPA_PLATFORM=wayland /usr/bin/konsole
+Name=XTerm
+Exec=env QT_QPA_PLATFORM=wayland /usr/bin/xterm
 Categories=Qt;KDE;System;TerminalEmulator;
 `
-	if err := os.WriteFile(konsolePath, []byte(konsoleContent), 0o600); err != nil {
+	if err := os.WriteFile(xtermPath, []byte(xtermContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	konsoleMeta := parseDesktopEntryFile(konsolePath)
-	if !konsoleMeta.IsTerminalEmulator {
-		t.Fatalf("expected IsTerminalEmulator=true for Konsole")
+	xtermMeta := parseDesktopEntryFile(xtermPath)
+	if !xtermMeta.IsTerminalEmulator {
+		t.Fatalf("expected IsTerminalEmulator=true for XTerm")
 	}
-	if konsoleMeta.ExecPath != "/usr/bin/konsole" {
-		t.Fatalf("expected /usr/bin/konsole, got %q", konsoleMeta.ExecPath)
+	if xtermMeta.ExecPath != "/usr/bin/xterm" {
+		t.Fatalf("expected /usr/bin/xterm, got %q", xtermMeta.ExecPath)
 	}
 
 	// 4. Windows UWP AppUserModelID and Win32 .exe ID.

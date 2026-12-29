@@ -32,13 +32,13 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 )
 
-// Provider bundles the built-in developer transformation, inspection, and hashing tools.
+// Provider bundles the built-in cryptographic and developer transformation tools.
 type Provider struct{}
 
 // NewProvider creates the developer codec suite provider.
 func NewProvider() *Provider { return &Provider{} }
 
-// Manifest declares the unified Crypto & Encoding Workbench consolidating all cryptographic recipes and developer codecs.
+// Manifest declares the unified Crypto & Encoding Workbench consolidating cryptographic recipes and developer codecs.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
 		ID:            "crypto_workbench",
@@ -251,6 +251,7 @@ type jsonSession struct {
 	ctx        core.SessionContext
 	buf        *editor.Buffer
 	st         *editor.State
+	pathQuery  *ui.Signal[string]
 	status     *ui.Signal[string]
 	queryMatch *ui.Signal[string]
 	goStruct   *ui.Signal[string]
@@ -274,9 +275,14 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 		ctx.SubPlaceholder.Set(i18n.T("输入路径查询字段（如 user.name 或 items[0].id）…", "Enter path query (e.g. user.name or items[0].id)…"))
 	}
 	js := &jsonSession{
-		ctx:        ctx,
-		buf:        buf,
-		st:         &editor.State{Buffer: buf, Theme: &editor.Theme{Transparent: true}},
+		ctx: ctx,
+		buf: buf,
+		st: &editor.State{
+			Buffer:      buf,
+			NoAutoClose: true,
+			Theme:       &editor.Theme{Transparent: true},
+		},
+		pathQuery:  ui.NewSignal(""),
 		status:     ui.NewSignal(""),
 		queryMatch: ui.NewSignal(""),
 		goStruct:   ui.NewSignal(""),
@@ -289,12 +295,13 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 	return js
 }
 
-func (js *jsonSession) ManifestID() string   { return "codec" }
-func (js *jsonSession) FeatureCode() string  { return "codec.json" }
-func (js *jsonSession) Title() string        { return i18n.T("JSON 工作台", "JSON Workbench") }
-func (js *jsonSession) Icon() *ui.SVG        { return uikit.IconCode }
-func (js *jsonSession) PreferredHeight() int { return 540 }
-func (js *jsonSession) Close()               {}
+func (js *jsonSession) ManifestID() string            { return "codec" }
+func (js *jsonSession) FeatureCode() string           { return "codec.json" }
+func (js *jsonSession) Title() string                 { return i18n.T("JSON 工作台", "JSON Workbench") }
+func (js *jsonSession) Icon() *ui.SVG                 { return uikit.IconCode }
+func (js *jsonSession) PreferredHeight() int          { return 540 }
+func (js *jsonSession) HideDetachedSearchInput() bool { return true }
+func (js *jsonSession) Close()                        {}
 
 func (js *jsonSession) validateCurrent() {
 	raw := strings.TrimSpace(js.buf.String())
@@ -359,10 +366,11 @@ func QueryJSONPath(rawJSON, path string) string {
 }
 
 func (js *jsonSession) evaluatePathQuery() {
-	if js.ctx.SubInput == nil {
-		return
+	q := strings.TrimSpace(js.pathQuery.Peek())
+	if q == "" && js.ctx.SubInput != nil {
+		q = strings.TrimSpace(js.ctx.SubInput.Peek())
 	}
-	js.queryMatch.Set(QueryJSONPath(js.buf.String(), js.ctx.SubInput.Peek()))
+	js.queryMatch.Set(QueryJSONPath(js.buf.String(), q))
 }
 
 func (js *jsonSession) applyTransform(fn func(string) (string, error), okMsg string) {
@@ -442,35 +450,45 @@ func (js *jsonSession) Actions() []core.ActionItem {
 
 func (js *jsonSession) Render() {
 	if js.ctx.SubInput != nil {
-		ui.Watch(js.ctx.SubInput.Get, func(_, _ string) {
+		uikit.WatchChange(js.ctx.SubInput, func(v string) {
+			js.pathQuery.Set(v)
 			js.evaluatePathQuery()
 		})
 	}
+	uikit.WatchChange(js.pathQuery, func(_ string) {
+		js.evaluatePathQuery()
+	})
 
 	ui.Column().Style(uikit.PageFill).Children(func() {
-		ui.Row().Style(uikit.ToolbarRow).Children(func() {
-			ui.PrimaryButton(i18n.TFunc("美化", "Format")).Style(uikit.SquareControl).OnClick(func() {
+		ui.Row().Style(uikit.ToolbarRow, s.Wrap(true)).Children(func() {
+			uikit.PrimaryButtonSM(i18n.TFunc("美化格式化", "Format"), func() {
 				js.applyTransform(func(in string) (string, error) { return formatJSONText(in, false) }, "Formatted JSON")
 			})
-			ui.Button(i18n.TFunc("排序键", "Sort Keys")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("排序键", "Sort Keys"), func() {
 				js.applyTransform(func(in string) (string, error) { return formatJSONText(in, true) }, "Sorted object keys")
 			})
-			ui.Button(i18n.TFunc("压缩", "Minify")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("压缩单行", "Minify"), func() {
 				js.applyTransform(minifyJSONText, "Minified JSON")
 			})
-			ui.Button("Go Struct").Style(uikit.SquareControl).OnClick(js.generateGoStruct)
-			ui.Button(i18n.TFunc("转义", "Escape")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM("Go Struct", js.generateGoStruct)
+			uikit.SecondaryButtonSM(i18n.TFunc("转义", "Escape"), func() {
 				js.applyTransform(func(in string) (string, error) {
 					b, err := json.Marshal(in)
 					return string(b), err
 				}, "Escaped string")
 			})
-			ui.Button(i18n.TFunc("反转义", "Unescape")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("反转义", "Unescape"), func() {
 				js.applyTransform(unescapeJSONText, "Unescaped string")
 			})
-			ui.Button(i18n.TFunc("打开文件…", "File…")).Style(uikit.SquareControl).OnClick(js.openJSONFile)
-			ui.Spacer()
-			ui.Button(i18n.TFunc("粘贴", "Paste")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("加载文件…", "File…"), js.openJSONFile)
+
+			uikit.SearchInput(js.pathQuery, i18n.TFunc("JSONPath 路径提取 (如 user.name / items[0].id)…", "JSONPath query (e.g. user.name / items[0].id)…"), js.evaluatePathQuery)
+
+			uikit.SecondaryButtonSM(i18n.TFunc("示例", "Sample"), func() {
+				sample := "{\n  \"project\": \"myL4uncher\",\n  \"version\": \"1.0.0\",\n  \"features\": [\n    {\"id\": \"crypto\", \"ops\": 83},\n    {\"id\": \"keepass\", \"kdbx\": \"4.0\"}\n  ]\n}"
+				js.buf.Set(sample)
+			})
+			uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
 				if clip := mygo.Clipboard.ReadText(); clip != "" {
 					if pretty, err := formatJSONText(clip, false); err == nil {
 						js.buf.Set(pretty)
@@ -479,33 +497,49 @@ func (js *jsonSession) Render() {
 					}
 				}
 			})
-			ui.Button(i18n.TFunc("复制", "Copy")).Style(uikit.SquareControl).OnClick(func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("复制", "Copy"), func() {
 				copyToast(js.ctx, js.buf.String(), i18n.T("已复制 JSON", "Copied JSON"))
 			})
 		})
 
 		ui.Show(func() bool { return js.queryMatch.Get() != "" }, func() {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Padding(6, 14), s.Gap(10), s.Align(s.Center), s.Background(s.Palette.Accent.Alpha(0.12))).Children(func() {
-				ui.Text(i18n.TFunc("路径结果:", "Path Match:")).Style(s.FontSize(12), s.FontWeight(s.Bold))
+			ui.Row().Style(
+				s.Direction(s.Horizontal),
+				s.Padding(6, 14),
+				s.Gap(10),
+				s.Align(s.Center),
+				s.Width(s.Fill),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(0, 0, 1, 3),
+				s.BorderColor(s.Palette.Accent),
+			).Children(func() {
+				ui.Text(i18n.TFunc("路径匹配结果:", "Path Match:")).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent))
 				ui.Text(js.queryMatch).Style(uikit.MonoValue).Selectable()
-				ui.Button(i18n.TFunc("复制结果", "Copy Match")).Style(uikit.SquareControl).OnClick(func() {
+				uikit.SecondaryButtonSM(i18n.TFunc("复制结果", "Copy Match"), func() {
 					copyToast(js.ctx, js.queryMatch.Peek(), i18n.T("已复制字段值", "Copied path value"))
 				})
 			})
 		})
 
 		ui.Show(func() bool { return js.goStruct.Get() != "" }, func() {
-			ui.Column().Style(s.Padding(8, 14), s.Gap(6), s.Background(s.Palette.Surface)).Children(func() {
-				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Column().Style(
+				s.Padding(8, 14),
+				s.Gap(6),
+				s.Width(s.Fill),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(0, 0, 1, 0),
+				s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 					ui.Text("Go Struct").Style(uikit.SectionHeading, s.Grow(1))
-					ui.Button(i18n.TFunc("复制", "Copy")).Style(uikit.SquareControl).OnClick(func() {
+					uikit.SecondaryButtonSM(i18n.TFunc("复制", "Copy"), func() {
 						copyToast(js.ctx, js.goStruct.Peek(), i18n.T("已复制 Go Struct", "Copied Go struct"))
 					})
-					ui.Button(i18n.TFunc("关闭", "Close")).Style(uikit.SquareControl).OnClick(func() {
+					uikit.SecondaryButtonSM(i18n.TFunc("收起", "Close"), func() {
 						js.goStruct.Set("")
 					})
 				})
-				ui.ScrollView().Style(s.MaxHeight(160)).Children(func() {
+				ui.ScrollView().Style(s.MaxHeight(160), s.Width(s.Fill)).Children(func() {
 					ui.Text(js.goStruct).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
 				})
 			})
@@ -514,8 +548,8 @@ func (js *jsonSession) Render() {
 		ui.Divider()
 		editor.View(js.st).Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
 		ui.Divider()
-		ui.Row().Style(s.Direction(s.Horizontal), s.Height(26), s.Padding(0, 14), s.Align(s.Center)).Children(func() {
-			ui.Text(js.status).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Height(26), s.Padding(0, 14), s.Align(s.Center), s.Width(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
+			ui.Text(js.status).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		})
 	})
 }
@@ -730,12 +764,13 @@ func (ds *diffSession) pickFileInto(target *editor.Buffer) {
 	}()
 }
 
-func (ds *diffSession) ManifestID() string   { return "codec" }
-func (ds *diffSession) FeatureCode() string  { return "codec.diff" }
-func (ds *diffSession) Title() string        { return i18n.T("Diff 对比", "Diff Viewer") }
-func (ds *diffSession) Icon() *ui.SVG        { return uikit.IconCode }
-func (ds *diffSession) PreferredHeight() int { return 560 }
-func (ds *diffSession) Close()               {}
+func (ds *diffSession) ManifestID() string            { return "codec" }
+func (ds *diffSession) FeatureCode() string           { return "codec.diff" }
+func (ds *diffSession) Title() string                 { return i18n.T("Diff 对比", "Diff Viewer") }
+func (ds *diffSession) Icon() *ui.SVG                 { return uikit.IconCode }
+func (ds *diffSession) PreferredHeight() int          { return 560 }
+func (ds *diffSession) HideDetachedSearchInput() bool { return true }
+func (ds *diffSession) Close()                        {}
 
 func (ds *diffSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
@@ -755,15 +790,19 @@ func (ds *diffSession) Actions() []core.ActionItem {
 
 func (ds *diffSession) Render() {
 	ui.Column().Style(uikit.PageFill).Children(func() {
-		ui.Row().Style(uikit.ToolbarRow).Children(func() {
+		ui.Row().Style(uikit.ToolbarRow, s.Wrap(true)).Children(func() {
 			uikit.SecondaryButtonSM(i18n.TFunc("粘贴左侧", "Paste Left"), func() { ds.oldBuf.Set(mygo.Clipboard.ReadText()) })
 			uikit.SecondaryButtonSM(i18n.TFunc("粘贴右侧", "Paste Right"), func() { ds.newBuf.Set(mygo.Clipboard.ReadText()) })
 			uikit.SecondaryButtonSM(i18n.TFunc("左文件…", "Left File…"), func() { ds.pickFileInto(ds.oldBuf) })
 			uikit.SecondaryButtonSM(i18n.TFunc("右文件…", "Right File…"), func() { ds.pickFileInto(ds.newBuf) })
-			uikit.SecondaryButtonSM(i18n.TFunc("交换", "Swap"), func() {
+			uikit.SecondaryButtonSM(i18n.TFunc("左右交换", "Swap"), func() {
 				a, b := ds.oldBuf.String(), ds.newBuf.String()
 				ds.oldBuf.Set(b)
 				ds.newBuf.Set(a)
+			})
+			uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
+				ds.oldBuf.Set("")
+				ds.newBuf.Set("")
 			})
 			ui.Spacer()
 			uikit.ToggleSwitch(ds.ignoreWS, "Ignore Whitespace", i18n.T("忽略空白", "Ignore WS"), func(val bool) {
@@ -776,7 +815,6 @@ func (ds *diffSession) Render() {
 		})
 		ui.Divider()
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-			// DynamicOn remounts DiffView cleanly whenever layout switches between Split and Unified!
 			ui.DynamicOn(ds.unified.Get, func(isUnified bool) {
 				ds.rebuildDiffState(isUnified)
 				editor.DiffView(ds.diffState).Style(s.Width(s.Fill), s.Height(s.Fill))
@@ -838,39 +876,46 @@ func (bs *base64Session) Actions() []core.ActionItem {
 
 func (bs *base64Session) Render() {
 	if bs.ctx.SubInput != nil {
-		subReady := false
-		ui.Watch(bs.ctx.SubInput.Get, func(v, _ string) {
-			if !subReady {
-				subReady = true
-				return
-			}
+		uikit.WatchChange(bs.ctx.SubInput, func(v string) {
 			bs.rawText.Set(v)
 		})
 	}
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
-			ui.Text(i18n.TFunc("待转换文本 / Base64 内容", "Source Text / Base64")).Style(uikit.SectionHeading, s.Grow(1))
-			uikit.ToggleSwitch(bs.urlSafe, "URL-Safe Base64", "URL-Safe", nil)
-		})
-		ui.TextArea(bs.rawText).Label("Base64 source").Placeholder(i18n.TFunc("在此输入或粘贴多行文本…", "Enter plain text or Base64…")).
-			Style(s.Height(96), s.Width(s.Fill), uikit.SquareControl)
-
-		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
-			src := bs.rawText.Get()
-			useURL := bs.urlSafe.Get()
-			enc := base64.StdEncoding.EncodeToString([]byte(src))
-			if useURL {
-				enc = base64.RawURLEncoding.EncodeToString([]byte(src))
-			}
-			uikit.RenderKVCard(i18n.T("Base64 编码结果", "Encoded Base64"), enc, cpLbl, func(v string) {
-				copyToast(bs.ctx, v, i18n.T("已复制 Base64", "Copied Base64"))
-			})
-			if dec, ok := tryDecodeAnyBase64(src); ok {
-				uikit.RenderKVCard(i18n.T("Base64 解码原文", "Decoded UTF-8"), dec, cpLbl, func(v string) {
-					copyToast(bs.ctx, v, i18n.T("已复制解码文本", "Copied decoded text"))
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("待转换文本 / Base64 字符串", "Source Text / Base64")).Style(uikit.SectionHeading, s.Grow(1))
+				uikit.ToggleSwitch(bs.urlSafe, "URL-Safe Base64", "URL-Safe", nil)
+				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
+					if clip := mygo.Clipboard.ReadText(); clip != "" {
+						bs.rawText.Set(clip)
+					}
 				})
-			}
+				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
+					bs.rawText.Set("")
+				})
+			})
+			ui.TextArea(bs.rawText).
+				Placeholder(i18n.TFunc("在此输入或粘贴原文 / Base64 内容…", "Enter plain text or Base64…")).
+				Label("Base64 source").
+				Style(s.Height(96), s.Width(s.Fill), uikit.SquareInput, s.Font("monospace"), s.FontSize(12))
+
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				src := bs.rawText.Get()
+				useURL := bs.urlSafe.Get()
+				enc := base64.StdEncoding.EncodeToString([]byte(src))
+				if useURL {
+					enc = base64.RawURLEncoding.EncodeToString([]byte(src))
+				}
+				uikit.RenderKVCard(i18n.T("Base64 编码结果", "Encoded Base64"), enc, cpLbl, func(v string) {
+					copyToast(bs.ctx, v, i18n.T("已复制 Base64", "Copied Base64"))
+				})
+				if dec, ok := tryDecodeAnyBase64(src); ok {
+					uikit.RenderKVCard(i18n.T("Base64 解码原文", "Decoded UTF-8"), dec, cpLbl, func(v string) {
+						copyToast(bs.ctx, v, i18n.T("已复制解码文本", "Copied decoded text"))
+					})
+				}
+			})
 		})
 	})
 }
@@ -943,35 +988,56 @@ func (us *urlSession) Actions() []core.ActionItem {
 
 func (us *urlSession) Render() {
 	if us.ctx.SubInput != nil {
-		ui.Watch(us.ctx.SubInput.Get, func(v, _ string) { us.src.Set(v) })
+		uikit.WatchChange(us.ctx.SubInput, func(v string) { us.src.Set(v) })
 	}
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
-			raw := us.src.Get()
-			escaped := url.QueryEscape(raw)
-			pathEscaped := url.PathEscape(raw)
-			unescaped, err := url.QueryUnescape(raw)
-			if err != nil {
-				unescaped = raw
-			}
-			cp := func(v string) { copyToast(us.ctx, v, i18n.T("已复制", "Copied value")) }
-			uikit.RenderKVCard("Query Encode", escaped, cpLbl, cp)
-			uikit.RenderKVCard("Path Encode", pathEscaped, cpLbl, cp)
-			uikit.RenderKVCard("URL Decode", unescaped, cpLbl, cp)
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("待编解码 URL 或查询字符串", "URL or Query String")).Style(uikit.SectionHeading, s.Grow(1))
+				uikit.SecondaryButtonSM(i18n.TFunc("示例 URL", "Sample"), func() {
+					us.src.Set("https://api.example.com/v1/search?q=密码学工作台&lang=zh-CN&limit=20")
+				})
+				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
+					if clip := mygo.Clipboard.ReadText(); clip != "" {
+						us.src.Set(clip)
+					}
+				})
+				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
+					us.src.Set("")
+				})
+			})
+			ui.TextArea(us.src).
+				Placeholder("https://example.com/search?q=hello%20world&tag=go").
+				Label("URL input").
+				Style(s.Height(76), s.Width(s.Fill), uikit.SquareInput, s.Font("monospace"), s.FontSize(12))
 
-			if parsed, err := url.Parse(strings.TrimSpace(raw)); err == nil && parsed.RawQuery != "" {
-				ui.Text(i18n.T("Query 参数拆解", "Parsed Query Parameters")).Style(uikit.SectionHeading)
-				vals := parsed.Query()
-				keys := make([]string, 0, len(vals))
-				for k := range vals {
-					keys = append(keys, k)
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				raw := us.src.Get()
+				escaped := url.QueryEscape(raw)
+				pathEscaped := url.PathEscape(raw)
+				unescaped, err := url.QueryUnescape(raw)
+				if err != nil {
+					unescaped = raw
 				}
-				slices.Sort(keys)
-				for _, k := range keys {
-					uikit.RenderKVCard(k, strings.Join(vals[k], ", "), cpLbl, cp)
+				cp := func(v string) { copyToast(us.ctx, v, i18n.T("已复制", "Copied value")) }
+				uikit.RenderKVCard("Query Encode", escaped, cpLbl, cp)
+				uikit.RenderKVCard("Path Encode", pathEscaped, cpLbl, cp)
+				uikit.RenderKVCard("URL Decode", unescaped, cpLbl, cp)
+
+				if parsed, err := url.Parse(strings.TrimSpace(raw)); err == nil && parsed.RawQuery != "" {
+					ui.Text(i18n.T("Query 参数拆解", "Parsed Query Parameters")).Style(uikit.SectionHeading)
+					vals := parsed.Query()
+					keys := make([]string, 0, len(vals))
+					for k := range vals {
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					for _, k := range keys {
+						uikit.RenderKVCard(k, strings.Join(vals[k], ", "), cpLbl, cp)
+					}
 				}
-			}
+			})
 		})
 	})
 }
@@ -1039,57 +1105,79 @@ func (js *jwtSession) Actions() []core.ActionItem {
 
 func (js *jwtSession) Render() {
 	if js.ctx.SubInput != nil {
-		ui.Watch(js.ctx.SubInput.Get, func(v, _ string) {
+		uikit.WatchChange(js.ctx.SubInput, func(v string) {
 			js.token.Set(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "Bearer ")))
 		})
 	}
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
-			tok := strings.TrimSpace(js.token.Get())
-			if len(strings.Split(tok, ".")) < 2 {
-				ui.Text(i18n.T("请在上方输入框粘贴 JWT Token。", "Paste a 3-part JWT token into the SubInput bar above.")).
-					Style(s.TextColor(s.Palette.TextMuted))
-				return
-			}
-			hdrPretty, payPretty, payRaw, ok := decodeJWTSegments(tok)
-			if !ok {
-				ui.Text(i18n.T("JWT Base64URL 解码失败，请检查令牌格式。", "Failed to base64url-decode JWT segments.")).
-					Style(s.TextColor(s.Palette.Danger))
-				return
-			}
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("JWT 令牌 (支持自动剥离 Bearer 前缀)", "JWT Token (header.payload.signature)")).
+					Style(uikit.SectionHeading, s.Grow(1))
+				uikit.SecondaryButtonSM(i18n.TFunc("填入示例", "Sample JWT"), func() {
+					js.token.Set("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEwMjQiLCJuYW1lIjoibXlMNHVuY2hlciIsImlhdCI6MTczNTY4OTYwMCwiZXhwIjoxODkzNDU2MDAwfQ.signature_demo")
+				})
+				uikit.SecondaryButtonSM(i18n.TFunc("粘贴", "Paste"), func() {
+					if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
+						js.token.Set(strings.TrimSpace(strings.TrimPrefix(clip, "Bearer ")))
+					}
+				})
+				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
+					js.token.Set("")
+				})
+			})
+			ui.TextArea(js.token).
+				Placeholder("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOi...").
+				Label("JWT Token").
+				Style(s.Height(76), s.Width(s.Fill), uikit.SquareInput, s.Font("monospace"), s.FontSize(12))
 
-			var claims map[string]any
-			if json.Unmarshal(payRaw, &claims) == nil {
-				for _, field := range []string{"exp", "iat", "nbf"} {
-					if num, ok := claims[field].(float64); ok {
-						tm := time.Unix(int64(num), 0)
-						status := tm.Local().Format("2006-01-02 15:04:05 MST")
-						if field == "exp" {
-							if time.Now().After(tm) {
-								status += i18n.T(" (已过期)", " (EXPIRED)")
-							} else {
-								status += fmt.Sprintf(" (valid %s)", time.Until(tm).Round(time.Second))
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				tok := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(js.token.Get()), "Bearer "))
+				if len(strings.Split(tok, ".")) < 2 {
+					ui.Text(i18n.T("在上方粘贴三段式 JWT Token 即可自动解析 Header、Payload 与过期时间。", "Paste a JWT token above to inspect its Header, Claims, and expiration status.")).
+						Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					return
+				}
+				hdrPretty, payPretty, payRaw, ok := decodeJWTSegments(tok)
+				if !ok {
+					ui.Text(i18n.T("JWT Base64URL 解码失败，请检查令牌格式。", "Failed to base64url-decode JWT segments.")).
+						Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+					return
+				}
+
+				var claims map[string]any
+				if json.Unmarshal(payRaw, &claims) == nil {
+					for _, field := range []string{"exp", "iat", "nbf"} {
+						if num, ok := claims[field].(float64); ok {
+							tm := time.Unix(int64(num), 0)
+							status := tm.Local().Format("2006-01-02 15:04:05 MST")
+							if field == "exp" {
+								if time.Now().After(tm) {
+									status += i18n.T(" (已过期)", " (EXPIRED)")
+								} else {
+									status += fmt.Sprintf(" (valid %s)", time.Until(tm).Round(time.Second))
+								}
 							}
+							uikit.RenderKVCard("Claim: "+field, status, cpLbl, func(v string) { copyToast(js.ctx, v, "Copied") })
 						}
-						uikit.RenderKVCard("Claim: "+field, status, cpLbl, func(v string) { copyToast(js.ctx, v, "Copied") })
 					}
 				}
-			}
 
-			ui.Column().Style(uikit.CardBox).Children(func() {
-				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-					ui.Text("Header").Style(uikit.SectionHeading, s.Grow(1))
-					ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() { copyToast(js.ctx, hdrPretty, i18n.T("已复制 JWT Header", "Copied JWT header")) })
+				ui.Column().Style(uikit.CardBox).Children(func() {
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						ui.Text("Header").Style(uikit.SectionHeading, s.Grow(1))
+						uikit.SecondaryButtonSM(cpLbl, func() { copyToast(js.ctx, hdrPretty, i18n.T("已复制 JWT Header", "Copied JWT header")) })
+					})
+					ui.Text(hdrPretty).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
 				})
-				ui.Text(hdrPretty).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
-			})
-			ui.Column().Style(uikit.CardBox).Children(func() {
-				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-					ui.Text("Payload Claims").Style(uikit.SectionHeading, s.Grow(1))
-					ui.Button(cpLbl).Style(uikit.SquareControl).OnClick(func() { copyToast(js.ctx, payPretty, i18n.T("已复制 JWT Payload", "Copied JWT payload")) })
+				ui.Column().Style(uikit.CardBox).Children(func() {
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						ui.Text("Payload Claims").Style(uikit.SectionHeading, s.Grow(1))
+						uikit.SecondaryButtonSM(cpLbl, func() { copyToast(js.ctx, payPretty, i18n.T("已复制 JWT Payload", "Copied JWT payload")) })
+					})
+					ui.Text(payPretty).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
 				})
-				ui.Text(payPretty).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
 			})
 		})
 	})
@@ -1247,48 +1335,47 @@ func (hs *hashSession) Render() {
 	}
 
 	if hs.ctx.SubInput != nil {
-		subReady := false
-		ui.Watch(hs.ctx.SubInput.Get, func(v, _ string) {
-			if !subReady {
-				subReady = true
-				return
-			}
+		uikit.WatchChange(hs.ctx.SubInput, func(v string) {
 			hs.fileMode.Set(false)
 			hs.textSrc.Set(v)
 			hs.digests.Set(computeBytesHashes("Text", []byte(v)))
 		})
 	}
-	textReady := false
-	ui.Watch(hs.textSrc.Get, func(v, _ string) {
-		if !textReady {
-			textReady = true
-			return
-		}
+	uikit.WatchChange(hs.textSrc, func(v string) {
 		if !hs.fileMode.Peek() {
 			hs.digests.Set(computeBytesHashes("Text", []byte(v)))
 		}
 	})
 
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(func() string { return hs.digests.Get().Target }).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
-			ui.Button(i18n.TFunc("选择文件…", "Pick File…")).Style(uikit.SquareControl).OnClick(hs.pickFileToHash)
-		})
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(func() string { return hs.digests.Get().Target }).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
+				ui.Show(hs.fileMode.Get, func() {
+					uikit.SecondaryButtonSM(i18n.TFunc("切回文本哈希", "Text Mode"), func() {
+						hs.fileMode.Set(false)
+						hs.digests.Set(computeBytesHashes("Text", []byte(hs.textSrc.Peek())))
+					})
+				})
+				uikit.PrimaryButtonSM(i18n.TFunc("选择本地大文件…", "Pick File…"), hs.pickFileToHash)
+			})
 
-		ui.Show(func() bool { return !hs.fileMode.Get() }, func() {
-			ui.TextArea(hs.textSrc).Label("Hash input text").
-				Placeholder(i18n.TFunc("输入或粘贴文本…", "Type or paste text to hash…")).
-				Style(s.Height(72), s.Width(s.Fill), uikit.SquareControl)
-		})
+			ui.Show(func() bool { return !hs.fileMode.Get() }, func() {
+				ui.TextArea(hs.textSrc).
+					Placeholder(i18n.TFunc("输入或粘贴文本以实时计算 MD5 / SHA-1 / SHA-256 / SHA-512…", "Type or paste text to hash…")).
+					Label("Hash input text").
+					Style(s.Height(80), s.Width(s.Fill), uikit.SquareInput, s.Font("monospace"), s.FontSize(12))
+			})
 
-		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
-			d := hs.digests.Get()
-			cp := func(v string) { copyToast(hs.ctx, v, i18n.T("已复制摘要", "Copied digest")) }
-			uikit.RenderKVCard("MD5", d.MD5, cpLbl, cp)
-			uikit.RenderKVCard("SHA-1", d.SHA1, cpLbl, cp)
-			uikit.RenderKVCard("SHA-256", d.SHA256, cpLbl, cp)
-			uikit.RenderKVCard("SHA-512", d.SHA512, cpLbl, cp)
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				d := hs.digests.Get()
+				cp := func(v string) { copyToast(hs.ctx, v, i18n.T("已复制摘要", "Copied digest")) }
+				uikit.RenderKVCard("MD5", d.MD5, cpLbl, cp)
+				uikit.RenderKVCard("SHA-1", d.SHA1, cpLbl, cp)
+				uikit.RenderKVCard("SHA-256", d.SHA256, cpLbl, cp)
+				uikit.RenderKVCard("SHA-512", d.SHA512, cpLbl, cp)
+			})
 		})
 	})
 }
@@ -1296,8 +1383,9 @@ func (hs *hashSession) Render() {
 // --- 7. Unix Timestamp & Date Converter ---
 
 type timeSession struct {
-	ctx core.SessionContext
-	cur *ui.Signal[time.Time]
+	ctx      core.SessionContext
+	rawInput *ui.Signal[string]
+	cur      *ui.Signal[time.Time]
 }
 
 func newTimeSession(ctx core.SessionContext) *timeSession {
@@ -1305,6 +1393,8 @@ func newTimeSession(ctx core.SessionContext) *timeSession {
 	initTime := time.Now()
 	if parsed, ok := parseFlexibleTime(seed); ok {
 		initTime = parsed
+	} else if seed == "" {
+		seed = strconv.FormatInt(initTime.Unix(), 10)
 	}
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T("输入秒/毫秒时间戳或 YYYY-MM-DD HH:MM:SS / RFC3339…", "Enter Unix epoch (s/ms) or YYYY-MM-DD HH:MM:SS / RFC3339…"))
@@ -1312,7 +1402,11 @@ func newTimeSession(ctx core.SessionContext) *timeSession {
 	if ctx.SubInput != nil && seed != "" {
 		ctx.SubInput.Set(seed)
 	}
-	return &timeSession{ctx: ctx, cur: ui.NewSignal(initTime)}
+	return &timeSession{
+		ctx:      ctx,
+		rawInput: ui.NewSignal(seed),
+		cur:      ui.NewSignal(initTime),
+	}
 }
 
 func parseFlexibleTime(raw string) (time.Time, bool) {
@@ -1360,9 +1454,11 @@ func (ts *timeSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "now", Title: i18n.T("重置为当前时间 (Now)", "Set to Current Time (Now)"), Run: func() {
 			now := time.Now()
+			sec := strconv.FormatInt(now.Unix(), 10)
 			ts.cur.Set(now)
+			ts.rawInput.Set(sec)
 			if ts.ctx.SubInput != nil {
-				ts.ctx.SubInput.Set(strconv.FormatInt(now.Unix(), 10))
+				ts.ctx.SubInput.Set(sec)
 			}
 		}},
 		{ID: "copy-sec", Title: i18n.T("复制 Unix 秒级时间戳", "Copy Unix Seconds"), Run: func() {
@@ -1382,38 +1478,50 @@ func (ts *timeSession) Actions() []core.ActionItem {
 
 func (ts *timeSession) Render() {
 	if ts.ctx.SubInput != nil {
-		ui.Watch(ts.ctx.SubInput.Get, func(v, _ string) {
+		uikit.WatchChange(ts.ctx.SubInput, func(v string) {
+			ts.rawInput.Set(v)
 			if parsed, ok := parseFlexibleTime(v); ok {
 				ts.cur.Set(parsed)
 			}
 		})
 	}
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-			ui.Text(i18n.TFunc("双向时间格式透视", "Converted Representations")).Style(uikit.SectionHeading, s.Grow(1))
-			ui.PrimaryButton(i18n.TFunc("取当前时间 (Now)", "Current Time (Now)")).Style(uikit.SquareControl).OnClick(func() {
-				now := time.Now()
-				ts.cur.Set(now)
-				if ts.ctx.SubInput != nil {
-					ts.ctx.SubInput.Set(strconv.FormatInt(now.Unix(), 10))
-				}
-			})
-		})
+	uikit.WatchChange(ts.rawInput, func(v string) {
+		if parsed, ok := parseFlexibleTime(v); ok {
+			ts.cur.Set(parsed)
+		}
+	})
 
-		ui.Dynamic(func() {
-			cpLbl := "Copy"
-			if i18n.IsZH() {
-				cpLbl = "复制"
-			}
-			t := ts.cur.Get()
-			cp := func(v string) { copyToast(ts.ctx, v, i18n.T("已复制 ", "Copied ")+v) }
-			uikit.RenderKVCard("Unix Seconds", strconv.FormatInt(t.Unix(), 10), cpLbl, cp)
-			uikit.RenderKVCard("Unix Millis", strconv.FormatInt(t.UnixMilli(), 10), cpLbl, cp)
-			uikit.RenderKVCard("Unix Micros", strconv.FormatInt(t.UnixMicro(), 10), cpLbl, cp)
-			uikit.RenderKVCard("Unix Nanos", strconv.FormatInt(t.UnixNano(), 10), cpLbl, cp)
-			uikit.RenderKVCard("Local Time", t.Local().Format("2006-01-02 15:04:05 MST"), cpLbl, cp)
-			uikit.RenderKVCard("UTC Time", t.UTC().Format("2006-01-02 15:04:05 UTC"), cpLbl, cp)
-			uikit.RenderKVCard("ISO-8601", t.Format(time.RFC3339), cpLbl, cp)
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("时间戳 / 日期字符串:", "Epoch / Date Input:")).Style(uikit.SectionHeading, s.NoShrink(true))
+				ui.TextInput(ts.rawInput).
+					Placeholder(i18n.TFunc("输入秒/毫秒时间戳或 YYYY-MM-DD HH:MM:SS / RFC3339…", "Enter Unix epoch (s/ms) or YYYY-MM-DD HH:MM:SS…")).
+					Label("Timestamp Input").
+					Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
+				uikit.PrimaryButtonSM(i18n.TFunc("取当前时间 (Now)", "Current Time (Now)"), func() {
+					now := time.Now()
+					sec := strconv.FormatInt(now.Unix(), 10)
+					ts.cur.Set(now)
+					ts.rawInput.Set(sec)
+					if ts.ctx.SubInput != nil {
+						ts.ctx.SubInput.Set(sec)
+					}
+				})
+			})
+
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				t := ts.cur.Get()
+				cp := func(v string) { copyToast(ts.ctx, v, i18n.T("已复制 ", "Copied ")+v) }
+				uikit.RenderKVCard("Unix Seconds", strconv.FormatInt(t.Unix(), 10), cpLbl, cp)
+				uikit.RenderKVCard("Unix Millis", strconv.FormatInt(t.UnixMilli(), 10), cpLbl, cp)
+				uikit.RenderKVCard("Unix Micros", strconv.FormatInt(t.UnixMicro(), 10), cpLbl, cp)
+				uikit.RenderKVCard("Unix Nanos", strconv.FormatInt(t.UnixNano(), 10), cpLbl, cp)
+				uikit.RenderKVCard("Local Time", t.Local().Format("2006-01-02 15:04:05 MST"), cpLbl, cp)
+				uikit.RenderKVCard("UTC Time", t.UTC().Format("2006-01-02 15:04:05 UTC"), cpLbl, cp)
+				uikit.RenderKVCard("ISO-8601", t.Format(time.RFC3339), cpLbl, cp)
+			})
 		})
 	})
 }
@@ -1489,26 +1597,28 @@ func (us *uuidSession) Actions() []core.ActionItem {
 
 func (us *uuidSession) Render() {
 	ui.Shortcut(ui.Cmd, ui.KeyR, func() { us.bundle.Set(generateBundle()) })
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("加密随机数生成器 (crypto/rand)", "Cryptographic Identifiers")).Style(uikit.SectionHeading, s.Grow(1))
-			ui.Button(i18n.TFunc("批量复制 5 个 UUID", "Copy 5 UUIDs")).Style(uikit.SquareControl).OnClick(func() {
-				copyToast(us.ctx, us.bundle.Peek().Batch5, i18n.T("已复制 5 个 UUID", "Copied 5 UUIDs"))
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("加密安全随机标识符 (crypto/rand)", "Cryptographic Identifiers")).Style(uikit.SectionHeading, s.Grow(1))
+				uikit.SecondaryButtonSM(i18n.TFunc("批量复制 5 个 UUID", "Copy 5 UUIDs"), func() {
+					copyToast(us.ctx, us.bundle.Peek().Batch5, i18n.T("已复制 5 个 UUID", "Copied 5 UUIDs"))
+				})
+				uikit.PrimaryButtonSM(i18n.TFunc("重新生成", "Regenerate"), func() {
+					us.bundle.Set(generateBundle())
+				})
 			})
-			ui.PrimaryButton(i18n.TFunc("重新生成", "Regenerate")).Style(uikit.SquareControl).OnClick(func() {
-				us.bundle.Set(generateBundle())
-			})
-		})
 
-		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
-			b := us.bundle.Get()
-			cp := func(v string) { copyToast(us.ctx, v, i18n.T("已复制 ", "Copied ")+v) }
-			uikit.RenderKVCard("UUIDv4", b.UUID, cpLbl, cp)
-			uikit.RenderKVCard("UUID (UPPER)", strings.ToUpper(b.UUID), cpLbl, cp)
-			uikit.RenderKVCard("UUID (Compact)", strings.ReplaceAll(b.UUID, "-", ""), cpLbl, cp)
-			uikit.RenderKVCard("NanoID (21)", b.NanoID, cpLbl, cp)
-			uikit.RenderKVCard(i18n.T("强密码 (24位)", "Password (24)"), b.Password, cpLbl, cp)
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				b := us.bundle.Get()
+				cp := func(v string) { copyToast(us.ctx, v, i18n.T("已复制 ", "Copied ")+v) }
+				uikit.RenderKVCard("UUIDv4", b.UUID, cpLbl, cp)
+				uikit.RenderKVCard("UUID (UPPER)", strings.ToUpper(b.UUID), cpLbl, cp)
+				uikit.RenderKVCard("UUID (Compact)", strings.ReplaceAll(b.UUID, "-", ""), cpLbl, cp)
+				uikit.RenderKVCard("NanoID (21)", b.NanoID, cpLbl, cp)
+				uikit.RenderKVCard(i18n.T("强密码 (24位)", "Password (24)"), b.Password, cpLbl, cp)
+			})
 		})
 	})
 }
@@ -1517,16 +1627,18 @@ func (us *uuidSession) Render() {
 
 type regexSession struct {
 	ctx     core.SessionContext
+	pattern *ui.Signal[string]
 	sample  *ui.Signal[string]
 	replace *ui.Signal[string]
 }
 
 func newRegexSession(ctx core.SessionContext) *regexSession {
+	defaultPat := `([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T("输入正则表达式（如 ([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+)）…", "Enter Go regexp pattern…"))
 	}
 	if ctx.SubInput != nil && ctx.SubInput.Peek() == "" {
-		ctx.SubInput.Set(`([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`)
+		ctx.SubInput.Set(defaultPat)
 	}
 	seed := seedTextFromContext(ctx, "regex")
 	if seed == "" {
@@ -1534,6 +1646,7 @@ func newRegexSession(ctx core.SessionContext) *regexSession {
 	}
 	return &regexSession{
 		ctx:     ctx,
+		pattern: ui.NewSignal(defaultPat),
 		sample:  ui.NewSignal(seed),
 		replace: ui.NewSignal("[$1 at $2]"),
 	}
@@ -1549,19 +1662,13 @@ func (rs *regexSession) Close()               {}
 func (rs *regexSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "copy-replaced", Title: i18n.T("复制替换结果", "Copy Replaced Output"), Run: func() {
-			if rs.ctx.SubInput == nil {
-				return
-			}
-			if re, err := regexp.Compile(rs.ctx.SubInput.Peek()); err == nil {
+			if re, err := regexp.Compile(rs.pattern.Peek()); err == nil {
 				out := re.ReplaceAllString(rs.sample.Peek(), rs.replace.Peek())
 				copyToast(rs.ctx, out, i18n.T("已复制替换文本", "Copied replaced text"))
 			}
 		}},
 		{ID: "copy-matches", Title: i18n.T("复制全部匹配项（按行分隔）", "Copy All Matches (One per Line)"), Run: func() {
-			if rs.ctx.SubInput == nil {
-				return
-			}
-			if re, err := regexp.Compile(rs.ctx.SubInput.Peek()); err == nil {
+			if re, err := regexp.Compile(rs.pattern.Peek()); err == nil {
 				found := re.FindAllString(rs.sample.Peek(), 200)
 				copyToast(rs.ctx, strings.Join(found, "\n"), i18n.T("已复制全部匹配项", "Copied matches"))
 			}
@@ -1570,52 +1677,68 @@ func (rs *regexSession) Actions() []core.ActionItem {
 }
 
 func (rs *regexSession) Render() {
-	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(10)).Children(func() {
-		ui.Text(i18n.TFunc("测试样本字符串", "Test Input Corpus")).Style(uikit.SectionHeading)
-		ui.TextArea(rs.sample).Label("Regex test input").Style(s.Height(88), s.Width(s.Fill), uikit.SquareControl)
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("替换模板 ($1, $2…):", "Replacement Template:")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-			ui.TextInput(rs.replace).Label("Regex replacement").Style(s.Grow(1), uikit.SquareControl)
+	if rs.ctx.SubInput != nil {
+		uikit.WatchChange(rs.ctx.SubInput, func(v string) {
+			rs.pattern.Set(v)
 		})
-
-		ui.Dynamic(func() {
-			cpLbl := i18n.T("复制", "Copy")
-			pattern := ""
-			if rs.ctx.SubInput != nil {
-				pattern = rs.ctx.SubInput.Get()
-			}
-			corpus := rs.sample.Get()
-			replTpl := rs.replace.Get()
-
-			if pattern == "" {
-				ui.Text(i18n.T("请在顶部输入框输入正则表达式。", "Type a Go regexp pattern in the top SubInput bar.")).
-					Style(s.TextColor(s.Palette.TextMuted))
-				return
-			}
-			re, err := regexp.Compile(pattern)
-			if err != nil {
-				ui.Text("Pattern error: " + err.Error()).Style(s.TextColor(s.Palette.Danger))
-				return
-			}
-
-			replaced := re.ReplaceAllString(corpus, replTpl)
-			uikit.RenderKVCard(i18n.T("替换预览结果", "Replaced Output"), replaced, cpLbl, func(v string) {
-				copyToast(rs.ctx, v, i18n.T("已复制替换文本", "Copied replaced text"))
+	}
+	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("正则表达式 (RE2):", "Regex Pattern:")).Style(uikit.SectionHeading, s.NoShrink(true))
+				ui.TextInput(rs.pattern).
+					Placeholder(`([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`).
+					Label("Regex pattern").
+					Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
 			})
 
-			matches := re.FindAllStringSubmatch(corpus, 50)
-			ui.Text(fmt.Sprintf(i18n.T("匹配结果 (共 %d 处)", "Matches (%d found)"), len(matches))).Style(uikit.SectionHeading)
-			for idx, m := range matches {
-				mCopy := m
-				summary := mCopy[0]
-				if len(mCopy) > 1 {
-					summary += "   Groups: [" + strings.Join(mCopy[1:], ", ") + "]"
+			ui.Text(i18n.TFunc("测试样本字符串", "Test Input Corpus")).Style(uikit.SectionHeading)
+			ui.TextArea(rs.sample).
+				Label("Regex test input").
+				Style(s.Height(84), s.Width(s.Fill), uikit.SquareInput, s.Font("monospace"), s.FontSize(12))
+
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				ui.Text(i18n.TFunc("替换模板 ($1, $2…):", "Replacement Template:")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+				ui.TextInput(rs.replace).
+					Label("Regex replacement").
+					Style(s.Grow(1), uikit.SquareInput, s.Font("monospace"), s.FontSize(12))
+			})
+
+			ui.Dynamic(func() {
+				cpLbl := i18n.T("复制", "Copy")
+				pattern := rs.pattern.Get()
+				corpus := rs.sample.Get()
+				replTpl := rs.replace.Get()
+
+				if pattern == "" {
+					ui.Text(i18n.T("在上方输入正则表达式即可实时高亮捕获组与替换预览。", "Enter a Go regexp pattern above to preview matches and replacements.")).
+						Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					return
 				}
-				uikit.RenderKVCard(fmt.Sprintf("#%d", idx+1), summary, cpLbl, func(string) {
-					copyToast(rs.ctx, mCopy[0], i18n.T("已复制匹配项", "Copied match"))
+				re, err := regexp.Compile(pattern)
+				if err != nil {
+					ui.Text("Pattern error: " + err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+					return
+				}
+
+				replaced := re.ReplaceAllString(corpus, replTpl)
+				uikit.RenderKVCard(i18n.T("替换预览结果", "Replaced Output"), replaced, cpLbl, func(v string) {
+					copyToast(rs.ctx, v, i18n.T("已复制替换文本", "Copied replaced text"))
 				})
-			}
+
+				matches := re.FindAllStringSubmatch(corpus, 50)
+				ui.Text(fmt.Sprintf(i18n.T("匹配结果 (共 %d 处)", "Matches (%d found)"), len(matches))).Style(uikit.SectionHeading)
+				for idx, m := range matches {
+					mCopy := m
+					summary := mCopy[0]
+					if len(mCopy) > 1 {
+						summary += "   Groups: [" + strings.Join(mCopy[1:], ", ") + "]"
+					}
+					uikit.RenderKVCard(fmt.Sprintf("#%d", idx+1), summary, cpLbl, func(string) {
+						copyToast(rs.ctx, mCopy[0], i18n.T("已复制匹配项", "Copied match"))
+					})
+				}
+			})
 		})
 	})
 }
