@@ -165,12 +165,28 @@ func (s *ClipboardStore) AddImage(pngBytes []byte) (ClipEntry, bool) {
 	return s.upsert(entry, pngBytes), true
 }
 
+func isSafeBlobName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return filepath.Base(name) == name
+}
+
 func (s *ClipboardStore) upsert(entry ClipEntry, blob []byte) ClipEntry {
 	if len(blob) > 0 && s.baseDir != "" {
+		if !isSafeBlobName(entry.BlobName) {
+			return ClipEntry{}
+		}
 		blobPath := filepath.Join(s.baseDir, "blobs", entry.BlobName)
 		s.writeMu.Lock()
-		_ = WriteFileAtomic(blobPath, blob)
+		err := WriteFileAtomic(blobPath, blob)
 		s.writeMu.Unlock()
+		if err != nil {
+			return ClipEntry{}
+		}
 	}
 
 	s.mu.Lock()
@@ -199,7 +215,7 @@ func (s *ClipboardStore) List() []ClipEntry {
 
 // ReadBlob loads the raw PNG bytes for an image entry.
 func (s *ClipboardStore) ReadBlob(entry ClipEntry) ([]byte, error) {
-	if entry.BlobName == "" || s.baseDir == "" {
+	if !isSafeBlobName(entry.BlobName) || s.baseDir == "" {
 		return nil, os.ErrNotExist
 	}
 	return os.ReadFile(filepath.Join(s.baseDir, "blobs", entry.BlobName))
@@ -316,16 +332,10 @@ func (s *ClipboardStore) persistAsyncLocked(evicted []ClipEntry) {
 		return
 	}
 	baseDir := s.baseDir
-	stillUsed := map[string]bool{}
-	for _, it := range s.items {
-		if it.BlobName != "" {
-			stillUsed[it.BlobName] = true
-		}
-	}
-	var removeBlobs []string
+	evictedNames := make([]string, 0, len(evicted))
 	for _, ev := range evicted {
-		if ev.BlobName != "" && !stillUsed[ev.BlobName] {
-			removeBlobs = append(removeBlobs, filepath.Join(baseDir, "blobs", ev.BlobName))
+		if isSafeBlobName(ev.BlobName) {
+			evictedNames = append(evictedNames, ev.BlobName)
 		}
 	}
 	s.wg.Add(1)
@@ -334,13 +344,21 @@ func (s *ClipboardStore) persistAsyncLocked(evicted []ClipEntry) {
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		s.mu.RLock()
+		stillUsed := make(map[string]bool, len(s.items))
+		for _, it := range s.items {
+			if it.BlobName != "" {
+				stillUsed[it.BlobName] = true
+			}
+		}
 		snap, err := json.MarshalIndent(s.items, "", "  ")
 		s.mu.RUnlock()
 		if err == nil {
 			_ = WriteFileAtomic(filepath.Join(baseDir, "index.json"), snap)
 		}
-		for _, p := range removeBlobs {
-			_ = os.Remove(p)
+		for _, name := range evictedNames {
+			if !stillUsed[name] {
+				_ = os.Remove(filepath.Join(baseDir, "blobs", name))
+			}
 		}
 	}()
 }

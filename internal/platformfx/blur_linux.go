@@ -249,17 +249,26 @@ func ensureUserDesktopEntry() {
 		return
 	}
 
+	quotedExec := strings.ReplaceAll(exe, `\`, `\\`)
+	quotedExec = strings.ReplaceAll(quotedExec, `"`, `\"`)
+	quotedExec = strings.ReplaceAll(quotedExec, `$`, `\$`)
+	quotedExec = strings.ReplaceAll(quotedExec, "`", "\\`")
+	quotedExec = strings.ReplaceAll(quotedExec, "%", "%%")
+	if strings.ContainsAny(quotedExec, " \t") {
+		quotedExec = `"` + quotedExec + `"`
+	}
 	buildEntry := func(wmClass string) []byte {
 		return []byte(fmt.Sprintf(`[Desktop Entry]
 Type=Application
+Version=1.0
 Name=myL4uncher
 Comment=Pure-Go Cross-Platform Productivity Launcher
-Exec=%q --toggle
+Exec=%s --toggle
+Icon=myl4uncher
 StartupWMClass=%s
 Terminal=false
-NoDisplay=true
 Categories=Utility;
-`, exe, wmClass))
+`, quotedExec, wmClass))
 	}
 
 	// Maintain a canonical myL4uncher.desktop entry so Wayland xdg-desktop-portal

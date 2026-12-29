@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -404,26 +405,26 @@ func buildOTPAuthURI(otpType, issuer, account, secret, digits, period, algorithm
 	} else if label == "" {
 		label = iss
 	}
-	var q []string
-	q = append(q, "secret="+secret)
+	q := url.Values{}
+	q.Set("secret", secret)
 	if iss != "" {
-		q = append(q, "issuer="+strings.ReplaceAll(iss, " ", "%20"))
+		q.Set("issuer", iss)
 	}
 	if alg != "" {
-		q = append(q, "algorithm="+alg)
+		q.Set("algorithm", alg)
 	}
 	if digits != "" {
-		q = append(q, "digits="+digits)
+		q.Set("digits", digits)
 	}
 	if otpType == "hotp" {
 		if counter == "" {
 			counter = "0"
 		}
-		q = append(q, "counter="+counter)
+		q.Set("counter", counter)
 	} else if period != "" {
-		q = append(q, "period="+period)
+		q.Set("period", period)
 	}
-	return "otpauth://" + otpType + "/" + strings.ReplaceAll(label, " ", "%20") + "?" + strings.Join(q, "&")
+	return "otpauth://" + url.PathEscape(otpType) + "/" + url.PathEscape(label) + "?" + q.Encode()
 }
 
 // SSHPrivateKey returns an SSH private key PEM found in custom fields, Notes, or attachments.

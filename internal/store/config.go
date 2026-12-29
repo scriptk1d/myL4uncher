@@ -286,9 +286,18 @@ func (s *ConfigStore) Flush() error {
 
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
 		return err
 	}
-	return WriteFileAtomic(path, data)
+	if err := WriteFileAtomic(path, data); err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Update mutates the config atomically in memory, schedules coalesced async disk persistence, and notifies listeners.

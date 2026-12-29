@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -293,11 +294,12 @@ type keepassSession struct {
 	liveOTP         *ui.Signal[string]
 	liveOTPRem      *ui.Signal[int]
 
-	uiMu     sync.Mutex
-	uiCtx    *ui.Context
-	closed   bool
-	stopTick chan struct{}
-	stopOnce sync.Once
+	uiMu        sync.Mutex
+	uiCtx       *ui.Context
+	closed      bool
+	stopTick    chan struct{}
+	stopOnce    sync.Once
+	edOTPMirror atomic.Value // string snapshot of edOTP for background ticker
 }
 
 func newKeePassSession(prov *Provider, ctx core.SessionContext) *keepassSession {
@@ -417,7 +419,8 @@ func (ks *keepassSession) otpTickerLoop() {
 		case <-ks.stopTick:
 			return
 		case <-tk.C:
-			seed := strings.TrimSpace(ks.edOTP.Peek())
+			rawSeed, _ := ks.edOTPMirror.Load().(string)
+			seed := strings.TrimSpace(rawSeed)
 			if seed == "" {
 				continue
 			}
@@ -441,6 +444,7 @@ func (ks *keepassSession) otpTickerLoop() {
 
 func (ks *keepassSession) refreshLiveOTPNow() {
 	seed := strings.TrimSpace(ks.edOTP.Peek())
+	ks.edOTPMirror.Store(seed)
 	if seed == "" {
 		ks.liveOTP.Set("")
 		ks.liveOTPRem.Set(0)
@@ -696,12 +700,7 @@ func (ks *keepassSession) saveDatabaseToDisk() {
 		ks.prov.mu.RUnlock()
 
 		if err == nil {
-			tmp := targetPath + ".tmp"
-			if wErr := os.WriteFile(tmp, buf.Bytes(), 0o600); wErr != nil {
-				err = wErr
-			} else {
-				err = os.Rename(tmp, targetPath)
-			}
+			err = store.WriteFileAtomic(targetPath, buf.Bytes())
 		}
 
 		if err == nil {
@@ -743,6 +742,7 @@ func (ks *keepassSession) lockVault() {
 	ks.edPass.Set("")
 	ks.edURL.Set("")
 	ks.edOTP.Set("")
+	ks.edOTPMirror.Store("")
 	ks.edNotes.Set("")
 	ks.edUpdatedAt.Set("")
 	ks.liveOTP.Set("")
@@ -819,6 +819,7 @@ func (ks *keepassSession) loadEntryIntoEditor(uuidStr string) {
 	ks.edShowPass.Set(false)
 	ks.edURL.Set(uStr)
 	ks.edOTP.Set(otp)
+	ks.edOTPMirror.Store(otp)
 	ks.edShowOTP.Set(false)
 	ks.edNotes.Set(notes)
 	ks.edUpdatedAt.Set(updStr)
@@ -1861,8 +1862,7 @@ func generateStrongPassOpts(length int, includeSymbols bool) string {
 	for i := range out {
 		n, err := rand.Int(rand.Reader, maxIdx)
 		if err != nil {
-			out[i] = alphabet[i%len(alphabet)]
-			continue
+			return ""
 		}
 		out[i] = alphabet[n.Int64()]
 	}

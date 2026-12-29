@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -98,7 +99,7 @@ type clipSession struct {
 	previewBuf   *editor.Buffer
 	previewState *editor.State
 	bitmaps      map[string]*ui.Bitmap
-	postMain     func(func())
+	postMain     atomic.Pointer[func(func())]
 	unsub        func()
 }
 
@@ -116,11 +117,25 @@ func (cs *clipSession) Close() {
 
 func (cs *clipSession) refreshSignal() {
 	list := cs.clipStore.List()
-	if cs.postMain != nil {
-		cs.postMain(func() { cs.entries.Set(list) })
-	} else {
-		cs.entries.Set(list)
+	post := cs.postMain.Load()
+	if post == nil || *post == nil {
+		return
 	}
+	(*post)(func() {
+		cs.entries.Set(list)
+		// Evict cached bitmaps for entries removed from history.
+		if len(cs.bitmaps) > 0 {
+			keep := make(map[string]bool, len(list))
+			for _, e := range list {
+				keep[e.ID] = true
+			}
+			for id := range cs.bitmaps {
+				if !keep[id] {
+					delete(cs.bitmaps, id)
+				}
+			}
+		}
+	})
 }
 
 func (cs *clipSession) selectedEntry() (store.ClipEntry, bool) {
@@ -202,7 +217,8 @@ func (cs *clipSession) Actions() []core.ActionItem {
 
 func (cs *clipSession) Render() {
 	c := ui.Current()
-	cs.postMain = c.Post
+	post := c.Post
+	cs.postMain.Store(&post)
 
 	cs.filtered = ui.NewMemoFunc(func() []store.ClipEntry {
 		all := cs.entries.Get()

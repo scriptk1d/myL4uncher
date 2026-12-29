@@ -616,28 +616,27 @@ func (a *Application) broadcastUIUpdate(fn func()) {
 }
 
 func (a *Application) applyVisualSettings(updated store.Config) {
-	prevZoom := a.lastZoomPct
-	if prevZoom <= 0 {
-		prevZoom = 100
-	}
-	zoomChanged := updated.UIZoomPct != prevZoom
-	langChanged := updated.Language != a.lastLang
-
-	signalsDiffer := i18n.LangSignal.Peek() != updated.Language ||
-		uikit.ThemeModeSignal.Peek() != updated.ThemeMode ||
-		uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme ||
-		uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct
-
-	a.lastZoomPct = updated.UIZoomPct
-	if langChanged {
-		a.lastLang = updated.Language
-	}
-
-	if !signalsDiffer && !zoomChanged && !langChanged {
-		return
-	}
-
 	a.broadcastUIUpdate(func() {
+		prevZoom := a.lastZoomPct
+		if prevZoom <= 0 {
+			prevZoom = 100
+		}
+		zoomChanged := updated.UIZoomPct != prevZoom
+		langChanged := updated.Language != a.lastLang
+
+		signalsDiffer := i18n.LangSignal.Peek() != updated.Language ||
+			uikit.ThemeModeSignal.Peek() != updated.ThemeMode ||
+			uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme ||
+			uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct
+
+		a.lastZoomPct = updated.UIZoomPct
+		if langChanged {
+			a.lastLang = updated.Language
+		}
+
+		if !signalsDiffer && !zoomChanged && !langChanged {
+			return
+		}
 		if i18n.LangSignal.Peek() != updated.Language {
 			i18n.Set(updated.Language)
 		}
@@ -833,10 +832,13 @@ func (a *Application) enforceMappedPanelPosition() {
 	tx, ty := a.panelTopX, a.panelTopY
 	if a.fixedPanelCanvas {
 		platformfx.MoveWaylandWindow("myL4uncher", tx, ty)
+		pw := a.panelWin
 		time.AfterFunc(45*time.Millisecond, func() {
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
-				platformfx.MoveWaylandWindow("myL4uncher", a.panelTopX, a.panelTopY)
-			}
+			pw.Update(func() {
+				if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
+					platformfx.MoveWaylandWindow("myL4uncher", a.panelTopX, a.panelTopY)
+				}
+			})
 		})
 		return
 	}
@@ -1223,11 +1225,14 @@ func (a *Application) OpenSettings() {
 		Content:      ui.View(ctrl.View),
 	})
 	appicon.ApplyWindowIcon(a.settingsWin)
-	a.settingsWin.OnBlur(func() {
+	sw := a.settingsWin
+	sw.OnBlur(func() {
 		time.AfterFunc(60*time.Millisecond, func() {
-			if a.settingsWin == nil || a.settingsWin.IsDestroyed() || !a.settingsWin.IsFocused() {
-				a.pauseHotkeys(false)
-			}
+			sw.Update(func() {
+				if a.settingsWin == nil || a.settingsWin.IsDestroyed() || !a.settingsWin.IsFocused() {
+					a.pauseHotkeys(false)
+				}
+			})
 		})
 	})
 	a.settingsWin.OnClosed(func() {
@@ -1264,31 +1269,44 @@ func (a *Application) mainShortcutOpts(requested string) mygo.GlobalShortcutOpti
 				a.portalHotkeyNote = note
 				a.hkMu.Unlock()
 			} else if a.mainProbing && !a.hotkeysPaused && a.activeMainKey == requested {
-				// Wayland GlobalShortcuts portal rejected `requested` asynchronously (e.g. KDE KRunner holding Alt+Space).
-				// Advance through fallback shortcut candidates automatically.
+				// Wayland GlobalShortcuts portal rejected `requested` asynchronously.
+				// Snapshot remaining fallback candidates and release hkMu before calling portal APIs.
+				var remaining []string
+				var first string
+				baseIdx := a.mainCandIdx
+				if len(a.mainCandidates) > 0 {
+					first = a.mainCandidates[0]
+				}
+				if baseIdx+1 < len(a.mainCandidates) {
+					remaining = append([]string(nil), a.mainCandidates[baseIdx+1:]...)
+				}
+				a.hkMu.Unlock()
+
 				mygo.GlobalShortcut.Unregister(requested)
-				advanced := false
-				for a.mainCandIdx+1 < len(a.mainCandidates) {
-					a.mainCandIdx++
-					nextAcc := a.mainCandidates[a.mainCandIdx]
+				boundNext := ""
+				boundOffset := -1
+				for i, nextAcc := range remaining {
 					if err := mygo.GlobalShortcut.RegisterWith(nextAcc, a.mainShortcutOpts(nextAcc), a.ToggleMain); err == nil {
-						a.activeMainKey = nextAcc
-						finalKey = nextAcc
-						first := a.mainCandidates[0]
-						note = i18n.T(
-							"提示："+first+" 已被系统占用，正在尝试绑定备用热键 "+nextAcc+"…",
-							"Note: "+first+" was declined by desktop portal; binding fallback "+nextAcc+"…",
-						)
-						a.portalHotkeyNote = note
-						advanced = true
+						boundNext = nextAcc
+						boundOffset = i + 1
 						break
 					}
 				}
-				if !advanced {
+				a.hkMu.Lock()
+				if boundNext != "" {
+					a.mainCandIdx = baseIdx + boundOffset
+					a.activeMainKey = boundNext
+					finalKey = boundNext
+					note = i18n.T(
+						"提示："+first+" 已被系统占用，正在尝试绑定备用热键 "+boundNext+"…",
+						"Note: "+first+" was declined by desktop portal; binding fallback "+boundNext+"…",
+					)
+					a.portalHotkeyNote = note
+				} else {
 					a.mainProbing = false
 					note = i18n.T(
-						"提示：Wayland 桌面未绑定 "+requested+"（KDE Plasma 中 Alt+Space 默认被 KRunner 占用）。可在系统设置 → 快捷键中为 myL4uncher 启用，或在下方录制新热键（如 Alt+Shift+Space）。",
-						"Note: Desktop portal did not bind "+requested+" (often held by KRunner on KDE). Free it in OS Shortcuts or record a new chord below.",
+						"提示：Wayland 桌面未绑定 "+requested+"。可在系统设置 → 快捷键中为 myL4uncher 启用，或在下方录制新热键（如 Alt+Shift+Space）。",
+						"Note: Desktop portal did not bind "+requested+". Free it in OS Shortcuts or record a new chord below.",
 					)
 					a.portalHotkeyNote = note
 				}
@@ -1326,22 +1344,33 @@ func (a *Application) superShortcutOpts(requested string) mygo.GlobalShortcutOpt
 				finalKey = bound
 				a.hkMu.Unlock()
 			} else if a.superProbing && !a.hotkeysPaused && a.activeSuperKey == requested {
+				var remaining []string
+				baseIdx := a.superCandIdx
+				mainKey := a.activeMainKey
+				if baseIdx+1 < len(a.superCandidates) {
+					remaining = append([]string(nil), a.superCandidates[baseIdx+1:]...)
+				}
+				a.hkMu.Unlock()
+
 				mygo.GlobalShortcut.Unregister(requested)
-				advanced := false
-				for a.superCandIdx+1 < len(a.superCandidates) {
-					a.superCandIdx++
-					nextAcc := a.superCandidates[a.superCandIdx]
-					if nextAcc == a.activeMainKey {
+				boundNext := ""
+				boundOffset := -1
+				for i, nextAcc := range remaining {
+					if nextAcc == mainKey {
 						continue
 					}
 					if err := mygo.GlobalShortcut.RegisterWith(nextAcc, a.superShortcutOpts(nextAcc), a.ToggleSuperPanel); err == nil {
-						a.activeSuperKey = nextAcc
-						finalKey = nextAcc
-						advanced = true
+						boundNext = nextAcc
+						boundOffset = i + 1
 						break
 					}
 				}
-				if !advanced {
+				a.hkMu.Lock()
+				if boundNext != "" {
+					a.superCandIdx = baseIdx + boundOffset
+					a.activeSuperKey = boundNext
+					finalKey = boundNext
+				} else {
 					a.superProbing = false
 				}
 				a.hkMu.Unlock()
@@ -1495,7 +1524,9 @@ func (a *Application) rebindMainHotkey(accel string) error {
 	if !a.hotkeysPaused {
 		if err := mygo.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.ToggleMain); err != nil {
 			if a.activeMainKey != "" {
-				_ = mygo.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain)
+				if rbErr := mygo.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain); rbErr != nil {
+					a.activeMainKey = ""
+				}
 			}
 			a.hkMu.Unlock()
 			return err
@@ -1525,7 +1556,9 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 	if !a.hotkeysPaused {
 		if err := mygo.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(accel), a.ToggleSuperPanel); err != nil {
 			if a.activeSuperKey != "" {
-				_ = mygo.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel)
+				if rbErr := mygo.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel); rbErr != nil {
+					a.activeSuperKey = ""
+				}
 			}
 			a.hkMu.Unlock()
 			return err
@@ -1561,9 +1594,11 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 			return nil
 		} else {
 			if old != "" {
-				_ = mygo.GlobalShortcut.RegisterWith(old, opts, func() {
+				if rbErr := mygo.GlobalShortcut.RegisterWith(old, opts, func() {
 					a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
-				})
+				}); rbErr != nil {
+					delete(a.activeToolKeys, featureCode)
+				}
 			}
 			return err
 		}

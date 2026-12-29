@@ -85,8 +85,11 @@ func (sc *SettingsController) saveOSSConfig() store.OSSSyncConfig {
 		cfg.NotesDir = notesDir
 		cfg.OSSSync = ossCfg
 	})
-	if sc.hooks.SetNotesDir != nil && notesDir != "" {
-		_ = sc.hooks.SetNotesDir(notesDir)
+	if sc.hooks.SetNotesDir != nil {
+		if err := sc.hooks.SetNotesDir(notesDir); err != nil {
+			sc.oss.statusErr.Set(true)
+			sc.oss.statusText.Set(i18n.T("更新笔记目录失败: ", "Failed to update notes directory: ") + err.Error())
+		}
 	}
 	return ossCfg
 }
@@ -269,23 +272,31 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			})
 			uikit.SecondaryButtonSM(i18n.TFunc("校验参数与测试预留接口", "Validate & Test Sync Hook"), func() {
 				ossCfg := sc.saveOSSConfig()
-				err := store.TestOrValidateOSSSync(context.Background(), ossCfg, false)
-				if errors.Is(err, store.ErrOSSDriverNotBound) {
-					sc.oss.statusErr.Set(false)
-					sc.oss.statusText.Set(i18n.T(
-						"参数校验通过：NotesOSSSyncDriver 预留同步接口已就绪（配置已持久化保存）。",
-						"Configuration valid: reserved NotesOSSSyncDriver sync interface ready & persisted.",
-					))
-					c.Toast(i18n.T("OSS 接口配置校验通过", "OSS configuration validated"))
-					return
-				}
-				if err != nil {
-					sc.oss.statusErr.Set(true)
-					sc.oss.statusText.Set(i18n.T("校验未通过: ", "Validation failed: ") + err.Error())
-					return
-				}
 				sc.oss.statusErr.Set(false)
-				sc.oss.statusText.Set(i18n.T("OSS 同步驱动连接测试成功 ("+time.Now().Format("15:04:05")+")", "OSS sync driver connection verified"))
+				sc.oss.statusText.Set(i18n.T("正在校验 OSS 参数…", "Validating OSS configuration…"))
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					err := store.TestOrValidateOSSSync(ctx, ossCfg, false)
+					c.Post(func() {
+						if errors.Is(err, store.ErrOSSDriverNotBound) {
+							sc.oss.statusErr.Set(false)
+							sc.oss.statusText.Set(i18n.T(
+								"参数校验通过：NotesOSSSyncDriver 预留同步接口已就绪（配置已持久化保存）。",
+								"Configuration valid: reserved NotesOSSSyncDriver sync interface ready & persisted.",
+							))
+							c.Toast(i18n.T("OSS 接口配置校验通过", "OSS configuration validated"))
+							return
+						}
+						if err != nil {
+							sc.oss.statusErr.Set(true)
+							sc.oss.statusText.Set(i18n.T("校验未通过: ", "Validation failed: ") + err.Error())
+							return
+						}
+						sc.oss.statusErr.Set(false)
+						sc.oss.statusText.Set(i18n.T("OSS 同步驱动连接测试成功 ("+time.Now().Format("15:04:05")+")", "OSS sync driver connection verified"))
+					})
+				}()
 			})
 		})
 	}, s.Gap(10))

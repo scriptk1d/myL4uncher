@@ -343,7 +343,6 @@ const kwinMoveWindowJSTemplate = `(function () {
             w.geometry = rect;
           }
         }
-        w.keepAbove = true;
       } catch (e) {}
       break;
     }

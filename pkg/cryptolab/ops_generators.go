@@ -57,22 +57,31 @@ func init() {
 		}
 		lines := make([]string, 0, count)
 		for i := 0; i < count; i++ {
+			var val string
+			var err error
 			switch kind {
 			case "uuid4_upper":
-				lines = append(lines, strings.ToUpper(genCryptoUUIDv4()))
+				val, err = genCryptoUUIDv4()
+				val = strings.ToUpper(val)
 			case "uuid4_compact":
-				lines = append(lines, strings.ReplaceAll(genCryptoUUIDv4(), "-", ""))
+				val, err = genCryptoUUIDv4()
+				val = strings.ReplaceAll(val, "-", "")
 			case "nanoid_21":
-				lines = append(lines, genCryptoAlphabet(21, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz-"))
+				val, err = genCryptoAlphabet(21, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz-")
 			case "password_24":
-				lines = append(lines, genCryptoAlphabet(24, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+"))
+				val, err = genCryptoAlphabet(24, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+")
 			case "hex_32":
 				b := make([]byte, 32)
-				_, _ = rand.Read(b)
-				lines = append(lines, fmt.Sprintf("%x", b))
+				if _, err = rand.Read(b); err == nil {
+					val = fmt.Sprintf("%x", b)
+				}
 			default:
-				lines = append(lines, genCryptoUUIDv4())
+				val, err = genCryptoUUIDv4()
 			}
+			if err != nil {
+				return nil, fmt.Errorf("crypto random generation failed: %w", err)
+			}
+			lines = append(lines, val)
 		}
 		generated := strings.Join(lines, "\n")
 		if strings.EqualFold(strings.TrimSpace(params["append_input"]), "true") && len(input) > 0 {
@@ -82,24 +91,25 @@ func init() {
 	})
 }
 
-func genCryptoUUIDv4() string {
+func genCryptoUUIDv4() (string, error) {
 	var b [16]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-func genCryptoAlphabet(n int, alphabet string) string {
+func genCryptoAlphabet(n int, alphabet string) (string, error) {
 	out := make([]byte, n)
 	maxIdx := big.NewInt(int64(len(alphabet)))
 	for i := range out {
 		v, err := rand.Int(rand.Reader, maxIdx)
 		if err != nil {
-			out[i] = alphabet[i%len(alphabet)]
-			continue
+			return "", err
 		}
 		out[i] = alphabet[v.Int64()]
 	}
-	return string(out)
+	return string(out), nil
 }

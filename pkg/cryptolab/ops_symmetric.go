@@ -217,6 +217,9 @@ func registerSymmetricOps() {
 		if err != nil {
 			return nil, err
 		}
+		if ctr < 0 || int64(ctr) > 0xffffffff {
+			return nil, fmt.Errorf("counter out of uint32 range: %d", ctr)
+		}
 		if ctr > 0 {
 			c.SetCounter(uint32(ctr))
 		}

@@ -680,6 +680,7 @@ func (fs *fileShareSession) Render() {
 									addr := strings.TrimSpace(fs.bindAddrSig.Peek())
 									if fs.prov.srv.IsRunning() && isValidBindHostPort(addr) {
 										if u, err := fs.prov.srv.Rebind(addr, true); err == nil {
+											fs.prov.bindAddr = addr
 											fs.shareURLSig.Set(u)
 											fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
 											fs.errTextSig.Set("")
@@ -694,8 +695,12 @@ func (fs *fileShareSession) Render() {
 								fs.bindAddrSig.Set("0.0.0.0:8799")
 								if fs.prov.srv.IsRunning() {
 									if u, err := fs.prov.srv.Rebind("0.0.0.0:8799", true); err == nil {
+										fs.prov.bindAddr = "0.0.0.0:8799"
 										fs.shareURLSig.Set(u)
 										fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
+										fs.errTextSig.Set("")
+									} else {
+										fs.errTextSig.Set(err.Error())
 									}
 								}
 							})
@@ -703,8 +708,12 @@ func (fs *fileShareSession) Render() {
 								fs.bindAddrSig.Set("127.0.0.1:8799")
 								if fs.prov.srv.IsRunning() {
 									if u, err := fs.prov.srv.Rebind("127.0.0.1:8799", true); err == nil {
+										fs.prov.bindAddr = "127.0.0.1:8799"
 										fs.shareURLSig.Set(u)
 										fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
+										fs.errTextSig.Set("")
+									} else {
+										fs.errTextSig.Set(err.Error())
 									}
 								}
 							})
@@ -824,9 +833,13 @@ func (fs *fileShareSession) Render() {
 						}
 
 						if fs.allowUploadSig.Get() && shareURL != "" {
-							curlCmd := fmt.Sprintf("curl -T ./file.bin %s/", strings.TrimRight(shareURL, "/"))
+							shQuote := func(v string) string {
+								return "'" + strings.ReplaceAll(v, "'", "'\\''") + "'"
+							}
+							quotedURL := shQuote(strings.TrimRight(shareURL, "/") + "/")
+							curlCmd := "curl -T ./file.bin " + quotedURL
 							if pin != "" {
-								curlCmd = fmt.Sprintf("curl -u :%s -T ./file.bin %s/", pin, strings.TrimRight(shareURL, "/"))
+								curlCmd = "curl -u " + shQuote(":"+pin) + " -T ./file.bin " + quotedURL
 							}
 							uikit.RenderKVCard(i18n.T("命令行直传 (PUT)", "CLI PUT Upload"), curlCmd, i18n.T("复制命令", "Copy CLI"), func(v string) {
 								fs.copyToast(v, i18n.T("已复制 curl 上传命令", "Copied curl upload command"))
@@ -844,10 +857,7 @@ func (fs *fileShareSession) Render() {
 						_ = fs.previewRevSig.Get()
 						root := fs.rootDirSig.Get()
 						sub := fs.previewSubSig.Get()
-						running := fs.runningSig.Get()
-						shareURL := fs.shareURLSig.Get()
-						items, total, readErr := readDirectoryPreview(root, sub)
-
+						_, total, _ := readDirectoryPreview(root, sub)
 						ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Width(s.Fill)).Children(func() {
 							title := i18n.T("共享目录内容预览", "Shared Folder Contents")
 							if sub != "" {
@@ -867,13 +877,21 @@ func (fs *fileShareSession) Render() {
 								fs.previewRevSig.Set(fs.previewRevSig.Peek() + 1)
 							})
 						})
+					})
 
-						if readErr != "" {
-							ui.Text(readErr).Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger))
-							return
-						}
-
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(196), s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Padding(4, 6)).Children(func() {
+					// Keep ScrollView outside previewRevSig Dynamic so auto-refresh preserves scroll position.
+					ui.ScrollView().Style(s.Width(s.Fill), s.Height(196), s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Padding(4, 6)).Children(func() {
+						ui.Dynamic(func() {
+							_ = fs.previewRevSig.Get()
+							root := fs.rootDirSig.Get()
+							sub := fs.previewSubSig.Get()
+							running := fs.runningSig.Get()
+							shareURL := fs.shareURLSig.Get()
+							items, _, readErr := readDirectoryPreview(root, sub)
+							if readErr != "" {
+								ui.Text(readErr).Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger), s.Padding(8))
+								return
+							}
 							if len(items) == 0 {
 								ui.Text(i18n.T("目录为空", "Directory is empty")).
 									Style(s.Padding(10), s.FontSize(12), s.TextColor(s.Palette.TextMuted))

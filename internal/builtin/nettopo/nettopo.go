@@ -104,6 +104,7 @@ type netTopoSession struct {
 	uiCtx              *ui.Context
 	closed             bool
 	refreshing         atomic.Bool
+	autoPollMirror     atomic.Bool
 	prevSnap           *nettopo.HostTopologySnapshot
 	initialCollapseSet bool
 	userPannedOrZoomed bool
@@ -249,6 +250,10 @@ func (nt *netTopoSession) startPollLoopOnce() {
 	if alreadyHasCtx {
 		return
 	}
+	nt.autoPollMirror.Store(nt.autoPollSig.Peek())
+	uikit.WatchChange(nt.autoPollSig, func(v bool) {
+		nt.autoPollMirror.Store(v)
+	})
 	nt.triggerRefreshAsync()
 	go func() {
 		tk := time.NewTicker(3 * time.Second)
@@ -258,7 +263,7 @@ func (nt *netTopoSession) startPollLoopOnce() {
 			case <-nt.stopPoll:
 				return
 			case <-tk.C:
-				if nt.autoPollSig.Peek() {
+				if nt.autoPollMirror.Load() {
 					nt.triggerRefreshAsync()
 				}
 			}
@@ -498,31 +503,47 @@ func (nt *netTopoSession) Render() {
 
 		ui.Dynamic(func() {
 			tab := nt.viewTab.Get()
-			_ = nt.revisionSig.Get()
-			snap := nt.snapshotSig.Get()
-			if snap == nil {
-				ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Text(i18n.TFunc("正在读取本机网卡与网络拓扑…", "Collecting local network topology…")).
-						Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			if tab == 1 {
+				// Keep ScrollView outside snapshot/revision Dynamic so auto-refresh preserves scroll position.
+				ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+					ui.Dynamic(func() {
+						_ = nt.revisionSig.Get()
+						snap := nt.snapshotSig.Get()
+						if snap == nil {
+							ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Padding(24), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								ui.Text(i18n.TFunc("正在读取本机网卡与网络拓扑…", "Collecting local network topology…")).
+									Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							})
+							return
+						}
+						nt.renderDetailTables(*snap)
+					})
 				})
 				return
 			}
-			if tab == 1 {
-				nt.renderDetailTables(*snap)
-				return
-			}
-			tree := nettopo.BuildHostTopologyTree(*snap, nettopo.TreeFilterOptions{
-				Direction:       nt.dirFilterSig.Get(),
-				Protocol:        nt.protoFilterSig.Get(),
-				SearchQuery:     nt.searchSig.Get(),
-				Collapsed:       nt.collapsedSig.Get(),
-				FocusNIC:        nt.focusNICSig.Get(),
-				FocusListenOnly: nt.focusListenSig.Get(),
-				FocusRemoteIP:   nt.focusPeerSig.Get(),
-			})
-			ui.Row().Style(s.Direction(s.Horizontal), s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-				nt.renderTopologyCanvas(*snap, tree)
-				nt.renderNodeInspector(*snap, tree)
+			ui.Dynamic(func() {
+				_ = nt.revisionSig.Get()
+				snap := nt.snapshotSig.Get()
+				if snap == nil {
+					ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Text(i18n.TFunc("正在读取本机网卡与网络拓扑…", "Collecting local network topology…")).
+							Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
+					return
+				}
+				tree := nettopo.BuildHostTopologyTree(*snap, nettopo.TreeFilterOptions{
+					Direction:       nt.dirFilterSig.Get(),
+					Protocol:        nt.protoFilterSig.Get(),
+					SearchQuery:     nt.searchSig.Get(),
+					Collapsed:       nt.collapsedSig.Get(),
+					FocusNIC:        nt.focusNICSig.Get(),
+					FocusListenOnly: nt.focusListenSig.Get(),
+					FocusRemoteIP:   nt.focusPeerSig.Get(),
+				})
+				ui.Row().Style(s.Direction(s.Horizontal), s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
+					nt.renderTopologyCanvas(*snap, tree)
+					nt.renderNodeInspector(*snap, tree)
+				})
 			})
 		})
 	})
@@ -1760,8 +1781,7 @@ func (nt *netTopoSession) renderDetailTables(snap nettopo.HostTopologySnapshot) 
 		}
 	}
 
-	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(12)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(12)).Children(func() {
 			// 1. Categorized Network Interface Tree (Physical / Bridge / Virtual)
 			ui.Text(fmt.Sprintf(i18n.T("本机网络接口分类树 (%d)", "Categorized Network Interface Tree (%d)"), len(snap.NICs))).
 				Style(uikit.SectionHeading)
@@ -2035,8 +2055,50 @@ func (nt *netTopoSession) renderDetailTables(snap nettopo.HostTopologySnapshot) 
 						Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				}
 			})
+
+			ui.Column().Style(uikit.CardBox, s.Padding(8, 10), s.Gap(4)).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(2, 6), s.Gap(8)).Children(func() {
+					ui.Text(i18n.T("邻居 IP (ARP)", "NEIGHBOR IP")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(220))
+					ui.Text(i18n.T("链路层地址 (MAC)", "LLADDR / MAC")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(180))
+					ui.Text(i18n.T("接口", "INTERFACE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Width(120))
+					ui.Text(i18n.T("状态", "STATE")).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+				})
+				ui.Divider()
+				nbShown := 0
+				for _, nb := range snap.Neighbors {
+					if !matchFilter(nb.Dst, nb.LLAddr, nb.Dev, nb.State) {
+						continue
+					}
+					if nbShown >= 60 {
+						break
+					}
+					nbShown++
+					mac := firstOr(nb.LLAddr, "—")
+					st := firstOr(nb.State, "—")
+					lineCopy := strings.TrimSpace(fmt.Sprintf("%s lladdr %s dev %s %s", nb.Dst, mac, nb.Dev, st))
+					ui.Row().OnClick(func() {
+						nt.copyText(lineCopy, i18n.T("已复制 ARP 邻居条目", "Copied ARP neighbor entry"))
+					}).Style(
+						s.Direction(s.Horizontal),
+						s.Width(s.Fill),
+						s.Padding(4, 6),
+						s.Gap(8),
+						s.Align(s.Center),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+						s.Cursor(s.CursorPointer),
+					).Children(func() {
+						ui.Text(nb.Dst).Style(s.Font("monospace"), s.FontSize(11.5), s.Width(220), s.SingleLine(true), s.Overflow(s.Clip))
+						ui.Text(mac).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.Width(180), s.SingleLine(true))
+						ui.Text(nb.Dev).Style(s.Font("monospace"), s.FontSize(11), s.Width(120), s.SingleLine(true))
+						ui.Text(st).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+					})
+				}
+				if nbShown == 0 {
+					ui.Text(i18n.TFunc("暂无匹配 ARP 邻居条目", "No matching ARP neighbors")).
+						Style(s.Padding(6), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				}
+			})
 		})
-	})
 }
 
 func firstOr(vals ...string) string {

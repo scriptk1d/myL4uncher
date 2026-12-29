@@ -127,6 +127,9 @@ func ParseKeyFile(data []byte) ([]byte, error) {
 				if err != nil {
 					return nil, fmt.Errorf("keepass: invalid XML v2.0 keyfile hex data: %w", err)
 				}
+				if len(decoded) != 32 {
+					return nil, fmt.Errorf("keepass: XML v2.0 keyfile must be 32 bytes, got %d", len(decoded))
+				}
 				if hashAttr := strings.TrimSpace(kf.Key.Data.Hash); hashAttr != "" {
 					sum := sha256.Sum256(decoded)
 					wantHex := strings.ToUpper(hex.EncodeToString(sum[:4]))

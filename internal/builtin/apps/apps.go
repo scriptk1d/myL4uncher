@@ -432,6 +432,8 @@ func (p *Provider) ExecuteInstant(featureCode string, _ string, _ core.Payload, 
 		} else {
 			mygo.Theme.SetSource(mygo.ThemeDark)
 		}
+		uikit.ThemeModeSignal.Set(next)
+		uikit.SyncThemeManager()
 		if p.cfgStore != nil {
 			_ = p.cfgStore.Update(func(c *store.Config) { c.ThemeMode = next })
 		}
@@ -499,7 +501,9 @@ func runFirstCommand(candidates [][]string) error {
 			lastErr = err
 			continue
 		}
-		if err := exec.Command(path, argv[1:]...).Start(); err == nil {
+		cmd := exec.Command(path, argv[1:]...)
+		if err := cmd.Start(); err == nil {
+			go func() { _ = cmd.Wait() }()
 			return nil
 		} else {
 			lastErr = err

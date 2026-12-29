@@ -268,6 +268,8 @@ type cryptoWorkbenchSession struct {
 	magicList        []cryptolab.MagicSuggestion
 	stepSeq          atomic.Uint64
 	baking           bool
+	bakeGen          uint64
+	bakeCancel       context.CancelFunc
 }
 
 func customRecipesFilePath() string {
@@ -694,41 +696,76 @@ func (cw *cryptoWorkbenchSession) runBake() {
 		return
 	}
 
-	res, bakeErr := cryptolab.Bake(context.Background(), inBytes, recipe)
-	traceByIdx := make(map[int]cryptolab.StepTrace, len(res.Traces))
-	for _, tr := range res.Traces {
-		traceByIdx[tr.StepIndex] = tr
-	}
-	for idx, st := range uiSteps {
-		if st.Disabled.Peek() {
-			st.TraceBadge.Set("SKIP")
-			st.TraceErr.Set("")
-			continue
+	applyResult := func(res cryptolab.BakeResult, bakeErr error) {
+		traceByIdx := make(map[int]cryptolab.StepTrace, len(res.Traces))
+		for _, tr := range res.Traces {
+			traceByIdx[tr.StepIndex] = tr
 		}
-		if tr, ok := traceByIdx[idx]; ok {
-			if tr.Err != "" {
-				st.TraceBadge.Set("ERR")
-				st.TraceErr.Set(tr.Err)
+		for idx, st := range uiSteps {
+			if st.Disabled.Peek() {
+				st.TraceBadge.Set("SKIP")
+				st.TraceErr.Set("")
+				continue
+			}
+			if tr, ok := traceByIdx[idx]; ok {
+				if tr.Err != "" {
+					st.TraceBadge.Set("ERR")
+					st.TraceErr.Set(tr.Err)
+				} else {
+					st.TraceBadge.Set(fmt.Sprintf("%dB · %.2fms", tr.OutputLen, float64(tr.DurationMicros)/1000.0))
+					st.TraceErr.Set("")
+				}
 			} else {
-				st.TraceBadge.Set(fmt.Sprintf("%dB · %.2fms", tr.OutputLen, float64(tr.DurationMicros)/1000.0))
+				st.TraceBadge.Set("")
 				st.TraceErr.Set("")
 			}
-		} else {
-			st.TraceBadge.Set("")
-			st.TraceErr.Set("")
 		}
+
+		if bakeErr != nil {
+			cw.bakeErr.Set(bakeErr.Error())
+		} else {
+			cw.bakeErr.Set("")
+		}
+
+		cw.mu.Lock()
+		cw.lastRawOut = res.Output
+		cw.mu.Unlock()
+		cw.populateOutputs(res.Output, res.EntropyBitsPerByte, res.Traces, res.TotalMicros)
 	}
 
-	if bakeErr != nil {
-		cw.bakeErr.Set(bakeErr.Error())
-	} else {
-		cw.bakeErr.Set("")
+	win := mygo.CurrentWindow()
+	if win == nil {
+		res, bakeErr := cryptolab.Bake(context.Background(), inBytes, recipe)
+		applyResult(res, bakeErr)
+		return
 	}
 
 	cw.mu.Lock()
-	cw.lastRawOut = res.Output
+	if cw.bakeCancel != nil {
+		cw.bakeCancel()
+	}
+	cw.bakeGen++
+	myGen := cw.bakeGen
+	bakeCtx, cancel := context.WithCancel(context.Background())
+	cw.bakeCancel = cancel
 	cw.mu.Unlock()
-	cw.populateOutputs(res.Output, res.EntropyBitsPerByte, res.Traces, res.TotalMicros)
+
+	go func() {
+		defer cancel()
+		res, bakeErr := cryptolab.Bake(bakeCtx, inBytes, recipe)
+		if bakeCtx.Err() != nil {
+			return
+		}
+		win.Update(func() {
+			cw.mu.Lock()
+			stale := myGen != cw.bakeGen
+			cw.mu.Unlock()
+			if stale {
+				return
+			}
+			applyResult(res, bakeErr)
+		})
+	}()
 }
 
 func (cw *cryptoWorkbenchSession) populateOutputs(out []byte, entropy float64, traces []cryptolab.StepTrace, totalMicros int64) {
@@ -888,16 +925,30 @@ func (cw *cryptoWorkbenchSession) loadInputFromFile() {
 		if err != nil || len(paths) == 0 {
 			return
 		}
+		info, err := os.Stat(paths[0])
+		if err != nil {
+			if win != nil {
+				win.Update(func() { cw.bakeErr.Set(err.Error()) })
+			}
+			return
+		}
+		if info.Size() > 8*1024*1024 {
+			if win != nil {
+				win.Update(func() {
+					cw.bakeErr.Set(i18n.T("文件超过 8 MiB 交互处理上限，请切换至“文件与多哈希”分页校验大文件", "File exceeds 8 MiB interactive cap; use File & Multi-Hash tab for large files"))
+				})
+			}
+			return
+		}
 		data, err := os.ReadFile(paths[0])
 		if err != nil {
+			if win != nil {
+				win.Update(func() { cw.bakeErr.Set(err.Error()) })
+			}
 			return
 		}
 		if win != nil {
 			win.Update(func() {
-				if len(data) > 8*1024*1024 {
-					cw.bakeErr.Set(i18n.T("文件超过 8 MiB 交互处理上限，请切换至“文件与多哈希”分页校验大文件", "File exceeds 8 MiB interactive cap; use File & Multi-Hash tab for large files"))
-					return
-				}
 				cw.inputFormat.Set("utf8")
 				cw.setRawInputBytes(data)
 				cw.refreshMagicAndBake()
@@ -916,7 +967,12 @@ func (cw *cryptoWorkbenchSession) saveOutputToFile() {
 		if err != nil || outPath == "" {
 			return
 		}
-		_ = store.WriteFileAtomic(outPath, raw)
+		if wErr := store.WriteFileAtomic(outPath, raw); wErr != nil {
+			if win != nil && cw.ctx.Toast != nil {
+				win.Update(func() { cw.ctx.Toast(i18n.T("保存失败: ", "Save failed: ") + wErr.Error()) })
+			}
+			return
+		}
 		if win != nil && cw.ctx.Toast != nil {
 			win.Update(func() { cw.ctx.Toast(i18n.T("已保存至 ", "Saved to ") + outPath) })
 		}

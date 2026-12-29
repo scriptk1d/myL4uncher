@@ -812,7 +812,12 @@ func (is *imageInfoSession) savePNG() {
 		if err != nil || path == "" {
 			return
 		}
-		_ = store.WriteFileAtomic(path, data)
+		if wErr := store.WriteFileAtomic(path, data); wErr != nil {
+			if win != nil && is.ctx.Toast != nil {
+				win.Update(func() { is.ctx.Toast(i18n.T("保存 PNG 失败: ", "Failed to save PNG: ") + wErr.Error()) })
+			}
+			return
+		}
 		if win != nil && is.ctx.Toast != nil {
 			win.Update(func() { is.ctx.Toast(i18n.T("已保存 PNG 至 ", "Saved PNG to ") + path) })
 		}

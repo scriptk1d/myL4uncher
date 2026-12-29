@@ -463,16 +463,20 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 
 	watchChange(sc.posOffsetYPct.Get, func(pct, _ float64) {
 		v := max(5, min(75, int(math.Round(pct))))
+		resetMode := false
 		_ = sc.cfgStore.Update(func(cfg *store.Config) {
 			cfg.PanelOffsetYPct = v
 			if cfg.PanelPositionMode == store.PositionCustom {
 				cfg.PanelPositionMode = store.PositionTopCenter
 				cfg.HasCustomPanelPos = false
-				sc.suppressPosWatch = true
-				sc.posMode.Set(store.PositionTopCenter)
-				sc.suppressPosWatch = false
+				resetMode = true
 			}
 		})
+		if resetMode {
+			sc.suppressPosWatch = true
+			sc.posMode.Set(store.PositionTopCenter)
+			sc.suppressPosWatch = false
+		}
 		if sc.hooks.RepositionPanel != nil {
 			sc.hooks.RepositionPanel()
 		}
@@ -1026,10 +1030,12 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 				p := strings.TrimSpace(sc.bangPrefix.Peek())
 				n := strings.TrimSpace(sc.bangName.Peek())
 				u := strings.TrimSpace(sc.bangURL.Peek())
-				if p == "" || n == "" || !strings.Contains(u, "%s") {
-					c.Toast(i18n.T("请填写前缀、名称以及包含 %s 的 URL", "Provide prefix, name, and URL containing %s"))
+				lowU := strings.ToLower(u)
+				if p == "" || n == "" || !strings.Contains(u, "%s") || (!strings.HasPrefix(lowU, "https://") && !strings.HasPrefix(lowU, "http://")) {
+					c.Toast(i18n.T("请填写前缀、名称以及包含 %s 的 http(s) URL", "Provide prefix, name, and http(s) URL containing %s"))
 					return
 				}
+				var updatedBangs []store.WebBang
 				_ = sc.cfgStore.Update(func(cfg *store.Config) {
 					idx := slices.IndexFunc(cfg.WebBangs, func(b store.WebBang) bool { return strings.EqualFold(b.Prefix, p) })
 					if idx >= 0 {
@@ -1037,8 +1043,9 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 					} else {
 						cfg.WebBangs = append(cfg.WebBangs, store.WebBang{Prefix: p, Name: n, URLTemplate: u})
 					}
-					sc.bangsList.Set(slices.Clone(cfg.WebBangs))
+					updatedBangs = slices.Clone(cfg.WebBangs)
 				})
+				sc.bangsList.Set(updatedBangs)
 				sc.bangPrefix.Set("")
 				sc.bangName.Set("")
 				sc.bangURL.Set("")
@@ -1055,12 +1062,14 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 				ui.Text(bCopy.URLTemplate).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			})
 			uikit.DangerButtonSM(i18n.TFunc("删除", "Remove"), func() {
+				var updatedBangs []store.WebBang
 				_ = sc.cfgStore.Update(func(cfg *store.Config) {
 					cfg.WebBangs = slices.DeleteFunc(cfg.WebBangs, func(x store.WebBang) bool {
 						return x.Prefix == bCopy.Prefix && x.URLTemplate == bCopy.URLTemplate
 					})
-					sc.bangsList.Set(slices.Clone(cfg.WebBangs))
+					updatedBangs = slices.Clone(cfg.WebBangs)
 				})
+				sc.bangsList.Set(updatedBangs)
 			})
 		})
 	})

@@ -360,6 +360,10 @@ func registerAsymmetricOps() {
 }
 
 func ecdsaDigest(c elliptic.Curve, msg []byte) []byte {
+	if c == elliptic.P521() {
+		s := sha512.Sum512(msg)
+		return s[:]
+	}
 	if c == elliptic.P384() {
 		s := sha512.Sum384(msg)
 		return s[:]
@@ -576,9 +580,13 @@ func jwtDecodeAndVerify(token, secretOrKey string) ([]byte, error) {
 	}
 
 	var hdr map[string]any
-	_ = json.Unmarshal(hdrRaw, &hdr)
+	if err := json.Unmarshal(hdrRaw, &hdr); err != nil {
+		return nil, fmt.Errorf("invalid JWT header JSON: %w", err)
+	}
 	var pay map[string]any
-	_ = json.Unmarshal(payRaw, &pay)
+	if err := json.Unmarshal(payRaw, &pay); err != nil {
+		return nil, fmt.Errorf("invalid JWT payload JSON: %w", err)
+	}
 
 	prettyHdr, _ := json.MarshalIndent(hdr, "", "  ")
 	prettyPay, _ := json.MarshalIndent(pay, "", "  ")

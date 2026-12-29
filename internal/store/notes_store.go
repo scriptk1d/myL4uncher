@@ -550,6 +550,13 @@ func (s *NotesStore) scheduleDiskWrite(relSlash string, payload []byte) {
 		defer s.wg.Done()
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
+		s.mu.RLock()
+		exists := slices.IndexFunc(s.notes, func(n NoteItem) bool { return n.RelPath == relSlash }) >= 0
+		curFull, cErr := s.confineOSPathLocked(relSlash)
+		s.mu.RUnlock()
+		if !exists || cErr != nil || curFull != full {
+			return
+		}
 		_ = WriteFileAtomic(full, dataCopy)
 	}()
 }
@@ -557,6 +564,8 @@ func (s *NotesStore) scheduleDiskWrite(relSlash string, payload []byte) {
 // RenameOrMoveNote renames a note and/or moves it into targetFolder ("" for root).
 func (s *NotesStore) RenameOrMoveNote(oldRelPath, targetFolder, newTitle string) (NoteItem, error) {
 	s.Flush()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	normOld := normalizeRelSlash(oldRelPath)
 	var cleanFolder string
 	if strings.TrimSpace(targetFolder) != "" {
@@ -636,6 +645,7 @@ func (s *NotesStore) RenameOrMoveNote(oldRelPath, targetFolder, newTitle string)
 // DeleteNote deletes a note from disk and ensures at least one note remains available.
 func (s *NotesStore) DeleteNote(relPath string) []NoteItem {
 	s.Flush()
+	s.writeMu.Lock()
 	norm := normalizeRelSlash(relPath)
 	s.mu.Lock()
 	if idx := slices.IndexFunc(s.notes, func(n NoteItem) bool { return n.RelPath == norm }); idx >= 0 {
@@ -648,6 +658,7 @@ func (s *NotesStore) DeleteNote(relPath string) []NoteItem {
 		s.notes = slices.Delete(s.notes, idx, idx+1)
 	}
 	s.mu.Unlock()
+	s.writeMu.Unlock()
 	s.ensureAtLeastOneNote()
 	return s.Notes()
 }
@@ -664,6 +675,8 @@ func (s *NotesStore) ensureAtLeastOneNote() {
 // EncryptNote converts a plaintext .md note into an AES-256-GCM encrypted .md.enc note and removes the plaintext file.
 func (s *NotesStore) EncryptNote(relPath, password string) (NoteItem, error) {
 	s.Flush()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if len(password) == 0 {
 		return NoteItem{}, errors.New("encryption password cannot be empty")
 	}
@@ -788,6 +801,8 @@ func (s *NotesStore) UnlockNote(relPath, password string) (NoteItem, error) {
 // LockNote clears the in-memory decrypted plaintext and key for an encrypted note.
 func (s *NotesStore) LockNote(relPath string) (NoteItem, bool) {
 	s.Flush()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	norm := normalizeRelSlash(relPath)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -806,6 +821,8 @@ func (s *NotesStore) LockNote(relPath string) (NoteItem, bool) {
 // DecryptNoteToPlain removes encryption from an unlocked (or password-verified) .md.enc note and writes a native .md file.
 func (s *NotesStore) DecryptNoteToPlain(relPath, password string) (NoteItem, error) {
 	s.Flush()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	norm := normalizeRelSlash(relPath)
 	item, ok := s.GetNote(norm)
 	if !ok {
@@ -1062,8 +1079,13 @@ func (s *NotesStore) confineOSPathLocked(relSlash string) (string, error) {
 		return "", errors.New("empty rootDir")
 	}
 	norm := normalizeRelSlash(relSlash)
-	if norm == "" || strings.Contains(norm, "..") {
+	if norm == "" {
 		return "", errors.New("path escapes notes root")
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", errors.New("path escapes notes root")
+		}
 	}
 	absRoot, err := filepath.Abs(s.rootDir)
 	if err != nil {

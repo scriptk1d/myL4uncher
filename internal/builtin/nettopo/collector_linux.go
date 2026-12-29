@@ -41,6 +41,10 @@ func collectPlatformSnapshot(ctx context.Context, prev *nettopo.HostTopologySnap
 
 func enrichSysfsTrafficCounters(nics []nettopo.NICInfo) {
 	for i := range nics {
+		name := nics[i].Name
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
+			continue
+		}
 		if nics[i].RxBytes == 0 {
 			if raw, err := os.ReadFile(filepath.Join("/sys/class/net", nics[i].Name, "statistics/rx_bytes")); err == nil {
 				if v, pErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); pErr == nil {

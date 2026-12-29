@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 const (
@@ -401,7 +402,7 @@ func openKDBX3(r io.Reader, rh *rawHeader, compKey [32]byte) (*Database, error) 
 	if err != nil {
 		return nil, err
 	}
-	if len(plain) < 32 || !bytes.Equal(plain[:32], rh.streamStartBytes) {
+	if len(plain) < 32 || !hmac.Equal(plain[:32], rh.streamStartBytes) {
 		return nil, errors.New("keepass: invalid credentials (KDBX 3.1 stream start mismatch)")
 	}
 	xmlData, err := readHashedBlockStream(bytes.NewReader(plain[32:]))
@@ -632,9 +633,36 @@ func SaveFile(path string, db *Database, creds Credentials, opts SaveOptions) er
 	if err := Save(&buf, db, creds, opts); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0600); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".kdbx-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

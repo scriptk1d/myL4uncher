@@ -534,7 +534,12 @@ func (ns *notesSession) exportNoteByPath(relPath string) {
 		if err != nil || outPath == "" {
 			return
 		}
-		_ = store.WriteFileAtomic(outPath, []byte(content))
+		if wErr := store.WriteFileAtomic(outPath, []byte(content)); wErr != nil {
+			if win != nil {
+				win.Update(func() { ns.toast(i18n.T("导出失败: ", "Export failed: ") + wErr.Error()) })
+			}
+			return
+		}
 		if win != nil {
 			win.Update(func() { ns.toast(i18n.T("已导出至 ", "Exported to ") + outPath) })
 		}

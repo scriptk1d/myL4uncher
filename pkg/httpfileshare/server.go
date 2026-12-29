@@ -237,6 +237,7 @@ func (s *Server) Start(cfg Config) (string, error) {
 	srv := &http.Server{
 		Handler:           secHandler,
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	s.mu.Lock()
@@ -335,6 +336,7 @@ func (s *Server) Rebind(bindAddr string, allowFallback bool) (string, error) {
 		return &http.Server{
 			Handler:           secHandler,
 			ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 		}
 	}
 
@@ -532,11 +534,34 @@ func (s *Server) recordPINFailure(remoteAddr string) {
 	if ip == "" {
 		return
 	}
+	now := time.Now()
+	cutoff := now.Add(-60 * time.Second)
 	s.pinGuardMu.Lock()
 	if s.pinFails == nil {
 		s.pinFails = make(map[string][]time.Time)
 	}
-	s.pinFails[ip] = append(s.pinFails[ip], time.Now())
+	if len(s.pinFails) >= 1024 {
+		for k, hist := range s.pinFails {
+			kept := hist[:0]
+			for _, ts := range hist {
+				if ts.After(cutoff) {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.pinFails, k)
+			} else {
+				s.pinFails[k] = kept
+			}
+		}
+		if len(s.pinFails) >= 4096 {
+			for k := range s.pinFails {
+				delete(s.pinFails, k)
+				break
+			}
+		}
+	}
+	s.pinFails[ip] = append(s.pinFails[ip], now)
 	s.pinGuardMu.Unlock()
 }
 
@@ -823,7 +848,11 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Directory creation disabled (read-only share)", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Invalid or oversized request body", http.StatusBadRequest)
+		return
+	}
 	rootDir, _ := s.currentRootAndMax()
 	parentRel := r.FormValue("dir")
 	folderName := sanitizeUploadFilename(r.FormValue("name"))
@@ -837,7 +866,16 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newDirAbs := filepath.Join(parentAbs, folderName)
-	if err := os.MkdirAll(newDirAbs, 0o755); err != nil {
+	if fi, lErr := os.Lstat(newDirAbs); lErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			http.Error(w, "Refusing to traverse symlink", http.StatusBadRequest)
+			return
+		}
+		if !fi.IsDir() {
+			http.Error(w, "A file with that name already exists", http.StatusConflict)
+			return
+		}
+	} else if err := os.Mkdir(newDirAbs, 0o755); err != nil {
 		http.Error(w, "Mkdir error: "+err.Error(), http.StatusInternalServerError)
 		return
 	}

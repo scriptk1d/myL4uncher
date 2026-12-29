@@ -119,6 +119,9 @@ func resolveOSSEndpointHostPort(rawEndpoint string) (host, port string, err erro
 	if err != nil || u.Host == "" {
 		return "", "", fmt.Errorf("invalid endpoint %q", rawEndpoint)
 	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "", "", fmt.Errorf("unsupported endpoint scheme %q (expected http or https)", u.Scheme)
+	}
 	h := u.Hostname()
 	p := u.Port()
 	if p == "" {

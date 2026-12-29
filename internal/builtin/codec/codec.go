@@ -1290,7 +1290,10 @@ func computeFileHashes(path string) hashDigests {
 	}
 	defer f.Close()
 	m5, s1, s256, s512 := md5.New(), sha1.New(), sha256.New(), sha512.New()
-	n, _ := io.Copy(io.MultiWriter(m5, s1, s256, s512), f)
+	n, err := io.Copy(io.MultiWriter(m5, s1, s256, s512), f)
+	if err != nil {
+		return hashDigests{Target: "Error: " + err.Error()}
+	}
 	return hashDigests{
 		Target: fmt.Sprintf("File: %s (%d bytes)", filepath.Base(path), n),
 		MD5:    hex.EncodeToString(m5.Sum(nil)),
@@ -1569,11 +1572,20 @@ func generateUUIDv4() string {
 }
 
 func generateAlphabet(n int, alphabet string) string {
-	raw := make([]byte, n)
-	_, _ = rand.Read(raw)
 	out := make([]byte, n)
-	for i, v := range raw {
-		out[i] = alphabet[int(v)%len(alphabet)]
+	maxIdx := len(alphabet)
+	limit := 256 - (256 % maxIdx)
+	var buf [1]byte
+	for i := range out {
+		for {
+			if _, err := rand.Read(buf[:]); err != nil {
+				return ""
+			}
+			if int(buf[0]) < limit {
+				out[i] = alphabet[int(buf[0])%maxIdx]
+				break
+			}
+		}
 	}
 	return string(out)
 }

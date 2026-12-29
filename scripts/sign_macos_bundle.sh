@@ -22,7 +22,7 @@ if [ "$IDENTITY" = "-" ]; then
   for sub in Frameworks Resources PlugIns; do
     if [ -d "$APP_PATH/Contents/$sub" ]; then
       find "$APP_PATH/Contents/$sub" -type f \( -name "*.dylib" -o -name "*.so" \) | while IFS= read -r nested_bin; do
-        codesign --force --sign - "$nested_bin"
+        codesign --force --sign - "$nested_bin" || exit 1
       done
     fi
   done
@@ -38,7 +38,7 @@ else
   for sub in Frameworks Resources PlugIns; do
     if [ -d "$APP_PATH/Contents/$sub" ]; then
       find "$APP_PATH/Contents/$sub" -type f \( -name "*.dylib" -o -name "*.so" \) | while IFS= read -r nested_bin; do
-        codesign --force --sign "$IDENTITY" --options runtime --timestamp "$nested_bin"
+        codesign --force --sign "$IDENTITY" --options runtime --timestamp "$nested_bin" || exit 1
       done
     fi
   done
