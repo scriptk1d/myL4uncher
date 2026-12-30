@@ -1,6 +1,7 @@
 package app
 
 import (
+	"time"
 	"strings"
 	"testing"
 
@@ -64,5 +65,17 @@ func TestWaylandHotkeysSkipFallbackProbingAndPreservePortalSession(t *testing.T)
 	}
 	if gotNote := a.portalNoteSig.Peek(); gotNote != "" {
 		t.Fatalf("expected shortcut note cleared once bound, got %q", gotNote)
+	}
+}
+
+func TestDetectSuspendWallJump(t *testing.T) {
+	if detectSuspendWallJump(15*time.Second, 15*time.Second) {
+		t.Fatal("normal tick must not trigger suspend wake recovery")
+	}
+	if detectSuspendWallJump(25*time.Second, 15*time.Second) {
+		t.Fatal("small 10s NTP drift must not trigger suspend wake recovery")
+	}
+	if !detectSuspendWallJump(5*time.Minute, 15*time.Second) {
+		t.Fatal("5-minute wall jump over 15s monotonic tick must trigger suspend wake recovery")
 	}
 }

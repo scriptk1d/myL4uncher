@@ -171,6 +171,74 @@ func EnsureLinuxPortalIdentity() {
 	if hint := strings.TrimSpace(os.Getenv("BAMF_DESKTOP_FILE_HINT")); hint != "" && !hasValidReverseDNSDesktopID(hint) {
 		_ = os.Unsetenv("BAMF_DESKTOP_FILE_HINT")
 	}
+	normalizeWaylandGTKIMModule()
+}
+
+func isWaylandSessionEnv() bool {
+	if backend := strings.ToLower(strings.TrimSpace(os.Getenv("GDK_BACKEND"))); backend != "" {
+		if strings.HasPrefix(backend, "x11") {
+			return false
+		}
+		if strings.HasPrefix(backend, "wayland") {
+			return true
+		}
+	}
+	return strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != "" ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("XDG_SESSION_TYPE")), "wayland")
+}
+
+func hasGTK4IMModuleInRoots(moduleName string, roots []string) bool {
+	mod := strings.ToLower(strings.TrimSpace(moduleName))
+	if mod == "" {
+		return false
+	}
+	needle := mod
+	if needle == "fcitx" {
+		needle = "fcitx"
+	}
+	for _, root := range roots {
+		matches, _ := filepath.Glob(filepath.Join(root, "*", "immodules", "*.so"))
+		for _, m := range matches {
+			base := strings.ToLower(filepath.Base(m))
+			if strings.Contains(base, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveWaylandGTKIMModule(curModule string, wayland bool, gtk4Roots []string) (next string, change bool) {
+	if !wayland {
+		return curModule, false
+	}
+	mod := strings.ToLower(strings.TrimSpace(curModule))
+	if mod == "" || mod == "wayland" || mod == "simple" || mod == "none" {
+		return curModule, false
+	}
+	// Legacy X11/GTK3 environment variables such as GTK_IM_MODULE=fcitx or ibus
+	// cause GTK4 on Wayland to fall back to gtk-im-context-simple (breaking CJK IME)
+	// when the matching GTK4 immodule shared library is not installed.
+	if mod == "fcitx" || mod == "fcitx5" || mod == "ibus" {
+		if !hasGTK4IMModuleInRoots(mod, gtk4Roots) {
+			return "wayland", true
+		}
+	}
+	return curModule, false
+}
+
+func normalizeWaylandGTKIMModule() {
+	gtk4Roots := []string{
+		"/usr/lib/gtk-4.0",
+		"/usr/lib64/gtk-4.0",
+		"/usr/lib/x86_64-linux-gnu/gtk-4.0",
+		"/usr/lib/aarch64-linux-gnu/gtk-4.0",
+		"/usr/lib/loongarch64-linux-gnu/gtk-4.0",
+		"/usr/local/lib/gtk-4.0",
+	}
+	if next, change := resolveWaylandGTKIMModule(os.Getenv("GTK_IM_MODULE"), isWaylandSessionEnv(), gtk4Roots); change {
+		_ = os.Setenv("GTK_IM_MODULE", next)
+	}
 }
 
 func ensureCanonicalReverseDesktopFile(dataHome, execPath string, sysDirs []string) string {

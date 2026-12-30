@@ -132,3 +132,24 @@ func TestPortalDesktopEntryWithSystemLegacySetsNoDisplayAndOverridesEnv(t *testi
 		t.Fatal("expected valid existing reverse-DNS desktop file env to be preserved")
 	}
 }
+
+func TestResolveWaylandGTKIMModuleFallbackWhenMissing(t *testing.T) {
+	emptyRoot := t.TempDir()
+	if next, changed := resolveWaylandGTKIMModule("fcitx", true, []string{emptyRoot}); !changed || next != "wayland" {
+		t.Fatalf("expected fallback to wayland when fcitx GTK4 immodule is missing, got next=%q changed=%v", next, changed)
+	}
+	if next, changed := resolveWaylandGTKIMModule("fcitx", false, []string{emptyRoot}); changed || next != "fcitx" {
+		t.Fatalf("expected no change on X11, got next=%q changed=%v", next, changed)
+	}
+
+	modDir := filepath.Join(emptyRoot, "4.0.0", "immodules")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "libim-fcitx5.so"), []byte("elf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if next, changed := resolveWaylandGTKIMModule("fcitx", true, []string{emptyRoot}); changed || next != "fcitx" {
+		t.Fatalf("expected fcitx preserved when GTK4 immodule exists, got next=%q changed=%v", next, changed)
+	}
+}

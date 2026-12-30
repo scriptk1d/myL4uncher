@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.4.7" date="2026-12-30">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.4.7</url>
+      <description>
+        <p>Fixed Linux Wayland input method (IME) activation across panel hide/show cycles and added automatic global shortcut session recovery after system suspend, hibernate, and screen unlock.</p>
+      </description>
+    </release>
     <release version="0.4.6" date="2026-12-30">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.4.6</url>
       <description>

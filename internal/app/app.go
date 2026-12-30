@@ -91,6 +91,8 @@ type Application struct {
 
 	hkMu             sync.Mutex
 	hkPausedAtomic   atomic.Bool
+	resumeSeq        atomic.Uint64
+	lastResumeAtNS   atomic.Int64
 	activeMainKey    string
 	activeSuperKey   string
 	activeToolKeys   map[string]string // featureCode -> accelerator
@@ -331,9 +333,22 @@ func (a *Application) Ready() {
 		}
 	})
 	a.panelWin.OnFocus(func() {
-		if a.panelCtrl != nil && a.panelCtrl.ActiveSession.Peek() == nil {
-			a.panelCtrl.FocusInput()
+		if a.panelCtrl == nil {
+			return
 		}
+		a.panelCtrl.FocusInput()
+		// Re-assert input focus once after the OS window activation settles so Wayland
+		// zwp_text_input_v3 / GtkIMContext receives focus_in reliably on every summon.
+		time.AfterFunc(30*time.Millisecond, func() {
+			if a.panelWin == nil || a.panelWin.IsDestroyed() {
+				return
+			}
+			a.panelWin.Update(func() {
+				if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && a.panelWin.IsFocused() && a.panelCtrl != nil {
+					a.panelCtrl.FocusInput()
+				}
+			})
+		})
 	})
 	a.panelWin.OnBlur(func() {
 		nowNS := time.Now().UnixNano()
@@ -490,6 +505,13 @@ func (a *Application) Ready() {
 	})
 
 	a.registerInitialHotkeys(cfg)
+	desktop.Power.OnResume(func() {
+		a.schedulePostResumeRecovery("resume")
+	})
+	desktop.Power.OnUnlockScreen(func() {
+		a.schedulePostResumeRecovery("unlock")
+	})
+	a.startSleepWakeWatchdog()
 	a.startClipboardDaemon()
 	a.setupTray()
 	a.appsProv.RefreshAsync()
@@ -511,6 +533,13 @@ func (a *Application) Ready() {
 
 func (a *Application) hideMainPanel() {
 	a.setPreviewActive(false)
+	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelCtrl != nil {
+		a.panelWin.Update(func() {
+			if a.panelCtrl != nil {
+				a.panelCtrl.BlurInput()
+			}
+		})
+	}
 	if a.panelPres != nil {
 		a.panelPres.Hide()
 		return
@@ -1572,6 +1601,95 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		}); err == nil {
 			a.activeToolKeys[cCopy] = acc
 		}
+	}
+}
+
+// detectSuspendWallJump reports whether wall-clock time jumped significantly
+// ahead of monotonic elapsed time, indicating a system suspend/hibernate wake
+// even when logind PrepareForSleep signals were missed.
+func detectSuspendWallJump(wallDelta, monoDelta time.Duration) bool {
+	return wallDelta-monoDelta > 15*time.Second
+}
+
+func (a *Application) startSleepWakeWatchdog() {
+	go func() {
+		prev := time.Now()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			wallDelta := now.Round(0).Sub(prev.Round(0))
+			monoDelta := now.Sub(prev)
+			prev = now
+			if detectSuspendWallJump(wallDelta, monoDelta) {
+				a.schedulePostResumeRecovery("clock-jump")
+			}
+		}
+	}()
+}
+
+func (a *Application) schedulePostResumeRecovery(reason string) {
+	seq := a.resumeSeq.Add(1)
+	time.AfterFunc(1500*time.Millisecond, func() {
+		if a.resumeSeq.Load() != seq {
+			return
+		}
+		a.recoverAfterSystemResume(reason)
+	})
+}
+
+func (a *Application) recoverAfterSystemResume(reason string) {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	nowNS := time.Now().UnixNano()
+	prevNS := a.lastResumeAtNS.Load()
+	if prevNS > 0 && time.Duration(nowNS-prevNS) < 4*time.Second {
+		return
+	}
+	if !a.lastResumeAtNS.CompareAndSwap(prevNS, nowNS) {
+		return
+	}
+
+	a.hkMu.Lock()
+	if a.hotkeysPaused {
+		a.hkMu.Unlock()
+		return
+	}
+	mainKey := a.activeMainKey
+	superKey := a.activeSuperKey
+	toolKeys := make(map[string]string, len(a.activeToolKeys))
+	for code, acc := range a.activeToolKeys {
+		if acc != "" {
+			toolKeys[code] = acc
+		}
+	}
+	a.hkMu.Unlock()
+
+	if mainKey == "" && superKey == "" && len(toolKeys) == 0 {
+		return
+	}
+
+	log.Printf("myL4uncher refreshing global shortcuts after %s", reason)
+	desktop.GlobalShortcut.UnregisterAll()
+
+	if mainKey != "" {
+		_ = desktop.GlobalShortcut.RegisterWith(mainKey, a.mainShortcutOpts(mainKey), a.onMainHotkeyPressed)
+	}
+	if superKey != "" {
+		_ = desktop.GlobalShortcut.RegisterWith(superKey, a.superShortcutOpts(superKey), a.onSuperHotkeyPressed)
+	}
+	for code, acc := range toolKeys {
+		cCopy := code
+		opts := desktop.GlobalShortcutOptions{
+			ID:          toolShortcutID(cCopy),
+			Description: "Open myL4uncher tool: " + cCopy,
+		}
+		_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+			a.onToolHotkeyPressed(cCopy)
+		})
+	}
+	if a.panelPres != nil && a.hasPanelTopAnchor {
+		a.panelPres.SyncRule(a.panelTopX, a.panelTopY, true)
 	}
 }
 

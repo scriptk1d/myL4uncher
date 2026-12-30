@@ -115,8 +115,15 @@ func (p *PanelController) PrepareSummon(recentPayload core.Payload) {
 		p.UnfoldEmpty.Set(false)
 		p.Attached.Set(recentPayload)
 	}
-	p.FocusInput()
 	p.syncHeight()
+}
+
+// BlurInput clears UI text focus when the floating panel hides so the next summon
+// transitions TextInput Active false->true after OS focus arrives and re-engages IME.
+func (p *PanelController) BlurInput() {
+	if p != nil && p.uiCtx != nil {
+		p.uiCtx.Blur()
+	}
 }
 
 // FocusInput focuses either the active tool's SubInput or the root search TextInput.

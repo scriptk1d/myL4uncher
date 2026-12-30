@@ -4,6 +4,11 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.4.7 -- Wayland IME Focus & Input Method Recovery + Post-Suspend Global Shortcut Re-Binding
+
+- **Fixed Input Method (IME) Activation on Summon & Hide/Show**: Cleared UI text focus when hiding the floating panel (`BlurInput`) and deferred input focus activation until OS window focus arrives (`OnFocus` + 30ms settle re-check), ensuring the input method context cleanly transitions inactive-to-active on every summon for both root search and inline tool inputs; added automatic Wayland `GTK_IM_MODULE=wayland` fallback when legacy `fcitx`/`ibus` variables point to an uninstalled GTK4 IM module.
+- **Automatic Global Shortcut Recovery After System Suspend & Screen Unlock**: Subscribed to OS sleep/resume (`OnResume`) and screen-unlock (`OnUnlockScreen`) events paired with a wall-clock vs. monotonic sleep-jump watchdog, automatically debouncing and re-establishing global shortcut sessions and Wayland panel placement rules after waking from suspend or hibernate.
+
 ## v0.4.6 -- Linux Wayland Reverse-DNS Portal App ID Fix & Clean Shortcut Error Messaging
 
 - **Fixed Linux Wayland `An app id is required` Global Shortcut Registration Error**: Unified Linux desktop identity on the reverse-DNS application ID `io.github.scriptk1d.myl4uncher` (`io.github.scriptk1d.myl4uncher.desktop`) required by `xdg-desktop-portal` (`org.freedesktop.host.portal.Registry.Register`), ensuring `GIO_LAUNCHED_DESKTOP_FILE` resolves to the valid reverse-DNS desktop entry even when launched from a terminal, portable binary, or single-segment system `.desktop` file, while automatically setting `NoDisplay=true` when a matching system `.desktop` entry already exists so desktop menus never show duplicate icons.
