@@ -4,6 +4,11 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.4.6 -- Linux Wayland Reverse-DNS Portal App ID Fix & Clean Shortcut Error Messaging
+
+- **Fixed Linux Wayland `An app id is required` Global Shortcut Registration Error**: Unified Linux desktop identity on the reverse-DNS application ID `io.github.scriptk1d.myl4uncher` (`io.github.scriptk1d.myl4uncher.desktop`) required by `xdg-desktop-portal` (`org.freedesktop.host.portal.Registry.Register`), ensuring `GIO_LAUNCHED_DESKTOP_FILE` resolves to the valid reverse-DNS desktop entry even when launched from a terminal, portable binary, or single-segment system `.desktop` file, while automatically setting `NoDisplay=true` when a matching system `.desktop` entry already exists so desktop menus never show duplicate icons.
+- **User-Friendly Shortcut Registration Error Messages**: Replaced raw internal framework and D-Bus error text in Settings shortcut conflict toasts with clear, actionable localized guidance in Simplified Chinese and English.
+
 ## v0.4.5 -- Full 20-Screen UI Audit & Polish, Illustrated Bilingual Manuals & Standardized Release Artifacts
 
 - **Comprehensive 20-Screen UI Visual Audit & Layout Polish**: Inspected and refined every panel across the launcher, built-in tools, and Settings Center—fixing sidebar navigation alignment, removing duplicate About header badges and internal engineering jargon from OSS Sync copy, improving active tool-chip close button contrast, eliminating Super Panel bottom-row clipping (`406px` exact fit), enabling soft-wrap in Clipboard History previews, tightening Color Converter card spacing and WCAG contrast badges, enabling toolbar wrapping in Quick Notes, adding empty-history expression examples to the Calculator, preventing JSONPath search bar squishing, and seeding editable sample diffs in Text Diff.

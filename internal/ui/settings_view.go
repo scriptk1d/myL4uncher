@@ -860,7 +860,7 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 			func(accel string) {
 				if sc.hooks.RebindMainHotkey != nil {
 					if err := sc.hooks.RebindMainHotkey(accel); err != nil {
-						c.Toast(i18n.T("快捷键占用或无效: ", "Shortcut error: ") + err.Error())
+						c.Toast(formatShortcutError(err))
 						return
 					}
 				}
@@ -876,7 +876,7 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 			func(accel string) {
 				if sc.hooks.RebindSuperHotkey != nil {
 					if err := sc.hooks.RebindSuperHotkey(accel); err != nil {
-						c.Toast(i18n.T("快捷键占用或无效: ", "Shortcut error: ") + err.Error())
+						c.Toast(formatShortcutError(err))
 						return
 					}
 				}
@@ -900,7 +900,7 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 				func(accel string) {
 					if sc.hooks.RebindToolHotkey != nil {
 						if err := sc.hooks.RebindToolHotkey(targetCopy.Code, accel); err != nil {
-							c.Toast(i18n.T("快捷键冲突: ", "Shortcut error: ") + err.Error())
+							c.Toast(formatShortcutError(err))
 							return
 						}
 					}
@@ -916,6 +916,40 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 			)
 		}
 	}, s.Gap(10))
+}
+
+func formatShortcutError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "notallowed") || strings.Contains(msg, "app id is required") || strings.Contains(msg, "desktop entry"):
+		return i18n.T(
+			"当前桌面环境拒绝注册全局快捷键，请重启应用或在系统「快捷键」设置中为 myL4uncher 授权。",
+			"The desktop environment refused global shortcut registration. Restart the app or authorize myL4uncher in System Shortcuts.",
+		)
+	case strings.Contains(msg, "unsupported") || strings.Contains(msg, "globalshortcuts"):
+		return i18n.T(
+			"当前桌面会话不支持全局快捷键注册，请在系统设置中绑定命令行唤醒。",
+			"This desktop session does not support global shortcut registration. Bind a command shortcut in System Settings instead.",
+		)
+	default:
+		clean := strings.TrimSpace(err.Error())
+		for _, prefix := range []string{"mygo: global shortcuts:", "mygo:"} {
+			if strings.HasPrefix(strings.ToLower(clean), prefix) {
+				clean = strings.TrimSpace(clean[len(prefix):])
+			}
+		}
+		if idx := strings.Index(clean, "GDBus.Error:"); idx >= 0 {
+			clean = strings.TrimSpace(clean[:idx])
+			clean = strings.TrimRight(clean, ":")
+		}
+		if clean == "" {
+			return i18n.T("快捷键已被占用或无效，请换一个组合键。", "Shortcut is unavailable or invalid. Please try another key combination.")
+		}
+		return i18n.T("快捷键占用或无效：", "Shortcut unavailable or invalid: ") + clean
+	}
 }
 
 func (sc *SettingsController) renderRecorderRow(labelZH, labelEN string, sig *ui.Signal[ui.KeyShortcut], defaultAccel string, onCommit func(accel string)) {

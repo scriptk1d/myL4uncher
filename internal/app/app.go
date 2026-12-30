@@ -1303,7 +1303,7 @@ func (a *Application) OpenSettings() {
 // --- Global Shortcut Management ---
 
 const (
-	linuxAppDesktopSlug = "myl4uncher"
+	linuxAppDesktopSlug = "io.github.scriptk1d.myl4uncher"
 	mainShortcutID      = "toggle-main-panel"
 	superShortcutID     = "toggle-super-panel"
 )

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -89,12 +90,20 @@ func isStaleMixedCaseEntry(name, canonicalBase string) bool {
 	return strings.EqualFold(name, canonicalBase)
 }
 
-func systemDesktopMatchesExecutable(cleanExec, quotedExec string) bool {
-	if cleanExec == "" {
+func isLegacyUserDesktopEntry(name string) bool {
+	if name == "" || name == linuxAppReverseID+".desktop" {
 		return false
 	}
-	for _, sysDir := range []string{"/usr/share/applications", "/usr/local/share/applications"} {
-		raw, err := os.ReadFile(filepath.Join(sysDir, linuxAppSlug+".desktop"))
+	return strings.EqualFold(name, linuxAppSlug+".desktop") || strings.EqualFold(name, linuxAppReverseID+".desktop")
+}
+
+func systemDesktopMatchesExecutableInDirs(sysDirs []string, desktopFile, cleanExec, quotedExec string) string {
+	if cleanExec == "" || desktopFile == "" {
+		return ""
+	}
+	for _, sysDir := range sysDirs {
+		cand := filepath.Join(sysDir, desktopFile)
+		raw, err := os.ReadFile(cand)
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -105,17 +114,157 @@ func systemDesktopMatchesExecutable(cleanExec, quotedExec string) bool {
 			}
 			val := strings.TrimSpace(strings.TrimPrefix(line, "Exec="))
 			if val == cleanExec || val == quotedExec || strings.HasPrefix(val, cleanExec+" ") || strings.HasPrefix(val, quotedExec+" ") {
-				return true
+				return cand
 			}
 		}
+	}
+	return ""
+}
+
+func hasValidReverseDNSDesktopID(desktopPath string) bool {
+	desktopPath = strings.TrimSpace(desktopPath)
+	if desktopPath == "" {
+		return false
+	}
+	base := filepath.Base(desktopPath)
+	if !strings.HasSuffix(base, ".desktop") {
+		return false
+	}
+	id := strings.TrimSuffix(base, ".desktop")
+	return strings.Contains(id, ".") && id == linuxAppReverseID
+}
+
+func shouldOverridePortalDesktopEnv(curEnv string) bool {
+	curEnv = strings.TrimSpace(curEnv)
+	if curEnv == "" {
+		return true
+	}
+	if !hasValidReverseDNSDesktopID(curEnv) {
+		return true
+	}
+	if _, err := os.Stat(curEnv); err != nil {
+		return true
 	}
 	return false
 }
 
-// SeedXDGIconAndDesktopEntry idempotently installs canonical myl4uncher icons across all
+// EnsureLinuxPortalIdentity ensures GIO_LAUNCHED_DESKTOP_FILE points to the
+// canonical reverse-DNS desktop entry (io.github.scriptk1d.myl4uncher.desktop)
+// required by xdg-desktop-portal Registry.Register on Linux Wayland.
+func EnsureLinuxPortalIdentity() {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+		exe = resolved
+	}
+	if strings.HasSuffix(filepath.Base(exe), ".test") {
+		return
+	}
+	dataHome := resolveXDGDataHome()
+	desktopPath := ensureCanonicalReverseDesktopFile(dataHome, exe, []string{"/usr/share/applications", "/usr/local/share/applications"})
+	if desktopPath != "" && shouldOverridePortalDesktopEnv(os.Getenv("GIO_LAUNCHED_DESKTOP_FILE")) {
+		_ = os.Setenv("GIO_LAUNCHED_DESKTOP_FILE", desktopPath)
+		_ = os.Setenv("GIO_LAUNCHED_DESKTOP_FILE_PID", strconv.Itoa(os.Getpid()))
+	}
+	if hint := strings.TrimSpace(os.Getenv("BAMF_DESKTOP_FILE_HINT")); hint != "" && !hasValidReverseDNSDesktopID(hint) {
+		_ = os.Unsetenv("BAMF_DESKTOP_FILE_HINT")
+	}
+}
+
+func ensureCanonicalReverseDesktopFile(dataHome, execPath string, sysDirs []string) string {
+	cleanExec := sanitizeDesktopSingleLine(strings.TrimSpace(execPath))
+	baseName := linuxAppSlug
+	quotedExec := linuxAppSlug
+	if cleanExec != "" {
+		if b := sanitizeDesktopSingleLine(filepath.Base(cleanExec)); b != "" && b != "." && b != "/" {
+			baseName = b
+		}
+		quotedExec = quoteDesktopExecPath(cleanExec)
+	}
+	if strings.HasSuffix(baseName, ".test") {
+		return ""
+	}
+
+	canonicalFilename := linuxAppReverseID + ".desktop"
+	appsDir := ""
+	if strings.TrimSpace(dataHome) != "" {
+		appsDir = filepath.Join(strings.TrimSpace(dataHome), "applications")
+	}
+	appsChanged := false
+	if appsDir != "" {
+		if entries, rErr := os.ReadDir(appsDir); rErr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				if isLegacyUserDesktopEntry(ent.Name()) {
+					if os.Remove(filepath.Join(appsDir, ent.Name())) == nil {
+						appsChanged = true
+					}
+				}
+			}
+		}
+	}
+
+	// If a system-installed reverse-DNS desktop entry already points to this executable,
+	// reuse it directly and remove any redundant user copy.
+	if sysReverse := systemDesktopMatchesExecutableInDirs(sysDirs, canonicalFilename, cleanExec, quotedExec); sysReverse != "" {
+		if appsDir != "" {
+			if os.Remove(filepath.Join(appsDir, canonicalFilename)) == nil {
+				appsChanged = true
+			}
+			if appsChanged {
+				now := time.Now()
+				_ = os.Chtimes(appsDir, now, now)
+			}
+		}
+		return sysReverse
+	}
+
+	if appsDir == "" {
+		return ""
+	}
+
+	// If a system package installed a single-segment myl4uncher.desktop entry for the
+	// same executable, mark the user-local reverse-DNS portal entry NoDisplay=true so
+	// desktop application menus do not show duplicate launcher icons.
+	hasSystemLegacy := systemDesktopMatchesExecutableInDirs(sysDirs, linuxAppSlug+".desktop", cleanExec, quotedExec) != ""
+
+	lines := []string{
+		"[Desktop Entry]",
+		"Type=Application",
+		"Version=1.0",
+		"Name=myL4uncher",
+		"GenericName=Productivity Launcher & Developer Workbench",
+		"Comment=Desktop Launcher, Calculator, Clipboard History, Password Vault, Notes, and LAN File Sharing",
+		"Exec=" + quotedExec,
+		"Icon=" + linuxAppReverseID,
+		"Terminal=false",
+		"Categories=Utility;Development;System;Network;",
+		"StartupWMClass=" + linuxAppReverseID,
+	}
+	if hasSystemLegacy {
+		lines = append(lines, "NoDisplay=true")
+	}
+	lines = append(lines, "")
+
+	canonicalDesktopPath := filepath.Join(appsDir, canonicalFilename)
+	if changed, _ := writeFileIfChanged(canonicalDesktopPath, []byte(strings.Join(lines, "\n")), 0o644); changed {
+		appsChanged = true
+	}
+	if appsChanged {
+		now := time.Now()
+		_ = os.Chtimes(appsDir, now, now)
+	}
+	return canonicalDesktopPath
+}
+
+// SeedXDGIconAndDesktopEntry idempotently installs canonical myL4uncher icons across all
 // standard hicolor sizes, refreshes the top-level hicolor theme timestamp so desktop icon
-// caches invalidate stale artwork, cleans up legacy mixed-case .desktop duplicates, and
-// ensures a single canonical myl4uncher.desktop entry.
+// caches invalidate stale artwork, cleans up legacy single-segment and mixed-case .desktop
+// duplicates, and ensures a single canonical io.github.scriptk1d.myl4uncher.desktop entry.
 func SeedXDGIconAndDesktopEntry(dataHome, execPath string) (iconsRoot string, err error) {
 	dataHome = strings.TrimSpace(dataHome)
 	if dataHome == "" {
@@ -188,62 +337,7 @@ func SeedXDGIconAndDesktopEntry(dataHome, execPath string) (iconsRoot string, er
 		_ = os.Chtimes(hicolorDir, now, now)
 	}
 
-	cleanExec := sanitizeDesktopSingleLine(strings.TrimSpace(execPath))
-	baseName := linuxAppSlug
-	quotedExec := linuxAppSlug
-	if cleanExec != "" {
-		if b := sanitizeDesktopSingleLine(filepath.Base(cleanExec)); b != "" && b != "." && b != "/" {
-			baseName = b
-		}
-		quotedExec = quoteDesktopExecPath(cleanExec)
-	}
-
-	if !strings.HasSuffix(baseName, ".test") {
-		appsDir := filepath.Join(dataHome, "applications")
-		appsChanged := false
-		if entries, rErr := os.ReadDir(appsDir); rErr == nil {
-			canonicalDesktop := linuxAppSlug + ".desktop"
-			for _, ent := range entries {
-				if ent.IsDir() {
-					continue
-				}
-				if isStaleMixedCaseEntry(ent.Name(), canonicalDesktop) {
-					if os.Remove(filepath.Join(appsDir, ent.Name())) == nil {
-						appsChanged = true
-					}
-				}
-			}
-		}
-
-		canonicalDesktopPath := filepath.Join(appsDir, linuxAppSlug+".desktop")
-		if systemDesktopMatchesExecutable(cleanExec, quotedExec) {
-			if os.Remove(canonicalDesktopPath) == nil {
-				appsChanged = true
-			}
-		} else {
-			desktopBody := strings.Join([]string{
-				"[Desktop Entry]",
-				"Type=Application",
-				"Version=1.0",
-				"Name=myL4uncher",
-				"GenericName=Productivity Launcher & Developer Workbench",
-				"Comment=Desktop Launcher, Calculator, Clipboard History, Password Vault, Notes, and LAN File Sharing",
-				"Exec=" + quotedExec,
-				"Icon=" + linuxAppSlug,
-				"Terminal=false",
-				"Categories=Utility;Development;System;Network;",
-				"StartupWMClass=" + linuxAppSlug,
-				"",
-			}, "\n")
-			if changed, _ := writeFileIfChanged(canonicalDesktopPath, []byte(desktopBody), 0o644); changed {
-				appsChanged = true
-			}
-		}
-		if appsChanged {
-			now := time.Now()
-			_ = os.Chtimes(appsDir, now, now)
-		}
-	}
+	_ = ensureCanonicalReverseDesktopFile(dataHome, execPath, []string{"/usr/share/applications", "/usr/local/share/applications"})
 	return iconsRoot, nil
 }
 
@@ -260,9 +354,9 @@ func bootstrapPlatformAppIcon() {
 			resolvedRoot = root2
 		}
 	}
-	desktop.RegisterLinuxIconTheme(resolvedRoot, linuxAppSlug)
+	desktop.RegisterLinuxIconTheme(resolvedRoot, linuxAppReverseID)
 }
 
 func applyPlatformWindowIcon(win *desktop.Window) {
-	desktop.SetWindowIconName(win, linuxAppSlug)
+	desktop.SetWindowIconName(win, linuxAppReverseID)
 }

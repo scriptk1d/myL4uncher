@@ -5,17 +5,19 @@ import (
 	"os"
 
 	"github.com/scriptk1d/myL4uncher/internal/app"
+	"github.com/scriptk1d/myL4uncher/internal/appicon"
 	"github.com/scriptk1d/nothing/desktop"
 )
 
 func main() {
 	desktop.PrepareLinuxRuntime(desktop.LinuxDesktopEntryOptions{
-		Slug:        "myl4uncher",
+		Slug:        "io.github.scriptk1d.myl4uncher",
 		Name:        "myL4uncher",
 		GenericName: "Productivity Launcher & Developer Workbench",
 		Comment:     "Desktop Launcher, Calculator, Clipboard History, Password Vault, Notes, and LAN File Sharing",
 		Categories:  "Utility;Development;System;Network;",
 	})
+	appicon.EnsureLinuxPortalIdentity()
 
 	desktop.App.SetName("myL4uncher")
 	_ = desktop.ApplyTransparentCanvasGTKCSS()
