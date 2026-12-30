@@ -78,7 +78,7 @@ jobs:
           done
 
   build-linux:
-    name: Package Linux (${{ matrix.arch }} - deb / rpm / tar.gz)
+    name: Package Linux (${{ matrix.arch }} - deb / rpm / tar.gz / PKGBUILD)
     needs: prepare
     runs-on: ubuntu-latest
     strategy:
@@ -98,6 +98,7 @@ jobs:
       - name: Build Linux packages via MyGo packager (linux/${{ matrix.arch }})
         env:
           CGO_ENABLED: "0"
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
@@ -107,11 +108,40 @@ jobs:
             -version "${PREP_VERSION}" \
             -o dist
 
+          OUT_DIR="dist/linux-${MATRIX_ARCH}"
+          BASE="myl4uncher-${PREP_TAG}-linux-${MATRIX_ARCH}"
           mkdir -p release-assets
-          cp "dist/linux-${MATRIX_ARCH}"/*.deb release-assets/
-          cp "dist/linux-${MATRIX_ARCH}"/*.rpm release-assets/
-          cp "dist/linux-${MATRIX_ARCH}"/*.tar.gz release-assets/
-          cp "dist/linux-${MATRIX_ARCH}/PKGBUILD" "release-assets/PKGBUILD-linux-${MATRIX_ARCH}"
+
+          deb_src="$(find "$OUT_DIR" -maxdepth 1 -name '*.deb' | head -n1)"
+          [ -n "$deb_src" ] && cp "$deb_src" "release-assets/${BASE}.deb"
+
+          rpm_src="$(find "$OUT_DIR" -maxdepth 1 -name '*.rpm' | head -n1)"
+          [ -n "$rpm_src" ] && cp "$rpm_src" "release-assets/${BASE}.rpm"
+
+          tgz_src="$(find "$OUT_DIR" -maxdepth 1 -name '*.tar.gz' | head -n1)"
+          if [ -n "$tgz_src" ]; then
+            STAGE="linux-tar-stage/${BASE}"
+            mkdir -p "$STAGE"
+            tar -xzf "$tgz_src" -C "$STAGE"
+            # Collapse a redundant single nested directory if the packager already wrapped it.
+            TOP_COUNT="$(find "$STAGE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+            if [ "$TOP_COUNT" = "1" ]; then
+              ONLY="$(find "$STAGE" -mindepth 1 -maxdepth 1)"
+              if [ -d "$ONLY" ] && [ "$(basename "$ONLY")" != "$BASE" ]; then
+                mv "$ONLY" "linux-tar-stage/${BASE}.nested"
+                rm -rf "$STAGE"
+                mv "linux-tar-stage/${BASE}.nested" "$STAGE"
+              fi
+            fi
+            [ -f "$STAGE/LICENSE" ] || cp LICENSE "$STAGE/"
+            [ -f "$STAGE/README.md" ] || cp README.md "$STAGE/"
+            tar -C linux-tar-stage -czf "release-assets/${BASE}.tar.gz" "$BASE"
+          fi
+
+          if [ -f "${OUT_DIR}/PKGBUILD" ]; then
+            cp "${OUT_DIR}/PKGBUILD" "release-assets/${BASE}-PKGBUILD"
+          fi
+
           ls -lh release-assets/
 
       - name: Upload Linux release assets
@@ -122,7 +152,7 @@ jobs:
           if-no-files-found: error
 
   build-flatpak:
-    name: Package Linux Flatpak Bundle (x86_64)
+    name: Package Linux Flatpak Bundle (amd64)
     needs: prepare
     runs-on: ubuntu-latest
     steps:
@@ -147,6 +177,7 @@ jobs:
 
       - name: Validate Flatpak metadata and build single-file .flatpak bundle
         env:
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           sed -i "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" internal/app/version.go
@@ -159,19 +190,19 @@ jobs:
             packaging/flatpak/io.github.scriptk1d.myl4uncher.local.yml
           mkdir -p release-assets
           flatpak build-bundle flatpak-repo \
-            "release-assets/myl4uncher-${PREP_VERSION}-linux-x86_64.flatpak" \
+            "release-assets/myl4uncher-${PREP_TAG}-linux-amd64.flatpak" \
             io.github.scriptk1d.myl4uncher
           ls -lh release-assets/
 
       - name: Upload Flatpak release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-flatpak-x86_64
+          name: release-flatpak-amd64
           path: release-assets/*
           if-no-files-found: error
 
   build-standalone-multiarch:
-    name: Standalone Zero-CGO Binaries (7 Targets on Single Warm Runner)
+    name: Portable Zero-CGO Archives (Linux & macOS Cross-Targets)
     needs: prepare
     runs-on: ubuntu-latest
     steps:
@@ -184,50 +215,42 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Cross-compile all 7 standalone portable archives
+      - name: Cross-compile portable archives (linux/amd64, linux/arm64, linux/loong64, macos/arm64, macos/amd64)
         env:
           CGO_ENABLED: "0"
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
           PREP_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           mkdir -p release-assets
+          # Format: "<GOOS> <GOARCH> <OS_SLUG> <VARIANT_SUFFIX>"
           for SPEC in \
-            "linux amd64 '' tar.gz ''" \
-            "linux arm64 '' tar.gz ''" \
-            "linux loong64 '' tar.gz ''" \
-            "windows amd64 .exe zip -H=windowsgui" \
-            "windows arm64 .exe zip -H=windowsgui" \
-            "darwin arm64 '' tar.gz ''" \
-            "darwin amd64 '' tar.gz ''"; do
-            read -r GOOS_T GOARCH_T EXT ARCHIVE EXTRA_LD <<< "$SPEC"
-            EXT="${EXT//\'/}"
-            EXTRA_LD="${EXTRA_LD//\'/}"
-            STAGE="stage/myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}"
+            "linux amd64 linux -portable" \
+            "linux arm64 linux -portable" \
+            "linux loong64 linux ''" \
+            "darwin arm64 macos ''" \
+            "darwin amd64 macos ''"; do
+            read -r GOOS_T GOARCH_T OS_SLUG VARIANT <<< "$SPEC"
+            VARIANT="${VARIANT//\'/}"
+            BASE="myl4uncher-${PREP_TAG}-${OS_SLUG}-${GOARCH_T}"
+            STAGE="stage/${BASE}"
             mkdir -p "$STAGE"
-            echo "=== Building standalone ${GOOS_T}/${GOARCH_T} ==="
+            echo "=== Building ${GOOS_T}/${GOARCH_T} -> ${BASE}${VARIANT}.tar.gz ==="
             LD_FLAGS="-s -w -X github.com/scriptk1d/myL4uncher/internal/app.AppVersion=${PREP_VERSION}"
-            if [ -n "$EXTRA_LD" ]; then
-              LD_FLAGS="${LD_FLAGS} ${EXTRA_LD}"
-            fi
             GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build \
               -trimpath \
               -tags mygo_noinspector \
               -ldflags="${LD_FLAGS}" \
-              -o "${STAGE}/myl4uncher${EXT}" \
+              -o "${STAGE}/myl4uncher" \
               ./cmd/myl4uncher
             cp LICENSE README.md "$STAGE/"
-            if [ "$ARCHIVE" = "zip" ]; then
-              (cd stage && zip -r "../release-assets/myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}-standalone.zip" "myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}")
-            else
-              tar -C stage -czf "release-assets/myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}-standalone.tar.gz" "myl4uncher-${PREP_TAG}-${GOOS_T}-${GOARCH_T}"
-            fi
+            tar -C stage -czf "release-assets/${BASE}${VARIANT}.tar.gz" "${BASE}"
           done
           ls -lh release-assets/
 
-      - name: Upload standalone multi-arch archives
+      - name: Upload portable multi-arch archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-standalone-multiarch
+          name: release-portable-multiarch
           path: release-assets/*
           if-no-files-found: error
 
@@ -249,8 +272,10 @@ jobs:
         shell: pwsh
         env:
           CGO_ENABLED: "0"
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          $tag = $env:PREP_TAG
           $ver = $env:PREP_VERSION
           (Get-Content internal/app/version.go) -replace '^var AppVersion = ".*"', "var AppVersion = `"$ver`"" | Set-Content internal/app/version.go
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
@@ -260,17 +285,21 @@ jobs:
             go run github.com/egoist/mygo/cmd/mygo build -platform "windows/$arch" -version "$ver" -o dist
 
             $outDir = "dist/windows-$arch"
-            Get-ChildItem -Path $outDir -Filter "*setup*.exe" | ForEach-Object {
-              Copy-Item $_.FullName -Destination "release-assets/$($_.Name)"
+            $base = "myl4uncher-$tag-windows-$arch"
+
+            $setupExe = Get-ChildItem -Path $outDir -Filter "*setup*.exe" | Select-Object -First 1
+            if ($null -ne $setupExe) {
+              Copy-Item $setupExe.FullName -Destination "release-assets/$base-setup.exe" -Force
             }
 
-            $stageDir = "portable-stage/myl4uncher-$ver-windows-$arch"
+            $stageDir = "portable-stage/$base"
+            if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
             New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
             Get-ChildItem -Path $outDir | Where-Object { $_.Name -notlike "*setup*.exe" } | ForEach-Object {
               Copy-Item $_.FullName -Destination $stageDir -Recurse -Force
             }
             Copy-Item LICENSE, README.md -Destination $stageDir -Force
-            Compress-Archive -Path "$stageDir/*" -DestinationPath "release-assets/myl4uncher-$ver-windows-$arch-portable.zip" -Force
+            Compress-Archive -Path $stageDir -DestinationPath "release-assets/$base-portable.zip" -Force
           }
           Get-ChildItem release-assets
 
@@ -298,6 +327,7 @@ jobs:
       - name: Build macOS .app bundles & .dmg disk images (arm64 / amd64 / universal)
         env:
           CGO_ENABLED: "0"
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           chmod +x scripts/sign_macos_bundle.sh
@@ -314,15 +344,12 @@ jobs:
               -o dist
 
             OUT_DIR="dist/darwin-${ARCH}"
-            for dmg in "${OUT_DIR}"/*.dmg; do
-              [ -e "$dmg" ] || continue
-              base="$(basename "$dmg")"
-              if [ "$ARCH" = "universal" ] && [[ "$base" != *universal* ]]; then
-                cp "$dmg" "release-assets/myl4uncher-${PREP_VERSION}-macos-universal.dmg"
-              else
-                cp "$dmg" "release-assets/$base"
-              fi
-            done
+            BASE="myl4uncher-${PREP_TAG}-macos-${ARCH}"
+
+            dmg_src="$(find "${OUT_DIR}" -maxdepth 1 -name '*.dmg' | head -n1)"
+            if [ -n "$dmg_src" ]; then
+              cp "$dmg_src" "release-assets/${BASE}.dmg"
+            fi
 
             for app_dir in "${OUT_DIR}"/*.app; do
               [ -d "$app_dir" ] || continue
@@ -337,7 +364,7 @@ jobs:
               fi
               ditto -c -k --sequesterRsrc --keepParent \
                 "$app_dir" \
-                "release-assets/myl4uncher-${PREP_VERSION}-macos-${ARCH}.app.zip"
+                "release-assets/${BASE}.app.zip"
             done
           done
           ls -lh release-assets/
@@ -350,7 +377,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Generate Checksums & Publish GitHub Release
+    name: Validate Naming, Generate Checksums & Publish GitHub Release
     needs: [prepare, build-linux, build-flatpak, build-standalone-multiarch, build-windows, build-macos]
     runs-on: ubuntu-latest
     permissions:
@@ -366,11 +393,29 @@ jobs:
           path: all-release-assets
           merge-multiple: true
 
+      - name: Validate release artifact naming contract
+        working-directory: all-release-assets
+        run: |
+          PATTERN='^[a-z0-9]+-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?-(linux|macos|windows)-(amd64|arm64|universal|386|riscv64|loong64)(-(setup|portable|cli|PKGBUILD))?(\.(deb|rpm|dmg|exe|zip|app\.zip|tar\.gz|tar\.zst|flatpak))?$'
+          FAILED=0
+          for f in *; do
+            [ -f "$f" ] || continue
+            [ "$f" = "SHA256SUMS.txt" ] && continue
+            if ! echo "$f" | grep -Eq "$PATTERN"; then
+              echo "INVALID ASSET NAME: $f" >&2
+              FAILED=1
+            fi
+          done
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All staged release filenames conform to RELEASE_NAMING.md"
+
       - name: Generate SHA256SUMS.txt
         working-directory: all-release-assets
         run: |
           ls -lh
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Extract concise version highlights for Release body

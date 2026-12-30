@@ -7,16 +7,16 @@
 Download the latest package for your operating system from **[GitHub Releases](https://github.com/scriptk1d/myL4uncher/releases)**:
 
 - **Windows**:
-  - Run `myL4uncher-*-windows-amd64-setup.exe` (or `arm64`), or extract the portable `.zip` archive and run `myl4uncher.exe`.
+  - Run `myl4uncher-v*-windows-amd64-setup.exe` (or `arm64`), or extract `myl4uncher-v*-windows-amd64-portable.zip` and run `myl4uncher.exe`.
 - **macOS**:
-  - Open `myL4uncher-*-darwin-universal.dmg` and drag **myL4uncher.app** to **Applications**.
+  - Open `myl4uncher-v*-macos-universal.dmg` (or `arm64` / `amd64`) and drag **myL4uncher.app** to **Applications**.
   - On first launch, grant **Accessibility** permission when macOS prompts so global keyboard shortcuts work across all apps.
 - **Linux**:
-  - **Ubuntu / Debian / Mint**: `sudo apt install ./myL4uncher_*_linux_amd64.deb`
-  - **Fedora / RHEL / openSUSE**: `sudo dnf install ./myL4uncher-*.x86_64.rpm`
-  - **Arch Linux**: Run `makepkg -si` with the `PKGBUILD` from the release page
-  - **Flatpak**: `flatpak install --user ./myL4uncher-linux-x86_64.flatpak`
-  - **Portable**: Extract `myl4uncher-linux-amd64.tar.gz` and run `./myl4uncher`
+  - **Ubuntu / Debian / Mint**: `sudo apt install ./myl4uncher-v*-linux-amd64.deb`
+  - **Fedora / RHEL / openSUSE**: `sudo dnf install ./myl4uncher-v*-linux-amd64.rpm`
+  - **Arch Linux**: Download `myl4uncher-v*-linux-amd64-PKGBUILD` (rename to `PKGBUILD`) and run `makepkg -si`
+  - **Flatpak**: `flatpak install --user ./myl4uncher-v*-linux-amd64.flatpak`
+  - **Portable**: Extract `myl4uncher-v*-linux-amd64.tar.gz` and run `./myl4uncher`
 
 ## 2. Position Your Search Bar
 

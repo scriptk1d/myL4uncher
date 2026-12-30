@@ -7,16 +7,16 @@
 前往 **[GitHub Releases](https://github.com/scriptk1d/myL4uncher/releases)** 下载对应系统的安装包：
 
 - **Windows**：
-  - 双击运行 `myL4uncher-*-windows-amd64-setup.exe`（或 `arm64`）安装，也可下载绿色便携版 `.zip` 解压即用。
+  - 双击运行 `myl4uncher-v*-windows-amd64-setup.exe`（或 `arm64`）安装，也可下载 `myl4uncher-v*-windows-amd64-portable.zip` 解压即用。
 - **macOS**：
-  - 打开 `myL4uncher-*-darwin-universal.dmg`，将 **myL4uncher.app** 拖入 **Applications（应用程序）** 文件夹。
+  - 打开 `myl4uncher-v*-macos-universal.dmg`（或 `arm64` / `amd64`），将 **myL4uncher.app** 拖入 **Applications（应用程序）** 文件夹。
   - 首次启动时按系统提示授予**辅助功能（Accessibility）**权限，以便在其他软件前台时也能响应全局呼出快捷键。
 - **Linux**：
-  - **Ubuntu / Debian / Mint**：`sudo apt install ./myL4uncher_*_linux_amd64.deb`
-  - **Fedora / RHEL / openSUSE**：`sudo dnf install ./myL4uncher-*.x86_64.rpm`
-  - **Arch Linux**：下载发布页的 `PKGBUILD` 执行 `makepkg -si`
-  - **Flatpak**：`flatpak install --user ./myL4uncher-linux-x86_64.flatpak`
-  - **绿色便携包**：解压 `myl4uncher-linux-amd64.tar.gz` 后运行 `./myl4uncher`
+  - **Ubuntu / Debian / Mint**：`sudo apt install ./myl4uncher-v*-linux-amd64.deb`
+  - **Fedora / RHEL / openSUSE**：`sudo dnf install ./myl4uncher-v*-linux-amd64.rpm`
+  - **Arch Linux**：下载 `myl4uncher-v*-linux-amd64-PKGBUILD`（重命名为 `PKGBUILD`）后执行 `makepkg -si`
+  - **Flatpak**：`flatpak install --user ./myl4uncher-v*-linux-amd64.flatpak`
+  - **绿色便携包**：解压 `myl4uncher-v*-linux-amd64.tar.gz` 后运行 `./myl4uncher`
 
 ## 2. 调整搜索框的显示位置
 
