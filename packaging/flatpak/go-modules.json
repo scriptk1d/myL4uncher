@@ -281,23 +281,23 @@
   },
   {
     "type": "inline",
-    "contents": "{\"Version\":\"v0.8.1\",\"Time\":\"2026-12-30T02:29:02Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/scriptk1d/nothing\",\"Hash\":\"91fafa5e64e12d2f13bdf44658c33993e9f45820\",\"Ref\":\"refs/tags/v0.8.1\"}}",
+    "contents": "{\"Version\":\"v0.8.2\",\"Time\":\"2026-12-30T12:27:27Z\",\"Origin\":{\"VCS\":\"git\",\"URL\":\"https://github.com/scriptk1d/nothing\",\"Hash\":\"17aa44e4c432c4f1c49c7295acf7cc107ac78a43\",\"Ref\":\"refs/tags/v0.8.2\"}}",
     "dest": "go-mod-cache/cache/download/github.com/scriptk1d/nothing/@v",
-    "dest-filename": "v0.8.1.info"
+    "dest-filename": "v0.8.2.info"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.8.1.mod",
+    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.8.2.mod",
     "sha256": "01ac286738d00165d38b03d66d518e950baf4c6b2dd90ed04f92d5ea13ccd368",
     "dest": "go-mod-cache/cache/download/github.com/scriptk1d/nothing/@v",
-    "dest-filename": "v0.8.1.mod"
+    "dest-filename": "v0.8.2.mod"
   },
   {
     "type": "file",
-    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.8.1.zip",
-    "sha256": "2c5ccbdfe50d27ad7952620b2d6883d6a5658e8669d73c00d7dcee8e2391f26d",
+    "url": "https://proxy.golang.org/github.com/scriptk1d/nothing/@v/v0.8.2.zip",
+    "sha256": "95190dc52322984dbe429b9d1bf215ee166ca026d86837a88258637e71b59473",
     "dest": "go-mod-cache/cache/download/github.com/scriptk1d/nothing/@v",
-    "dest-filename": "v0.8.1.zip"
+    "dest-filename": "v0.8.2.zip"
   },
   {
     "type": "inline",

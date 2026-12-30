@@ -118,7 +118,6 @@ type SettingsController struct {
 	updDlCancel   context.CancelFunc
 
 	suppressLoginWatch bool
-	suppressPosWatch   bool
 }
 
 var directHotkeyTargets = []struct {
@@ -226,19 +225,51 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 	return sc
 }
 
-// SyncPanelCoords updates the displayed custom X/Y coordinates when the user drags the main panel live,
-// suppressing posMode watcher re-entry so OnMove cannot trigger a RepositionPanel feedback loop.
+// SyncPanelCoords updates the displayed custom X/Y coordinates when the user drags the main panel live.
 func (sc *SettingsController) SyncPanelCoords(mode string, x, y int) {
 	if sc == nil {
 		return
 	}
-	sc.suppressPosWatch = true
 	sc.posMode.Set(mode)
 	sc.customX.Set(x)
 	sc.customY.Set(y)
 	sc.customXInput.Set(strconv.Itoa(x))
 	sc.customYInput.Set(strconv.Itoa(y))
-	sc.suppressPosWatch = false
+}
+
+// selectPositionMode commits an explicit user click on one of the four position strategy chips
+// and immediately previews/repositions the floating search bar without reactive Watch feedback loops.
+func (sc *SettingsController) selectPositionMode(mode string) {
+	var syncX, syncY int
+	needSync := false
+	_ = sc.cfgStore.Update(func(cfg *store.Config) {
+		cfg.PanelPositionMode = mode
+		if mode == store.PositionCustom {
+			cfg.HasCustomPanelPos = true
+			if cfg.PanelCustomX == 0 && cfg.PanelCustomY == 0 {
+				if sc.hooks.DefaultCustomPos != nil {
+					cfg.PanelCustomX, cfg.PanelCustomY = sc.hooks.DefaultCustomPos()
+				} else {
+					cfg.PanelCustomX = 360
+					cfg.PanelCustomY = 180
+				}
+			}
+			syncX, syncY = cfg.PanelCustomX, cfg.PanelCustomY
+			needSync = true
+		} else {
+			cfg.HasCustomPanelPos = false
+		}
+	})
+	sc.posMode.Set(mode)
+	if needSync {
+		sc.customX.Set(syncX)
+		sc.customY.Set(syncY)
+		sc.customXInput.Set(strconv.Itoa(syncX))
+		sc.customYInput.Set(strconv.Itoa(syncY))
+	}
+	if sc.hooks.RepositionPanel != nil {
+		sc.hooks.RepositionPanel()
+	}
 }
 
 // RefreshOpenAtLogin syncs the OS login item state without triggering a redundant SetOpenAtLogin call.
@@ -464,56 +495,19 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UIZoomPct = pct })
 	})
 
-	watchChange(sc.posMode.Get, func(mode, _ string) {
-		if sc.suppressPosWatch {
-			return
-		}
-		var syncX, syncY int
-		needSync := false
-		_ = sc.cfgStore.Update(func(cfg *store.Config) {
-			cfg.PanelPositionMode = mode
-			if mode == store.PositionCustom {
-				cfg.HasCustomPanelPos = true
-				if cfg.PanelCustomX == 0 && cfg.PanelCustomY == 0 {
-					if sc.hooks.DefaultCustomPos != nil {
-						cfg.PanelCustomX, cfg.PanelCustomY = sc.hooks.DefaultCustomPos()
-					} else {
-						cfg.PanelCustomX = 360
-						cfg.PanelCustomY = 180
-					}
-				}
-				syncX, syncY = cfg.PanelCustomX, cfg.PanelCustomY
-				needSync = true
-			} else {
-				cfg.HasCustomPanelPos = false
-			}
-		})
-		if needSync {
-			sc.customX.Set(syncX)
-			sc.customY.Set(syncY)
-			sc.customXInput.Set(strconv.Itoa(syncX))
-			sc.customYInput.Set(strconv.Itoa(syncY))
-		}
-		if sc.hooks.RepositionPanel != nil {
-			sc.hooks.RepositionPanel()
-		}
-	})
-
 	watchChange(sc.posOffsetYPct.Get, func(pct, _ float64) {
 		v := max(1, min(75, int(math.Round(pct))))
-		resetMode := false
+		curCfg := sc.cfgStore.Get()
+		if curCfg.PanelOffsetYPct == v && curCfg.PanelPositionMode == store.PositionTopCenter {
+			return
+		}
 		_ = sc.cfgStore.Update(func(cfg *store.Config) {
 			cfg.PanelOffsetYPct = v
-			if cfg.PanelPositionMode == store.PositionCustom {
-				cfg.PanelPositionMode = store.PositionTopCenter
-				cfg.HasCustomPanelPos = false
-				resetMode = true
-			}
+			cfg.PanelPositionMode = store.PositionTopCenter
+			cfg.HasCustomPanelPos = false
 		})
-		if resetMode {
-			sc.suppressPosWatch = true
+		if sc.posMode.Peek() != store.PositionTopCenter {
 			sc.posMode.Set(store.PositionTopCenter)
-			sc.suppressPosWatch = false
 		}
 		if sc.hooks.RepositionPanel != nil {
 			sc.hooks.RepositionPanel()
@@ -680,10 +674,10 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 				if zh {
 					lblTop, lblCenter, lblCursor, lblCustom = "居中偏上", "屏幕正中", "跟随鼠标位置", "自定义坐标 / 拖拽记忆"
 				}
-				uikit.ChipButton(lblTop, lblTop, cur == store.PositionTopCenter, func() { sc.posMode.Set(store.PositionTopCenter) })
-				uikit.ChipButton(lblCenter, lblCenter, cur == store.PositionCenter, func() { sc.posMode.Set(store.PositionCenter) })
-				uikit.ChipButton(lblCursor, lblCursor, cur == store.PositionCursor, func() { sc.posMode.Set(store.PositionCursor) })
-				uikit.ChipButton(lblCustom, lblCustom, cur == store.PositionCustom, func() { sc.posMode.Set(store.PositionCustom) })
+				uikit.ChipButton(lblTop, lblTop, cur == store.PositionTopCenter, func() { sc.selectPositionMode(store.PositionTopCenter) })
+				uikit.ChipButton(lblCenter, lblCenter, cur == store.PositionCenter, func() { sc.selectPositionMode(store.PositionCenter) })
+				uikit.ChipButton(lblCursor, lblCursor, cur == store.PositionCursor, func() { sc.selectPositionMode(store.PositionCursor) })
+				uikit.ChipButton(lblCustom, lblCustom, cur == store.PositionCustom, func() { sc.selectPositionMode(store.PositionCustom) })
 			})
 		})
 
@@ -743,8 +737,16 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 
 					uikit.PrimaryButtonSM(i18n.TFunc("应用坐标", "Apply X/Y"), applyCustomXY)
 					uikit.SecondaryButtonSM(i18n.TFunc("重置为居中偏上", "Reset to Top Center"), func() {
+						_ = sc.cfgStore.Update(func(cfg *store.Config) {
+							cfg.PanelOffsetYPct = 22
+							cfg.PanelPositionMode = store.PositionTopCenter
+							cfg.HasCustomPanelPos = false
+						})
 						sc.posOffsetYPct.Set(22)
 						sc.posMode.Set(store.PositionTopCenter)
+						if sc.hooks.RepositionPanel != nil {
+							sc.hooks.RepositionPanel()
+						}
 						c.Toast(i18n.T("已重置主搜索框唤起位置", "Reset summon position to Top Center"))
 					})
 				})
@@ -1184,19 +1186,401 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 	})
 }
 
+func friendlyInstallFormatLabel(env updater.RuntimeEnv) string {
+	zh := i18n.IsZH()
+	switch env.Method {
+	case updater.InstallDEB:
+		if zh {
+			return "DEB 软件包"
+		}
+		return "DEB Package"
+	case updater.InstallRPM:
+		if zh {
+			return "RPM 软件包"
+		}
+		return "RPM Package"
+	case updater.InstallFlatpak:
+		if zh {
+			return "Flatpak 应用"
+		}
+		return "Flatpak App"
+	case updater.InstallMacApp:
+		if zh {
+			return "macOS 应用"
+		}
+		return "macOS App"
+	case updater.InstallAppImage:
+		return "AppImage"
+	case updater.InstallWinSetup:
+		if zh {
+			return "Windows 安装版"
+		}
+		return "Windows Installer"
+	default:
+		if zh {
+			return "独立便携版"
+		}
+		return "Portable Build"
+	}
+}
+
 func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
+	curVer := strings.TrimSpace(sc.hooks.CurrentVersion)
+	normVer := "dev"
+	if curVer != "" && !strings.EqualFold(curVer, "dev") {
+		normVer = "v" + updater.NormalizeVersion(curVer)
+	}
+
+	// 1. Software Updates Card (clean two-column Settings layout with header action buttons)
+	uikit.Card(func() {
+		runApply := func(upd updater.DownloadedUpdate, sudoPass string) {
+			sc.updBusy.Set(true)
+			sc.updErr.Set(false)
+			if sudoPass != "" {
+				sc.updStatus.Set(i18n.T("正在授权并安装更新…", "Authorizing and installing update…"))
+			} else if updater.RequiresElevation(upd.Env, upd.Format) {
+				sc.updStatus.Set(i18n.T("正在请求管理员权限以完成安装（如系统弹窗请点击授权）…", "Requesting administrator permission to install update…"))
+			} else {
+				sc.updStatus.Set(i18n.T("安装包校验通过，正在应用更新…", "Checksum verified; installing update…"))
+			}
+			go func() {
+				res, aErr := updater.ApplyUpdate(context.Background(), upd, updater.ApplyOptions{
+					BinaryName:   updater.DefaultBinaryName,
+					SudoPassword: sudoPass,
+				})
+				c.Post(func() {
+					sc.updBusy.Set(false)
+					sc.updSudoPass.Set("")
+					if aErr != nil {
+						if errors.Is(aErr, updater.ErrElevationRequired) {
+							sc.updNeedSudo.Set(true)
+							sc.updErr.Set(true)
+							if sudoPass != "" {
+								sc.updStatus.Set(i18n.T("密码验证未通过或权限不足，请重新输入当前系统登录密码。", "Authentication failed or permission was denied. Please re-enter your password."))
+							} else {
+								sc.updStatus.Set(i18n.T("升级系统目录中的软件包需要管理员授权，请在下方输入系统密码继续。", "Administrator authorization is required to update this installation. Enter your password below."))
+							}
+							return
+						}
+						sc.updNeedSudo.Set(false)
+						sc.updErr.Set(true)
+						sc.updStatus.Set(i18n.T("安装失败：", "Install failed: ") + aErr.Error())
+						return
+					}
+					sc.updNeedSudo.Set(false)
+					sc.updDownloaded.Set(nil)
+					sc.updErr.Set(false)
+					if res.ExternalAsync {
+						sc.updStatus.Set(i18n.T("安装向导已启动，正在退出应用以完成升级…", "Installer started; closing application to finish update…"))
+						if sc.hooks.QuitApp != nil {
+							sc.hooks.QuitApp()
+						}
+						return
+					}
+					if res.RelaunchBin != "" && sc.hooks.QuitApp != nil {
+						if err := updater.SpawnDetachedRelaunchAfterPIDExit(os.Getpid(), res.RelaunchBin, res.RelaunchArgs); err == nil {
+							sc.updStatus.Set(i18n.T("更新已完成，正在自动重启…", "Update complete; restarting automatically…"))
+							sc.hooks.QuitApp()
+							return
+						}
+					}
+					sc.updStatus.Set(i18n.T("更新安装完成，重新启动应用即可生效。", "Update installed; restart the application to apply."))
+				})
+			}()
+		}
+
+		checkUpdates := func() {
+			if sc.updBusy.Peek() {
+				return
+			}
+			ch := updater.NormalizeChannel(sc.updChannel.Peek())
+			sc.updBusy.Set(true)
+			sc.updErr.Set(false)
+			sc.updNeedSudo.Set(false)
+			sc.updDownloaded.Set(nil)
+			sc.updStatus.Set(i18n.T("正在检查最新版本…", "Checking for latest release…"))
+			sc.updDetail.Set("")
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), updater.DefaultTimeout)
+				defer cancel()
+				res := updater.CheckLatest(ctx, curVer, ch)
+				c.Post(func() {
+					sc.updBusy.Set(false)
+					rCopy := res
+					sc.updEnv.Set(res.Env)
+					sc.updResult.Set(&rCopy)
+					if len(res.Candidates) > 0 {
+						sc.updCand.Set(res.Candidates[0])
+					} else {
+						sc.updCand.Set(updater.CandidateAsset{})
+					}
+					switch res.Status {
+					case updater.StatusUpdateAvailable:
+						sc.updErr.Set(false)
+						sc.updStatus.Set(fmt.Sprintf(i18n.T("发现新版本 v%s（检查于 %s）", "New version v%s available (checked %s)"), res.LatestVersion, res.CheckedAt))
+						if len(res.Candidates) > 0 {
+							c0 := res.Candidates[0]
+							sc.updDetail.Set(fmt.Sprintf("%s · %s", c0.Asset.Name, updater.FormatByteSize(c0.Asset.Size)))
+						}
+					case updater.StatusUpToDate:
+						sc.updErr.Set(false)
+						sc.updStatus.Set(fmt.Sprintf(i18n.T("当前已是最新版本 v%s（检查于 %s）", "You are up to date on v%s (checked %s)"), res.LatestVersion, res.CheckedAt))
+					case updater.StatusNoReleaseYet:
+						sc.updErr.Set(false)
+						sc.updStatus.Set(i18n.T("所选通道暂无可用发布版本", "No published release found on this channel"))
+					default:
+						sc.updErr.Set(true)
+						sc.updStatus.Set(i18n.T("检查更新失败：", "Update check failed: ") + res.ErrorMessage)
+					}
+				})
+			}()
+		}
+
+		// Top header row: App badge + Title/Version on left, Release Notes + Check for Updates on right
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill), s.Wrap(true)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(240)).Children(func() {
+				if bmp := appicon.Bitmap64(); bmp != nil {
+					ui.Image(bmp).Style(s.Width(38), s.Height(38), s.Radius(0), s.NoShrink(true))
+				}
+				ui.Column().Style(s.Gap(3), s.Grow(1)).Children(func() {
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Text("myL4uncher").Style(s.FontSize(14.5), s.FontWeight(s.Bold))
+						ui.Box().Style(
+							s.Padding(1, 7),
+							s.Background(s.Palette.SurfaceHover),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							ui.Text(normVer).Style(s.Font("monospace"), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+						})
+						ui.Dynamic(func() {
+							env := sc.updEnv.Get()
+							_ = i18n.LangSignal.Get()
+							ui.Box().Style(
+								s.Padding(1, 7),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border),
+							).Children(func() {
+								ui.Text(friendlyInstallFormatLabel(env)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							})
+						})
+					})
+					ui.Text(i18n.TFunc(
+						"自动检测、校验并安装官方发布版本更新",
+						"Automatically check, verify, and install official software updates",
+					)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				})
+			})
+
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+				uikit.SecondaryButtonSM(i18n.TFunc("发行说明", "Release Notes"), func() {
+					url := updater.DefaultReleasesURL
+					if r := sc.updResult.Peek(); r != nil && r.HTMLURL != "" {
+						url = r.HTMLURL
+					}
+					_ = desktop.Shell.OpenExternal(url)
+				})
+				ui.Dynamic(func() {
+					if sc.updBusy.Get() {
+						uikit.LoadingButtonSM(i18n.T("检查中…", "Working…"))
+						return
+					}
+					uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), checkUpdates)
+				})
+			})
+		})
+
+		ui.Divider()
+
+		// Balanced two-column Update Channel setting row
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill), s.Wrap(true)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
+				ui.Text(i18n.TFunc("更新通道", "Update Channel")).Style(s.FontSize(12.5))
+				ui.Text(i18n.TFunc(
+					"稳定版接收正式发布版本，预览版可提前获取新功能构建",
+					"Stable receives verified releases; Pre-release receives early preview builds",
+				)).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+			})
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+				ui.Dynamic(func() {
+					ch := sc.updChannel.Get()
+					zh := i18n.IsZH()
+					lblStable, lblPre := "Stable", "Pre-release"
+					if zh {
+						lblStable, lblPre = "稳定版", "预览版"
+					}
+					uikit.ChipButton(lblStable, lblStable, ch == string(updater.ChannelStable), func() {
+						sc.updChannel.Set(string(updater.ChannelStable))
+						_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UpdateChannel = string(updater.ChannelStable) })
+					})
+					uikit.ChipButton(lblPre, lblPre, ch == string(updater.ChannelPrerelease), func() {
+						sc.updChannel.Set(string(updater.ChannelPrerelease))
+						_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UpdateChannel = string(updater.ChannelPrerelease) })
+					})
+				})
+			})
+		})
+
+		// Dynamic inset status / download / package selector / elevation box
+		ui.Dynamic(func() {
+			msg := sc.updStatus.Get()
+			det := sc.updDetail.Get()
+			isErr := sc.updErr.Get()
+			res := sc.updResult.Get()
+			busy := sc.updBusy.Get()
+			cand := sc.updCand.Get()
+			needSudo := sc.updNeedSudo.Get()
+			dl := sc.updDownloaded.Get()
+
+			hasUpdateAction := res != nil && res.Status == updater.StatusUpdateAvailable && cand.Asset.DownloadURL != "" && !busy
+			if msg == "" && det == "" && !hasUpdateAction && !needSudo {
+				return
+			}
+
+			borderCol := s.Palette.Border
+			textCol := s.Palette.Text
+			if isErr {
+				borderCol = s.Palette.Danger
+				textCol = s.Palette.Danger
+			} else if res != nil && res.Status == updater.StatusUpdateAvailable {
+				borderCol = s.Palette.Accent
+			}
+
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(10, 12),
+				s.Gap(8),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(borderCol),
+			).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Width(s.Fill), s.Wrap(true)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(2)).Children(func() {
+						if msg != "" {
+							ui.Text(msg).Style(s.FontSize(12), s.TextColor(textCol))
+						}
+						if det != "" {
+							ui.Text(det).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+						}
+					})
+
+					if hasUpdateAction {
+						if dl != nil && dl.Asset.Name == cand.Asset.Name {
+							uikit.PrimaryButtonSM(i18n.T("重试安装 v"+res.LatestVersion, "Retry Install v"+res.LatestVersion), func() {
+								runApply(*dl, "")
+							})
+						} else {
+							uikit.PrimaryButtonSM(i18n.T("立即更新 v"+res.LatestVersion, "Install v"+res.LatestVersion), func() {
+								if res.Env.Method == updater.InstallFlatpak {
+									sc.updErr.Set(true)
+									sc.updStatus.Set(updater.ErrFlatpakManagedUpdate.Error())
+									return
+								}
+								rSnap := *res
+								cSnap := cand
+								sc.updBusy.Set(true)
+								sc.updErr.Set(false)
+								sc.updNeedSudo.Set(false)
+								sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + cSnap.Asset.Name + "…")
+								sc.updDlMu.Lock()
+								if sc.updDlCancel != nil {
+									sc.updDlCancel()
+								}
+								dlCtx, dlCancel := context.WithTimeout(context.Background(), 15*time.Minute)
+								sc.updDlCancel = dlCancel
+								sc.updDlMu.Unlock()
+								go func() {
+									defer dlCancel()
+									upd, err := updater.DownloadAndVerify(dlCtx, rSnap, cSnap, func(p updater.DownloadProgress) {
+										c.Post(func() {
+											if p.Verifying {
+												sc.updStatus.Set(i18n.T("正在校验安装包完整性…", "Verifying package integrity…"))
+											} else {
+												sc.updStatus.Set(fmt.Sprintf(i18n.T("下载进度 %.0f%%（%s / %s）", "Downloading %.0f%% (%s / %s)"), p.Percent, updater.FormatByteSize(p.Downloaded), updater.FormatByteSize(p.Total)))
+											}
+										})
+									})
+									if err != nil {
+										c.Post(func() {
+											sc.updBusy.Set(false)
+											sc.updErr.Set(true)
+											sc.updStatus.Set(i18n.T("下载或校验失败：", "Download or verification failed: ") + err.Error())
+										})
+										return
+									}
+									c.Post(func() {
+										updCopy := upd
+										sc.updDownloaded.Set(&updCopy)
+										runApply(updCopy, "")
+									})
+								}()
+							})
+						}
+					}
+				})
+
+				if res != nil && res.Status == updater.StatusUpdateAvailable && len(res.Candidates) > 1 {
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						ui.Text(i18n.TFunc("安装包格式：", "Package Format:")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+						for _, item := range res.Candidates {
+							candCopy := item
+							lbl := strings.ToUpper(string(candCopy.Format))
+							if candCopy.Recommended {
+								lbl += i18n.T(" (推荐)", " (Recommended)")
+							}
+							active := cand.Asset.Name == candCopy.Asset.Name
+							uikit.ChipButton(lbl, candCopy.Asset.Name, active, func() {
+								sc.updCand.Set(candCopy)
+								sc.updDownloaded.Set(nil)
+								sc.updNeedSudo.Set(false)
+								sc.updDetail.Set(fmt.Sprintf("%s · %s", candCopy.Asset.Name, updater.FormatByteSize(candCopy.Asset.Size)))
+							})
+						}
+					})
+				}
+
+				if needSudo && !busy {
+					submitSudo := func() {
+						curDL := sc.updDownloaded.Peek()
+						pw := sc.updSudoPass.Peek()
+						if curDL == nil || pw == "" {
+							return
+						}
+						runApply(*curDL, pw)
+					}
+					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Text(i18n.TFunc("系统管理员密码：", "Administrator Password:")).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+						uikit.PasswordInput(sc.updSudoPass, input.PasswordOptions{
+							Placeholder: i18n.T("输入当前用户密码以授权升级", "Enter your password to authorize"),
+							Label:       "Administrator password",
+							OnSubmit:    submitSudo,
+							OuterStyle:  []s.Attr{s.Width(220), s.Background(s.Palette.Background)},
+						})
+						uikit.PrimaryButtonSM(i18n.TFunc("授权并安装", "Authorize & Install"), submitSudo)
+						uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
+							sc.updNeedSudo.Set(false)
+							sc.updSudoPass.Set("")
+						})
+					})
+				}
+			})
+		})
+	}, s.Gap(10))
+
+	// 2. Application Index & Local Storage Card
 	uikit.Card(func() {
 		ui.Text(func() string {
-			count := 0
+			cnt := 0
 			if sc.hooks.AppCountSig != nil {
-				count = sc.hooks.AppCountSig.Get()
+				cnt = sc.hooks.AppCountSig.Get()
 			} else if sc.hooks.AppCount != nil {
-				count = sc.hooks.AppCount()
+				cnt = sc.hooks.AppCount()
 			}
 			if i18n.IsZH() {
-				return fmt.Sprintf("本地应用程序索引（当前已索引 %d 款应用）", count)
+				return fmt.Sprintf("桌面应用索引库（当前已索引 %d 个本地应用）", cnt)
 			}
-			return fmt.Sprintf("Application Index (%d applications indexed)", count)
+			return fmt.Sprintf("Application Index (%d applications indexed)", cnt)
 		}).Style(uikit.SectionHeading)
 
 		ui.Text(i18n.TFunc("附加应用扫描目录（每行一个路径，支持 ~/）：", "Extra Application Scan Directories (one path per line):")).
@@ -1204,14 +1588,14 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 		ui.TextArea(sc.extraDirs).
 			Label("Extra application directories").
 			Placeholder("~/Applications\n~/.local/share/applications").
-			Style(s.Height(76), s.Width(s.Fill), uikit.SquareControl)
+			Style(s.Height(72), s.Width(s.Fill), uikit.SquareControl)
 
 		ui.Text(i18n.TFunc("排除扫描的应用名称或路径规则（每行一条，支持子串或通配符 *）：", "Excluded Application Patterns (one per line, substring or * glob):")).
 			Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 		ui.TextArea(sc.excludedApps).
 			Label("Excluded application patterns").
 			Placeholder("uninstall\n*helper*\n/opt/internal/*").
-			Style(s.Height(68), s.Width(s.Fill), uikit.SquareControl)
+			Style(s.Height(64), s.Width(s.Fill), uikit.SquareControl)
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {
 			uikit.PrimaryButtonSM(i18n.TFunc("保存并重建应用索引", "Save & Rebuild Index"), func() {
@@ -1257,322 +1641,36 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 		})
 	}, s.Gap(10))
 
-	curVer := strings.TrimSpace(sc.hooks.CurrentVersion)
-	if curVer == "" {
-		curVer = "dev"
-	}
+	// 3. Keyboard Shortcuts Quick Reference Card
 	uikit.Card(func() {
-		runApply := func(upd updater.DownloadedUpdate, sudoPass string) {
-			sc.updBusy.Set(true)
-			sc.updErr.Set(false)
-			if sudoPass != "" {
-				sc.updStatus.Set(i18n.T("正在使用 sudo 提权安装更新…", "Installing update with sudo…"))
-			} else if updater.RequiresElevation(upd.Env, upd.Format) {
-				sc.updStatus.Set(i18n.T("正在请求管理员权限安装更新（如系统弹窗请授权）…", "Requesting administrator privileges to install update…"))
-			} else {
-				sc.updStatus.Set(i18n.T("校验通过，正在安装更新…", "Verified; applying update…"))
-			}
-			go func() {
-				res, aErr := updater.ApplyUpdate(context.Background(), upd, updater.ApplyOptions{
-					BinaryName:   updater.DefaultBinaryName,
-					SudoPassword: sudoPass,
-				})
-				c.Post(func() {
-					sc.updBusy.Set(false)
-					sc.updSudoPass.Set("")
-					if aErr != nil {
-						if errors.Is(aErr, updater.ErrElevationRequired) {
-							sc.updNeedSudo.Set(true)
-							sc.updErr.Set(true)
-							if sudoPass != "" {
-								sc.updStatus.Set(i18n.T("sudo 认证失败或权限不足，请重新输入密码重试。", "sudo authentication failed or was denied; enter your password to retry."))
-							} else {
-								sc.updStatus.Set(i18n.T("需要管理员权限安装更新（例如写入 /opt/ 或安装 .deb/.rpm）。请输入当前用户 sudo 密码继续。", "Administrator privileges are required to install this update (e.g. /opt/ or .deb/.rpm). Enter your sudo password to continue."))
-							}
-							return
-						}
-						sc.updNeedSudo.Set(false)
-						sc.updErr.Set(true)
-						sc.updStatus.Set(i18n.T("安装失败: ", "Install failed: ") + aErr.Error())
-						return
-					}
-					sc.updNeedSudo.Set(false)
-					sc.updDownloaded.Set(nil)
-					sc.updErr.Set(false)
-					if res.ExternalAsync {
-						sc.updStatus.Set(i18n.T("安装程序已启动，即将退出以完成更新…", "Installer launched; exiting to complete update…"))
-						if sc.hooks.QuitApp != nil {
-							sc.hooks.QuitApp()
-						}
-						return
-					}
-					if res.RelaunchBin != "" && sc.hooks.QuitApp != nil {
-						if err := updater.SpawnDetachedRelaunchAfterPIDExit(os.Getpid(), res.RelaunchBin, res.RelaunchArgs); err == nil {
-							sc.updStatus.Set(i18n.T("更新已安装，正在自动重启…", "Update installed; relaunching…"))
-							sc.hooks.QuitApp()
-							return
-						}
-					}
-					sc.updStatus.Set(i18n.T("更新完成，重启应用后生效。", "Update installed; restart to apply."))
-				})
-			}()
-		}
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Text(i18n.TFunc("在线更新（GitHub Releases）", "Online Updates (GitHub Releases)")).
-				Style(uikit.SectionHeading, s.Grow(1))
-			uikit.StatusBadge("v"+updater.NormalizeVersion(curVer), components.ToneAccent)
-		})
-
-		// Detected installation environment badge row
-		ui.Dynamic(func() {
-			env := sc.updEnv.Get()
-			method := updater.DescribeInstallMethod(env)
-			perm := i18n.T("可写", "writable")
-			if !env.DirWritable || env.Method == updater.InstallDEB || env.Method == updater.InstallRPM {
-				if env.Method != updater.InstallFlatpak {
-					perm = i18n.T("需提权 (sudo/pkexec)", "elevation required")
-				} else {
-					perm = i18n.T("由 Flatpak 托管", "managed by Flatpak")
-				}
-			}
-			dirLabel := env.TargetDir
-			if dirLabel == "" {
-				dirLabel = "-"
-			}
-			ui.Text(fmt.Sprintf("%s/%s · %s · %s · %s", env.GOOS, env.GOARCH, method, dirLabel, perm)).
-				Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-		})
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Text(i18n.TFunc("更新通道：", "Channel:")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			ui.Dynamic(func() {
-				ch := sc.updChannel.Get()
-				uikit.ChipButton(i18n.T("稳定版 (Stable)", "Stable"), "", ch == string(updater.ChannelStable), func() {
-					sc.updChannel.Set(string(updater.ChannelStable))
-					_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UpdateChannel = string(updater.ChannelStable) })
-				})
-				uikit.ChipButton(i18n.T("预览版 (Pre-release)", "Pre-release"), "", ch == string(updater.ChannelPrerelease), func() {
-					sc.updChannel.Set(string(updater.ChannelPrerelease))
-					_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.UpdateChannel = string(updater.ChannelPrerelease) })
-				})
-			})
-		})
-
-		// Candidate package selector when multiple compatible formats exist
-		ui.Dynamic(func() {
-			res := sc.updResult.Get()
-			if res == nil || res.Status != updater.StatusUpdateAvailable || len(res.Candidates) <= 1 {
-				return
-			}
-			curCand := sc.updCand.Get()
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-				ui.Text(i18n.TFunc("安装包格式：", "Package:")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-				for _, cand := range res.Candidates {
-					candCopy := cand
-					lbl := strings.ToUpper(string(candCopy.Format))
-					if candCopy.Recommended {
-						lbl += i18n.T(" (推荐)", " (Rec)")
-					}
-					active := curCand.Asset.Name == candCopy.Asset.Name
-					uikit.ChipButton(lbl, candCopy.Asset.Name, active, func() {
-						sc.updCand.Set(candCopy)
-						sc.updDownloaded.Set(nil)
-						sc.updNeedSudo.Set(false)
-						sc.updDetail.Set(fmt.Sprintf("%s (%s)", candCopy.Asset.Name, updater.FormatByteSize(candCopy.Asset.Size)))
-					})
-				}
-			})
-		})
-
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Dynamic(func() {
-				if sc.updBusy.Get() {
-					uikit.LoadingButtonSM(i18n.T("处理中…", "Working…"))
-					return
-				}
-				uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), func() {
-					if sc.updBusy.Peek() {
-						return
-					}
-					ch := updater.NormalizeChannel(sc.updChannel.Peek())
-					sc.updBusy.Set(true)
-					sc.updErr.Set(false)
-					sc.updNeedSudo.Set(false)
-					sc.updDownloaded.Set(nil)
-					sc.updStatus.Set(i18n.T("正在检查 GitHub Releases…", "Checking GitHub Releases…"))
-					sc.updDetail.Set("")
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), updater.DefaultTimeout)
-						defer cancel()
-						res := updater.CheckLatest(ctx, curVer, ch)
-						c.Post(func() {
-							sc.updBusy.Set(false)
-							rCopy := res
-							sc.updEnv.Set(res.Env)
-							sc.updResult.Set(&rCopy)
-							if len(res.Candidates) > 0 {
-								sc.updCand.Set(res.Candidates[0])
-							} else {
-								sc.updCand.Set(updater.CandidateAsset{})
-							}
-							switch res.Status {
-							case updater.StatusUpdateAvailable:
-								sc.updErr.Set(false)
-								sc.updStatus.Set(fmt.Sprintf(i18n.T("发现新版本 v%s（当前 v%s）· 检查时间 %s", "Update available: v%s (current v%s) · checked %s"), res.LatestVersion, res.CurrentVersion, res.CheckedAt))
-								if len(res.Candidates) > 0 {
-									c0 := res.Candidates[0]
-									sc.updDetail.Set(fmt.Sprintf("%s (%s)", c0.Asset.Name, updater.FormatByteSize(c0.Asset.Size)))
-								}
-							case updater.StatusUpToDate:
-								sc.updErr.Set(false)
-								sc.updStatus.Set(fmt.Sprintf(i18n.T("已是最新版本 v%s · 检查时间 %s", "Up to date (v%s) · checked %s"), res.LatestVersion, res.CheckedAt))
-							case updater.StatusNoReleaseYet:
-								sc.updErr.Set(false)
-								sc.updStatus.Set(i18n.T("当前通道暂无已发布版本", "No published release found on this channel"))
-							default:
-								sc.updErr.Set(true)
-								sc.updStatus.Set(i18n.T("检查更新失败: ", "Update check failed: ") + res.ErrorMessage)
-							}
-						})
-					}()
-				})
-			})
-
-			ui.Dynamic(func() {
-				res := sc.updResult.Get()
-				busy := sc.updBusy.Get()
-				cand := sc.updCand.Get()
-				if res == nil || res.Status != updater.StatusUpdateAvailable || cand.Asset.DownloadURL == "" || busy {
-					return
-				}
-				if dl := sc.updDownloaded.Get(); dl != nil && dl.Asset.Name == cand.Asset.Name {
-					uikit.PrimaryButtonSM(i18n.T("重试安装 v"+res.LatestVersion, "Retry Install v"+res.LatestVersion), func() {
-						runApply(*dl, "")
-					})
-					return
-				}
-				uikit.PrimaryButtonSM(i18n.T("下载并安装 v"+res.LatestVersion, "Download & Install v"+res.LatestVersion), func() {
-					if res.Env.Method == updater.InstallFlatpak {
-						sc.updErr.Set(true)
-						sc.updStatus.Set(updater.ErrFlatpakManagedUpdate.Error())
-						return
-					}
-					rSnap := *res
-					cSnap := cand
-					sc.updBusy.Set(true)
-					sc.updErr.Set(false)
-					sc.updNeedSudo.Set(false)
-					sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + cSnap.Asset.Name + "…")
-					sc.updDlMu.Lock()
-					if sc.updDlCancel != nil {
-						sc.updDlCancel()
-					}
-					dlCtx, dlCancel := context.WithTimeout(context.Background(), 15*time.Minute)
-					sc.updDlCancel = dlCancel
-					sc.updDlMu.Unlock()
-					go func() {
-						defer dlCancel()
-						upd, err := updater.DownloadAndVerify(dlCtx, rSnap, cSnap, func(p updater.DownloadProgress) {
-							c.Post(func() {
-								if p.Verifying {
-									sc.updStatus.Set(i18n.T("正在校验 SHA-256…", "Verifying SHA-256 checksum…"))
-								} else {
-									sc.updStatus.Set(fmt.Sprintf(i18n.T("下载中 %.0f%% (%s / %s)", "Downloading %.0f%% (%s / %s)"), p.Percent, updater.FormatByteSize(p.Downloaded), updater.FormatByteSize(p.Total)))
-								}
-							})
-						})
-						if err != nil {
-							c.Post(func() {
-								sc.updBusy.Set(false)
-								sc.updErr.Set(true)
-								sc.updStatus.Set(i18n.T("下载或校验失败: ", "Download/verify failed: ") + err.Error())
-							})
-							return
-						}
-						c.Post(func() {
-							updCopy := upd
-							sc.updDownloaded.Set(&updCopy)
-							runApply(updCopy, "")
-						})
-					}()
-				})
-			})
-
-			uikit.SecondaryButtonSM(i18n.TFunc("打开发布页", "Open Releases"), func() {
-				url := updater.DefaultReleasesURL
-				if r := sc.updResult.Peek(); r != nil && r.HTMLURL != "" {
-					url = r.HTMLURL
-				}
-				_ = desktop.Shell.OpenExternal(url)
-			})
-		})
-
-		// Inline sudo password elevation prompt (used when pkexec is unavailable/cancelled or /opt/ requires root)
-		ui.Show(func() bool { return sc.updNeedSudo.Get() && !sc.updBusy.Get() }, func() {
-			submitSudo := func() {
-				dl := sc.updDownloaded.Peek()
-				pw := sc.updSudoPass.Peek()
-				if dl == nil || pw == "" {
-					return
-				}
-				runApply(*dl, pw)
-			}
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-				ui.Text(i18n.TFunc("sudo 密码：", "sudo password:")).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
-				uikit.PasswordInput(sc.updSudoPass, input.PasswordOptions{
-					Placeholder: i18n.T("输入密码以提权安装", "Enter password to elevate"),
-					Label:       "sudo password",
-					OnSubmit:    submitSudo,
-					OuterStyle:  []s.Attr{s.Width(220), s.Background(s.Palette.Surface)},
-				})
-				uikit.PrimaryButtonSM(i18n.TFunc("使用 sudo 安装", "Install with sudo"), submitSudo)
-				uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
-					sc.updNeedSudo.Set(false)
-					sc.updSudoPass.Set("")
-				})
-			})
-		})
-
-		ui.Dynamic(func() {
-			msg := sc.updStatus.Get()
-			det := sc.updDetail.Get()
-			isErr := sc.updErr.Get()
-			if msg == "" && det == "" {
-				return
-			}
-			col := s.Palette.TextMuted
-			if isErr {
-				col = s.Palette.Danger
-			}
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				if msg != "" {
-					ui.Text(msg).Style(s.FontSize(11.5), s.TextColor(col))
-				}
-				if det != "" {
-					ui.Text(det).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-				}
-			})
-		})
-	}, s.Gap(8))
-
-	uikit.Card(func() {
-		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(12), s.Align(s.Center)).Children(func() {
-			if bmp := appicon.Bitmap64(); bmp != nil {
-				ui.Image(bmp).Style(s.Width(40), s.Height(40), s.Radius(0))
-			}
-			uikit.SectionHeader(nil, "myL4uncher", i18n.T("桌面快速启动器与效率工具箱", "Desktop Launcher & Productivity Suite"), nil)
-		})
-		ui.Text(i18n.TFunc(
-			"集应用快速启动、智能计算、剪贴板管理、加解密与编码、KeePass 密码库、便签笔记、局域网文件共享与网络诊断于一体的桌面效率工具。",
-			"All-in-one desktop launcher and productivity toolkit for apps, calculations, clipboard history, encoding & encryption, KeePass vaults, notes, LAN file sharing, and network diagnostics.",
-		)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-		ui.Divider()
 		ui.Text(i18n.TFunc("快捷操作速查：", "Keyboard Shortcuts Cheat Sheet:")).Style(uikit.SectionHeading)
-		ui.Text(i18n.TFunc("• Alt + Space：唤起主搜索框；已打开时再次按下立即关闭", "• Alt + Space: Summon search bar; press again while open to dismiss")).Style(s.FontSize(12))
-		ui.Text(i18n.TFunc("• 按住搜索框左侧闪电图标拖动：自由调整唤起显示位置并自动记忆", "• Drag lightning bolt icon: Freely move and remember summon position")).Style(s.FontSize(12))
-		ui.Text(i18n.TFunc("• ↓ (空输入时)：展开常用与最近使用的内建工具列表", "• Down Arrow (when empty): Unfold pinned and recent tools")).Style(s.FontSize(12))
-		ui.Text(i18n.TFunc("• Cmd/Ctrl + K：打开快捷动作面板与主题切换", "• Cmd/Ctrl + K: Open quick actions & theme switcher")).Style(s.FontSize(12))
-		ui.Text(i18n.TFunc("• Cmd/Ctrl + D：将当前内联工具分离为独立可缩放/置顶窗口", "• Cmd/Ctrl + D: Detach active inline tool into an independent resizable window")).Style(s.FontSize(12))
+		shortcuts := []struct {
+			keyZH, keyEN string
+			descZH       string
+			descEN       string
+		}{
+			{"Alt + Space", "Alt + Space", "唤起主搜索框；已打开时再次按下立即收起", "Summon main search bar; press again while open to dismiss"},
+			{"Alt + Shift + C", "Alt + Shift + C", "在鼠标指针旁弹出超级面板，智能匹配当前剪贴板内容", "Open Super Panel at cursor with smart clipboard actions"},
+			{"↓ 方向键", "Down Arrow", "搜索框为空时展开已固定与常用工具列表", "Unfold pinned and frequently used built-in tools when empty"},
+			{"Cmd/Ctrl + K", "Cmd/Ctrl + K", "打开快捷动作菜单与即时主题切换", "Open quick actions palette and live theme switcher"},
+			{"Cmd/Ctrl + D", "Cmd/Ctrl + D", "将当前内联工具分离为独立可调整大小或置顶的窗口", "Detach active inline tool into an independent resizable window"},
+			{"拖拽闪电图标", "Drag Bolt Icon", "按住搜索框左侧闪电图标自由拖动位置并自动记忆", "Hold and drag the leading bolt icon to reposition and save"},
+		}
+		for _, item := range shortcuts {
+			it := item
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Width(s.Fill)).Children(func() {
+				ui.Box().Style(
+					s.Width(128),
+					s.NoShrink(true),
+					s.Padding(3, 8),
+					s.Background(s.Palette.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+				).Children(func() {
+					ui.Text(i18n.TFunc(it.keyZH, it.keyEN)).Style(s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+				})
+				ui.Text(i18n.TFunc(it.descZH, it.descEN)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+			})
+		}
 	}, s.Gap(8))
 }

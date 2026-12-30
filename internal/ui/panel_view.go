@@ -40,7 +40,7 @@ func MatchesAccelerator(mods ui.Modifiers, key ui.Key, accel string) bool {
 // PanelCallbacks connects the pure nothing/ui PanelController to OS window operations.
 type PanelCallbacks struct {
 	OnHide           func()
-	OnDragArm        func()
+	OnGripDragStart  func()
 	OnResizeHeight   func(heightDIP int)
 	OnDetachSession  func(sess core.ToolSession, subInput *ui.Signal[string], subPlaceholder *ui.Signal[string])
 	OnOpenWindowSess func(sess core.ToolSession)
@@ -718,13 +718,6 @@ func (p *PanelController) interceptSummonTextKey(tk ui.TextKey) bool {
 // text-free search input with zero placeholder text and zero right-side icons.
 func (p *PanelController) renderOmniBar() {
 	ui.Row().
-		OnPressInside(func() {
-			if p.cb.OnDragArm != nil {
-				p.cb.OnDragArm()
-			}
-		}).
-		DragWindow().
-		OnWindowDoubleClick(func() {}).
 		Style(omniRowStyle).
 		Children(func() {
 			ui.DynamicOn(p.ActiveSession.Get, func(sess core.ToolSession) {
@@ -752,11 +745,13 @@ func (p *PanelController) renderOmniBar() {
 					return
 				}
 
-				// Leading drag grip icon (repositionable, automatically remembered).
+				// Dedicated leading drag grip: ONLY left-button press on this grip initiates
+				// window dragging or arms drag-coordinate persistence, never clicks in TextInput
+				// or right-click context menu invocations.
 				ui.Box().
-					OnPressInside(func() {
-						if p.cb.OnDragArm != nil {
-							p.cb.OnDragArm()
+					ObserveInput(func(ev ui.InputEvent) {
+						if ev.Kind == ui.InputPointerDown && ev.Button == 0 && p.cb.OnGripDragStart != nil {
+							p.cb.OnGripDragStart()
 						}
 					}).
 					DragWindow().

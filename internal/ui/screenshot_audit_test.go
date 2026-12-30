@@ -191,6 +191,7 @@ func TestAuditCaptureAllScreens(t *testing.T) {
 
 	// 14-19. Settings window (all 6 tabs)
 	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		CurrentVersion:      "0.4.8",
 		ActiveMainHotkey:  func() string { return "Alt+Space" },
 		ActiveSuperHotkey: func() string { return "Alt+Shift+C" },
 		AppCount:          func() int { return 128 },

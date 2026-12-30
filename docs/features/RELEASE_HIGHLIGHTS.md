@@ -4,6 +4,12 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.4.8 -- Deterministic Panel Summon & Positioning Rewrite, Grip-Only Drag Memory & Redesigned Software Updates UI
+
+- **Clean-Slate Panel Summon, Display & Positioning Engine (`panel_wm.go`, `hotkeys.go`, `nothing` v0.8.2)**: Rewrote the floating panel lifecycle, global shortcut manager, and Wayland compositor placement engine from scratch—separating `IsWaylandSession()` from `UseFixedPanelCanvas()` so X11, `gtk4-layer-shell`, and KDE Plasma KWin / Hyprland / Sway use exact dynamic panel bounds without `580px` bottom-edge clamping on scaled displays; serializing and coalescing compositor placement through a single per-window actor with synchronous Frame-0 pre-map rules, KWin `" <2>"` suffix matching, and self-disconnecting initial map guards to eliminate post-show drift; and recommending `gtk4-layer-shell` in `.deb`, `.rpm`, and Arch packages.
+- **Strict Left-Button Grip-Only Drag Isolation & Direct Position Mode Commits**: Restricted window dragging and custom coordinate persistence strictly to left-button presses on the leading lightning bolt grip (eliminating false drag readbacks on search-input clicks or right-click menus that previously reverted position modes back to Custom), and replaced indirect `Watch` position observers in Settings with direct commit actions and zero-D-Bus single-display fast paths.
+- **Redesigned Software Updates & About Page**: Rebuilt the Software Updates and About layout in Settings with a balanced horizontal header (`myL4uncher`, version badge, human-friendly install type badge, and right-aligned Release Notes / Check for Updates actions), a two-column Update Channel row, a dynamic inset update/authorization status panel, and a keycap-styled Keyboard Shortcuts reference table.
+
 ## v0.4.7 -- Wayland IME Focus & Input Method Recovery + Post-Suspend Global Shortcut Re-Binding
 
 - **Fixed Input Method (IME) Activation on Summon & Hide/Show**: Cleared UI text focus when hiding the floating panel (`BlurInput`) and deferred input focus activation until OS window focus arrives (`OnFocus` + 30ms settle re-check), ensuring the input method context cleanly transitions inactive-to-active on every summon for both root search and inline tool inputs; added automatic Wayland `GTK_IM_MODULE=wayland` fallback when legacy `fcitx`/`ibus` variables point to an uninstalled GTK4 IM module.

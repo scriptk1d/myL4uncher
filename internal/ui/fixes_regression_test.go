@@ -508,3 +508,72 @@ func TestPanelPreShowSummonResetCloakingAndTopOnePercentOffset(t *testing.T) {
 		t.Fatalf("expected 1%% top offset persisted cleanly, got mode=%q pct=%d", cfg.PanelPositionMode, cfg.PanelOffsetYPct)
 	}
 }
+
+func TestGripOnlyDragIsolationAndSettingsPositionModeSwitching(t *testing.T) {
+	cfgStore, _, reg := buildTestRegistry(t)
+	i18n.Set("zh-CN")
+
+	var gripStarts int
+	panel := NewPanelController(reg, PanelCallbacks{
+		OnGripDragStart: func() { gripStarts++ },
+	})
+	pt := ui.NewTester(panel.View, PanelWidth, PanelCompactHeight)
+	defer pt.Close()
+
+	panel.PrepareSummon(core.Payload{})
+	pt.Advance(0)
+
+	// Clicking inside the search input must NOT arm window grip dragging.
+	if err := pt.Click("Search apps and tools"); err != nil {
+		t.Fatalf("Click search input failed: %v", err)
+	}
+	pt.Advance(0)
+	if gripStarts != 0 {
+		t.Fatalf("expected clicking search input not to arm grip drag, got %d", gripStarts)
+	}
+
+	// Left-pressing the leading 28x28 lightning bolt grip (around X=24, Y=28) MUST arm grip dragging.
+	pt.ClickAt(ui.Point{X: 24, Y: 28})
+	pt.Advance(0)
+	if gripStarts != 1 {
+		t.Fatalf("expected left press on bolt grip to arm grip drag once, got %d", gripStarts)
+	}
+
+	// Settings position modes: SyncPanelCoords must never fire RepositionPanel feedback loops,
+	// and clicking every position mode chip afterwards must always update ConfigStore and fire RepositionPanel.
+	var reposCalls int
+	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+		RepositionPanel: func() { reposCalls++ },
+	})
+	st := ui.NewTester(sc.View, 960, 740)
+	defer st.Close()
+	st.Advance(0)
+
+	sc.SyncPanelCoords(store.PositionCustom, 412, 256)
+	st.Advance(0)
+	if reposCalls != 0 {
+		t.Fatalf("SyncPanelCoords triggered %d unexpected RepositionPanel feedback calls", reposCalls)
+	}
+
+	for i, step := range []struct {
+		chip string
+		want string
+	}{
+		{"居中偏上", store.PositionTopCenter},
+		{"屏幕正中", store.PositionCenter},
+		{"跟随鼠标位置", store.PositionCursor},
+		{"自定义坐标 / 拖拽记忆", store.PositionCustom},
+		{"居中偏上", store.PositionTopCenter},
+	} {
+		if err := st.Click(step.chip); err != nil {
+			t.Fatalf("step %d Click(%q) failed: %v", i, step.chip, err)
+		}
+		st.Advance(0)
+		if got := cfgStore.Get().PanelPositionMode; got != step.want {
+			t.Fatalf("step %d (%s): PanelPositionMode = %q, want %q", i, step.chip, got, step.want)
+		}
+		if reposCalls != i+1 {
+			t.Fatalf("step %d (%s): reposCalls = %d, want %d", i, step.chip, reposCalls, i+1)
+		}
+	}
+}

@@ -37,13 +37,8 @@ import (
 	"github.com/scriptk1d/nothing/ui"
 )
 
-var (
-	defaultMainShortcuts  = []string{"Alt+Space", "Alt+Shift+Space", "CmdOrCtrl+Alt+Shift+Space"}
-	defaultSuperShortcuts = []string{"Alt+Shift+C", "Ctrl+Space", "CmdOrCtrl+Shift+Space"}
-)
-
 // Application coordinates stores, built-in providers, global shortcuts, system tray,
-// non-blocking clipboard observation, and all four solid opaque native UI surfaces.
+// non-blocking clipboard observation, and native UI surfaces.
 type Application struct {
 	dataDir   string
 	cfgStore  *store.ConfigStore
@@ -67,27 +62,29 @@ type Application struct {
 	lastTraySignature string
 	lastLang          string
 	lastZoomPct       int
-	lastPanelLogicalH int
-	lastPanelRegionW  int
-	lastPanelRegionH  int
+
+	waylandSession    bool
 	fixedPanelCanvas  bool
-	panelTopX         int
-	panelTopY         int
-	hasPanelTopAnchor bool
+	anchorX           int
+	anchorY           int
+	lastPanelLogicalH int
+	lastAppliedVisW   int
+	lastAppliedVisH   int
 
 	appCountSig      *ui.Signal[int]
 	portalNoteSig    *ui.Signal[string]
 	previewActiveSig *ui.Signal[bool]
 
-	isPositioningMain   atomic.Bool
-	mainPosGuardSeq     atomic.Uint64
-	summonGuardUntilNS  atomic.Int64
-	superSummonGuardNS  atomic.Int64
-	dragGuardUntilNS    atomic.Int64
-	dragFocusSeq        atomic.Uint64
-	waylandDragProbeSeq atomic.Uint64
-	lastBlurHideAtNS    atomic.Int64
-	previewPanelActive  atomic.Bool
+	summonBlurGuardNS  atomic.Int64
+	superBlurGuardNS   atomic.Int64
+	dragBlurGuardNS    atomic.Int64
+	gripDragUntilNS    atomic.Int64
+	gripDragSeq        atomic.Uint64
+	gripOriginX        atomic.Int64
+	gripOriginY        atomic.Int64
+	dragCommitSeq      atomic.Uint64
+	lastBlurHideAtNS   atomic.Int64
+	previewPanelActive atomic.Bool
 
 	hkMu             sync.Mutex
 	hkPausedAtomic   atomic.Bool
@@ -95,15 +92,9 @@ type Application struct {
 	lastResumeAtNS   atomic.Int64
 	activeMainKey    string
 	activeSuperKey   string
-	activeToolKeys   map[string]string // featureCode -> accelerator
+	activeToolKeys   map[string]string
 	portalHotkeyNote string
 	hotkeysPaused    bool
-	mainCandidates   []string
-	mainCandIdx      int
-	mainProbing      bool
-	superCandidates  []string
-	superCandIdx     int
-	superProbing     bool
 
 	clipMu          sync.RWMutex
 	clipDirty       atomic.Bool
@@ -206,9 +197,10 @@ func (a *Application) HandleStartupArgs(args []string) {
 	}
 }
 
-// HandleCommandArgs processes CLI flags forwarded from a second invocation (`myl4uncher --toggle`, etc.).
+// HandleCommandArgs dispatches second-instance CLI arguments so external WM bindings
+// (`myl4uncher --toggle`, `--show`, `--hide`, `--super`, `--settings`, `--feature <code>`) work seamlessly.
 func (a *Application) HandleCommandArgs(args []string) {
-	for i := 0; i < len(args); i++ {
+	for i := 1; i < len(args); i++ {
 		switch args[i] {
 		case "--toggle":
 			a.ToggleMain()
@@ -216,7 +208,7 @@ func (a *Application) HandleCommandArgs(args []string) {
 		case "--show":
 			a.ShowMain()
 			return
-		case "--hide":
+		case "--hide", "--silent", "--autostart":
 			a.hideMainPanel()
 			return
 		case "--super":
@@ -235,7 +227,7 @@ func (a *Application) HandleCommandArgs(args []string) {
 	a.ToggleMain()
 }
 
-// Ready is invoked inside desktop.App.WhenReady on the main thread.
+// Ready is invoked inside desktop.App.WhenReady on the main UI thread.
 func (a *Application) Ready() {
 	appicon.BootstrapAppIcon()
 	maxScale := 1.0
@@ -255,21 +247,13 @@ func (a *Application) Ready() {
 		})
 	})
 
+	a.waylandSession = desktop.IsWaylandSession()
+	a.fixedPanelCanvas = desktop.UseFixedPanelCanvas()
+
 	a.panelCtrl = launcherui.NewPanelController(a.registry, launcherui.PanelCallbacks{
-		OnHide: a.hideMainPanel,
-		OnDragArm: func() {
-			a.dragGuardUntilNS.Store(time.Now().Add(1200 * time.Millisecond).UnixNano())
-			if a.fixedPanelCanvas {
-				a.scheduleWaylandDragReadback()
-			}
-		},
-		OnResizeHeight: func(heightDIP int) {
-			if heightDIP <= 0 {
-				heightDIP = launcherui.PanelCompactHeight
-			}
-			a.lastPanelLogicalH = heightDIP
-			a.syncMainPanelGeometry(heightDIP)
-		},
+		OnHide:          a.hideMainPanel,
+		OnGripDragStart: a.onGripDragStart,
+		OnResizeHeight:  a.resizeMainPanelHeight,
 		OnDetachSession: func(sess core.ToolSession, subInput *ui.Signal[string], subPh *ui.Signal[string]) {
 			a.openDetachedWindow(sess, subInput, subPh)
 		},
@@ -288,12 +272,11 @@ func (a *Application) Ready() {
 			})
 		},
 	})
-
-	a.fixedPanelCanvas = desktop.UseFixedPanelCanvas()
 	a.panelCtrl.FixedCanvas = a.fixedPanelCanvas
 
-	initX, initY, initVisW, initVisH := a.computeMainPanelTargetBounds(launcherui.PanelCompactHeight)
-	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = initX, initY, true
+	initX, initY, initVisW, initVisH := a.computeTargetBounds(launcherui.PanelCompactHeight, false)
+	a.anchorX, a.anchorY = initX, initY
+	a.lastAppliedVisW, a.lastAppliedVisH = initVisW, initVisH
 
 	initPanelW, initPanelH := initVisW, initVisH
 	if a.fixedPanelCanvas {
@@ -304,7 +287,7 @@ func (a *Application) Ready() {
 		InitialX: initX,
 		InitialY: initY,
 		WindowOptions: desktop.WindowOptions{
-			Title:         "myL4uncher",
+			Title:         mainPanelWindowTitle,
 			Hidden:        true,
 			Frameless:     true,
 			Transparent:   a.fixedPanelCanvas,
@@ -317,15 +300,19 @@ func (a *Application) Ready() {
 			Content:       ui.View(a.panelCtrl.View),
 		},
 	})
-	a.panelPres = desktop.NewPanelPresenter(a.panelWin, "myL4uncher", func(cloaked bool) {
+	a.panelPres = desktop.NewPanelPresenter(a.panelWin, mainPanelWindowTitle, func(cloaked bool) {
 		if a.panelCtrl != nil && a.panelCtrl.Cloaked != nil {
 			a.panelCtrl.Cloaked.Set(cloaked)
 		}
 	})
 	a.panelPres.SyncRule(initX, initY, true)
+	desktop.OnWaylandPanelDragged(mainPanelWindowTitle, a.onWaylandCompositorDragged)
 
 	appicon.ApplyWindowIcon(a.panelWin)
-	a.syncMainPanelGeometry(launcherui.PanelCompactHeight)
+	if a.fixedPanelCanvas {
+		a.panelWin.SetInputRegion([]desktop.Rectangle{{X: 0, Y: 0, Width: initVisW, Height: initVisH}})
+	}
+
 	a.panelWin.OnClose(func(e *desktop.CloseEvent) {
 		if !e.Quitting {
 			e.PreventDefault()
@@ -337,8 +324,6 @@ func (a *Application) Ready() {
 			return
 		}
 		a.panelCtrl.FocusInput()
-		// Re-assert input focus once after the OS window activation settles so Wayland
-		// zwp_text_input_v3 / GtkIMContext receives focus_in reliably on every summon.
 		time.AfterFunc(30*time.Millisecond, func() {
 			if a.panelWin == nil || a.panelWin.IsDestroyed() {
 				return
@@ -352,7 +337,7 @@ func (a *Application) Ready() {
 	})
 	a.panelWin.OnBlur(func() {
 		nowNS := time.Now().UnixNano()
-		if nowNS < a.dragGuardUntilNS.Load() || nowNS < a.summonGuardUntilNS.Load() {
+		if nowNS < a.dragBlurGuardNS.Load() || nowNS < a.summonBlurGuardNS.Load() {
 			return
 		}
 		if a.isSettingsPreviewHoldActive() {
@@ -370,7 +355,7 @@ func (a *Application) Ready() {
 					return
 				}
 				curNS := time.Now().UnixNano()
-				if curNS < a.dragGuardUntilNS.Load() || curNS < a.summonGuardUntilNS.Load() || a.isSettingsPreviewHoldActive() {
+				if curNS < a.dragBlurGuardNS.Load() || curNS < a.summonBlurGuardNS.Load() || a.isSettingsPreviewHoldActive() {
 					return
 				}
 				if a.cfgStore.Get().HideOnBlur && !a.panelCtrl.Pinned.Peek() {
@@ -380,35 +365,14 @@ func (a *Application) Ready() {
 			})
 		})
 	})
-	a.panelWin.OnMove(func() {
-		if a.isPositioningMain.Load() || a.panelWin == nil || !a.panelWin.IsVisible() {
-			return
-		}
-		a.dragGuardUntilNS.Store(time.Now().Add(700 * time.Millisecond).UnixNano())
-		if !a.isSettingsPreviewHoldActive() {
-			seq := a.dragFocusSeq.Add(1)
-			time.AfterFunc(260*time.Millisecond, func() {
-				if a.dragFocusSeq.Load() != seq || a.panelWin == nil || a.panelWin.IsDestroyed() {
-					return
-				}
-				a.panelWin.Update(func() {
-					if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && !a.isSettingsPreviewHoldActive() {
-						a.panelWin.Focus()
-						a.panelCtrl.FocusInput()
-					}
-				})
-			})
-		}
-		x, y := a.panelWin.Position()
-		a.recordDraggedPanelCoords(x, y)
-	})
+	a.panelWin.OnMove(a.onNativePanelMoved)
 	a.panelWin.OnFileDrop(func(e *desktop.FileDropEvent) {
 		if len(e.Paths) > 0 && a.panelWin != nil && !a.panelWin.IsDestroyed() {
 			paths := slices.Clone(e.Paths)
 			if a.panelCtrl != nil {
 				a.panelCtrl.AttachFiles(paths)
 			}
-			a.presentMainPanel(true)
+			a.presentMainPanel(true, false)
 		}
 	})
 
@@ -446,7 +410,7 @@ func (a *Application) Ready() {
 		InitialX: initX,
 		InitialY: initY,
 		WindowOptions: desktop.WindowOptions{
-			Title:         "myL4uncher Super Panel",
+			Title:         superPanelWindowTitle,
 			Hidden:        true,
 			Frameless:     true,
 			Transparent:   a.fixedPanelCanvas,
@@ -459,7 +423,7 @@ func (a *Application) Ready() {
 			Content:       ui.View(a.superCtrl.View),
 		},
 	})
-	a.superPres = desktop.NewPanelPresenter(a.superWin, "myL4uncher Super Panel", func(cloaked bool) {
+	a.superPres = desktop.NewPanelPresenter(a.superWin, superPanelWindowTitle, func(cloaked bool) {
 		if a.superCtrl != nil && a.superCtrl.Cloaked != nil {
 			a.superCtrl.Cloaked.Set(cloaked)
 		}
@@ -474,7 +438,7 @@ func (a *Application) Ready() {
 		}
 	})
 	a.superWin.OnBlur(func() {
-		if time.Now().UnixNano() < a.superSummonGuardNS.Load() {
+		if time.Now().UnixNano() < a.superBlurGuardNS.Load() {
 			return
 		}
 		time.AfterFunc(80*time.Millisecond, func() {
@@ -485,7 +449,7 @@ func (a *Application) Ready() {
 				if a.superWin == nil || a.superWin.IsDestroyed() || !a.superWin.IsVisible() || a.superWin.IsFocused() {
 					return
 				}
-				if time.Now().UnixNano() < a.superSummonGuardNS.Load() {
+				if time.Now().UnixNano() < a.superBlurGuardNS.Load() {
 					return
 				}
 				a.hideSuperPanel()
@@ -531,158 +495,6 @@ func (a *Application) Ready() {
 	}
 }
 
-func (a *Application) hideMainPanel() {
-	a.setPreviewActive(false)
-	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelCtrl != nil {
-		a.panelWin.Update(func() {
-			if a.panelCtrl != nil {
-				a.panelCtrl.BlurInput()
-			}
-		})
-	}
-	if a.panelPres != nil {
-		a.panelPres.Hide()
-		return
-	}
-	if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-		a.panelWin.Hide()
-	}
-}
-
-func (a *Application) hideSuperPanel() {
-	if a.superPres != nil {
-		a.superPres.Hide()
-		return
-	}
-	if a.superWin != nil && !a.superWin.IsDestroyed() {
-		a.superWin.Hide()
-	}
-}
-
-func (a *Application) armMainPositionGuard() {
-	seq := a.mainPosGuardSeq.Add(1)
-	a.isPositioningMain.Store(true)
-	time.AfterFunc(95*time.Millisecond, func() {
-		if a.mainPosGuardSeq.Load() == seq {
-			a.isPositioningMain.Store(false)
-		}
-	})
-}
-
-func (a *Application) isSettingsPreviewHoldActive() bool {
-	return a.previewPanelActive.Load() &&
-		a.settingsWin != nil &&
-		!a.settingsWin.IsDestroyed() &&
-		a.settingsWin.IsVisible()
-}
-
-func (a *Application) setPreviewActive(active bool) {
-	prev := a.previewPanelActive.Swap(active)
-	if prev == active || a.previewActiveSig == nil {
-		return
-	}
-	a.broadcastUIUpdate(func() {
-		a.previewActiveSig.Set(active)
-	})
-}
-
-func (a *Application) recordDraggedPanelCoords(x, y int) {
-	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = x, y, true
-	if a.panelPres != nil {
-		a.panelPres.SyncRule(x, y, true)
-	}
-	cur := a.cfgStore.Get()
-	if cur.HasCustomPanelPos && cur.PanelPositionMode == store.PositionCustom && cur.PanelCustomX == x && cur.PanelCustomY == y {
-		return
-	}
-	_ = a.cfgStore.Update(func(c *store.Config) {
-		c.PanelPositionMode = store.PositionCustom
-		c.PanelCustomX = x
-		c.PanelCustomY = y
-		c.HasCustomPanelPos = true
-	})
-	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() && a.settingsCtrl != nil {
-		a.settingsWin.Update(func() {
-			if a.settingsCtrl != nil {
-				a.settingsCtrl.SyncPanelCoords(store.PositionCustom, x, y)
-			}
-		})
-	}
-}
-
-// scheduleWaylandDragReadback polls the Wayland compositor for the window's final position
-// after an interactive drag where Wayland emits no client configure-pos event.
-func (a *Application) scheduleWaylandDragReadback() {
-	seq := a.waylandDragProbeSeq.Add(1)
-	go func() {
-		for _, delay := range []time.Duration{
-			350 * time.Millisecond,
-			400 * time.Millisecond,
-			550 * time.Millisecond,
-			650 * time.Millisecond,
-		} {
-			time.Sleep(delay)
-			if a.waylandDragProbeSeq.Load() != seq || a.panelWin == nil || a.panelWin.IsDestroyed() {
-				return
-			}
-			wx, wy, ok := desktop.QueryWaylandWindowPos("myL4uncher")
-			if !ok {
-				continue
-			}
-			a.panelWin.Update(func() {
-				if a.waylandDragProbeSeq.Load() != seq || a.isPositioningMain.Load() || a.panelWin == nil || a.panelWin.IsDestroyed() || !a.panelWin.IsVisible() {
-					return
-				}
-				if wx != a.panelTopX || wy != a.panelTopY {
-					a.recordDraggedPanelCoords(wx, wy)
-				}
-			})
-		}
-	}()
-}
-
-func (a *Application) cursorScreenPoint() desktop.Point {
-	pt := desktop.Screen.CursorScreenPoint()
-	if a.fixedPanelCanvas && pt.X == 0 && pt.Y == 0 {
-		if wx, wy, ok := desktop.QueryWaylandCursorPos(); ok {
-			return desktop.Point{X: wx, Y: wy}
-		}
-	}
-	return pt
-}
-
-func (a *Application) scaleDIP(logical int) int {
-	z := float64(uikit.ZoomCtrl.Percent.Peek()) / 100.0
-	if z <= 0 {
-		z = 1.0
-	}
-	return int(math.Ceil(float64(logical) * z))
-}
-
-func (a *Application) clampToWorkArea(w, h int) (int, int) {
-	cursor := a.cursorScreenPoint()
-	area := desktop.Screen.DisplayNearestPoint(cursor).WorkArea
-	if area.Width > 32 && w > area.Width-24 {
-		w = area.Width - 24
-	}
-	if area.Height > 32 && h > area.Height-32 {
-		h = area.Height - 32
-	}
-	return w, h
-}
-
-func (a *Application) scaledPanelSize(logicalH int) (int, int) {
-	if logicalH <= 0 {
-		logicalH = launcherui.PanelCompactHeight
-	}
-	return a.clampToWorkArea(a.scaleDIP(launcherui.PanelWidth), a.scaleDIP(logicalH))
-}
-
-func (a *Application) scaledSuperPanelSize() (int, int) {
-	return a.clampToWorkArea(a.scaleDIP(launcherui.SuperPanelWidth), a.scaleDIP(launcherui.SuperPanelHeight))
-}
-
-// broadcastUIUpdate posts fn once to the main UI thread via an active window context.
 func (a *Application) broadcastUIUpdate(fn func()) {
 	var wins []*desktop.Window
 	if a.settingsWin != nil && !a.settingsWin.IsDestroyed() {
@@ -750,18 +562,15 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		}
 
 		if zoomChanged {
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+			if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelPres != nil {
 				if a.fixedPanelCanvas {
 					cw, ch := a.scaledPanelSize(launcherui.PanelCanvasHeight)
 					a.panelWin.SetSize(cw, ch)
-					a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
-					a.syncMainPanelGeometry(a.lastPanelLogicalH)
-				} else {
-					a.syncMainPanelGeometry(a.lastPanelLogicalH)
 				}
-				if a.panelWin.IsVisible() {
-					a.positionMainPanel()
-				}
+				tx, ty, visW, visH := a.computeTargetBounds(a.lastPanelLogicalH, a.isSettingsPreviewHoldActive())
+				a.anchorX, a.anchorY = tx, ty
+				a.lastAppliedVisW, a.lastAppliedVisH = visW, visH
+				a.panelPres.MoveAndResize(tx, ty, visW, visH, true, true)
 			}
 			if a.superWin != nil && !a.superWin.IsDestroyed() {
 				sw, sh := a.scaledSuperPanelSize()
@@ -783,288 +592,6 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 			a.refreshTrayMenu()
 		}
 	})
-}
-
-// ToggleMain hides or summons the Main Floating Panel (`Alt+Space` press once = summon, press again = close).
-func (a *Application) ToggleMain() {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	if a.panelWin.IsVisible() {
-		if a.isSettingsPreviewHoldActive() && !a.panelWin.IsFocused() {
-			a.setPreviewActive(false)
-			a.ShowMain()
-			return
-		}
-		a.lastBlurHideAtNS.Store(0)
-		a.hideMainPanel()
-		return
-	}
-	if blurNS := a.lastBlurHideAtNS.Swap(0); blurNS > 0 && time.Since(time.Unix(0, blurNS)) < 90*time.Millisecond {
-		return
-	}
-	a.ShowMain()
-}
-
-// presentMainPanel synchronizes input region, target coordinates, and zero-flash panel presentation.
-func (a *Application) presentMainPanel(focus bool) {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() || a.panelPres == nil {
-		return
-	}
-	logicalH := max(launcherui.PanelCompactHeight, a.lastPanelLogicalH)
-	a.lastPanelRegionW, a.lastPanelRegionH = 0, 0
-	a.syncMainPanelGeometry(logicalH)
-	tx, ty, visW, visH := a.computeMainPanelTargetBounds(logicalH)
-	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = tx, ty, true
-	a.armMainPositionGuard()
-	if focus {
-		a.summonGuardUntilNS.Store(time.Now().Add(220 * time.Millisecond).UnixNano())
-	}
-	a.panelPres.Present(desktop.PanelPresentOptions{
-		X:         tx,
-		Y:         ty,
-		Width:     visW,
-		Height:    visH,
-		Focus:     focus,
-		KeepAbove: true,
-		OnReady: func() {
-			if focus && a.panelCtrl != nil {
-				a.panelCtrl.FocusInput()
-			}
-		},
-	})
-	if focus {
-		a.panelWin.Update(func() {
-			if a.panelCtrl != nil {
-				a.panelCtrl.FocusInput()
-			}
-		})
-	}
-}
-
-// ShowMain positions the Main Floating Panel directly at the user's configured coordinates and focuses its input.
-func (a *Application) ShowMain() {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	a.setPreviewActive(false)
-	if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
-		a.hideSuperPanel()
-	}
-
-	var recent core.Payload
-	autoSec := a.cfgStore.Get().AutoAttachClipboardSec
-	if autoSec > 0 {
-		if changedNS := a.clipChangedAtNS.Load(); changedNS > 0 && time.Since(time.Unix(0, changedNS)) <= time.Duration(autoSec)*time.Second {
-			a.syncPendingClipboard()
-		}
-		a.clipMu.RLock()
-		if !a.lastClipPayload.IsEmpty() && !a.lastClipAt.IsZero() && time.Since(a.lastClipAt) <= time.Duration(autoSec)*time.Second {
-			recent = a.lastClipPayload
-		}
-		a.clipMu.RUnlock()
-	}
-
-	if a.panelCtrl != nil {
-		a.panelCtrl.PrepareSummon(recent)
-	}
-	a.presentMainPanel(true)
-}
-
-// ShowMainWithFeature opens featureCode in a standalone window when ModeWindow, or mounts it inline in the Main Panel.
-func (a *Application) ShowMainWithFeature(featureCode string, payload core.Payload) {
-	if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
-		a.hideSuperPanel()
-	}
-	if featureCode == "settings.open" {
-		a.OpenSettings()
-		return
-	}
-	if feat, _, _, ok := a.registry.LookupFeature(featureCode); ok && feat.Mode == core.ModeWindow {
-		a.OpenFeatureDetached(featureCode, payload)
-		return
-	}
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	a.setPreviewActive(false)
-	if featureCode == "clipboard.history" {
-		a.syncPendingClipboard()
-	}
-	if a.panelCtrl != nil {
-		a.panelCtrl.MountFeature(featureCode, payload)
-	}
-	a.presentMainPanel(true)
-}
-
-// previewOrRepositionFromSettings shows or updates the Main Floating Panel live on screen via ShowInactive
-// without stealing keyboard/pointer focus away from the Settings window.
-func (a *Application) previewOrRepositionFromSettings(toggleButton bool) {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	if toggleButton && a.panelWin.IsVisible() && a.previewPanelActive.Load() {
-		a.hideMainPanel()
-		return
-	}
-	a.setPreviewActive(true)
-	if a.panelWin.IsVisible() {
-		a.positionMainPanel()
-		return
-	}
-	a.presentMainPanel(false)
-}
-
-func (a *Application) dismissSettingsPreview() {
-	if !a.previewPanelActive.Swap(false) {
-		return
-	}
-	if a.previewActiveSig != nil {
-		a.broadcastUIUpdate(func() {
-			a.previewActiveSig.Set(false)
-		})
-	}
-	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && !a.panelWin.IsFocused() {
-		if a.cfgStore.Get().HideOnBlur && (a.panelCtrl == nil || !a.panelCtrl.Pinned.Peek()) {
-			a.hideMainPanel()
-		}
-	}
-}
-
-func (a *Application) syncMainPanelGeometry(heightDIP int) {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	if heightDIP <= 0 {
-		heightDIP = launcherui.PanelCompactHeight
-	}
-	targetW, targetH := a.scaledPanelSize(heightDIP)
-	if a.fixedPanelCanvas {
-		if targetW == a.lastPanelRegionW && targetH == a.lastPanelRegionH {
-			return
-		}
-		a.lastPanelRegionW, a.lastPanelRegionH = targetW, targetH
-		a.panelWin.SetInputRegion([]desktop.Rectangle{{X: 0, Y: 0, Width: targetW, Height: targetH}})
-		return
-	}
-	b := a.panelWin.Bounds()
-	topX, topY := b.X, b.Y
-	if a.hasPanelTopAnchor {
-		topX, topY = a.panelTopX, a.panelTopY
-	}
-	if b.Width != targetW || b.Height != targetH || b.X != topX || b.Y != topY {
-		a.armMainPositionGuard()
-		a.panelWin.SetBounds(desktop.Rectangle{X: topX, Y: topY, Width: targetW, Height: targetH})
-	}
-}
-
-func (a *Application) computeMainPanelTargetBounds(logicalH int) (x, y, visW, visH int) {
-	cfg := a.cfgStore.Get()
-	cursor := a.cursorScreenPoint()
-	d := desktop.Screen.DisplayNearestPoint(cursor)
-	area := d.WorkArea
-	visW, visH = a.scaledPanelSize(max(launcherui.PanelCompactHeight, logicalH))
-
-	switch {
-	case cfg.PanelPositionMode == store.PositionCustom:
-		if cfg.HasCustomPanelPos || cfg.PanelCustomX != 0 || cfg.PanelCustomY != 0 {
-			dCustom := desktop.Screen.DisplayNearestPoint(desktop.Point{X: cfg.PanelCustomX, Y: cfg.PanelCustomY})
-			if dCustom.WorkArea.Width > 0 {
-				area = dCustom.WorkArea
-			}
-			x = cfg.PanelCustomX
-			y = cfg.PanelCustomY
-		} else {
-			pct := max(1, min(75, cfg.PanelOffsetYPct))
-			x = area.X + (area.Width-visW)/2
-			y = area.Y + (area.Height*pct)/100
-		}
-	case cfg.PanelPositionMode == store.PositionCenter:
-		// Anchor top Y to a constant reference height (rather than current result count)
-		// so the input bar never jumps vertically across queries or re-summons.
-		anchorH := min(area.Height, a.scaleDIP(320))
-		x = area.X + (area.Width-visW)/2
-		y = area.Y + (area.Height-anchorH)/2
-	case cfg.PanelPositionMode == store.PositionCursor:
-		x = cursor.X - visW/2
-		y = cursor.Y - a.scaleDIP(28)
-	default: // PositionTopCenter
-		pct := max(1, min(75, cfg.PanelOffsetYPct))
-		x = area.X + (area.Width-visW)/2
-		y = area.Y + (area.Height*pct)/100
-	}
-
-	if area.Width > 0 && area.Height > 0 {
-		maxX := max(area.X, area.X+area.Width-min(visW, area.Width))
-		maxY := max(area.Y, area.Y+area.Height-min(visH, area.Height))
-		x = max(area.X, min(x, maxX))
-		y = max(area.Y, min(y, maxY))
-	}
-	return x, y, visW, visH
-}
-
-func (a *Application) positionMainPanel() {
-	if a.panelWin == nil || a.panelWin.IsDestroyed() {
-		return
-	}
-	logicalH := max(launcherui.PanelCompactHeight, a.lastPanelLogicalH)
-	x, y, visW, visH := a.computeMainPanelTargetBounds(logicalH)
-	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = x, y, true
-	a.armMainPositionGuard()
-	if a.fixedPanelCanvas {
-		a.panelWin.SetPosition(x, y)
-		if a.panelWin.IsVisible() {
-			desktop.MoveWaylandWindow("myL4uncher", x, y)
-		} else if a.panelPres != nil {
-			a.panelPres.SyncRule(x, y, true)
-		}
-	} else {
-		a.panelWin.SetBounds(desktop.Rectangle{X: x, Y: y, Width: visW, Height: visH})
-	}
-}
-
-// ToggleSuperPanel summons or dismisses the cursor-anchored Super Panel.
-func (a *Application) ToggleSuperPanel() {
-	if a.superWin == nil || a.superWin.IsDestroyed() {
-		return
-	}
-	if a.superWin.IsVisible() {
-		a.hideSuperPanel()
-		return
-	}
-	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() && !a.panelCtrl.Pinned.Peek() {
-		a.hideMainPanel()
-	}
-
-	payload := a.readLiveClipboardPayload()
-	if a.superCtrl != nil {
-		a.superCtrl.LoadContext(payload)
-	}
-
-	spW, spH := a.scaledSuperPanelSize()
-	a.superWin.SetSize(spW, spH)
-	cursor := a.cursorScreenPoint()
-	area := desktop.Screen.DisplayNearestPoint(cursor).WorkArea
-	x := cursor.X + 8
-	y := cursor.Y + 8
-	x = max(area.X+4, min(x, area.X+max(4, area.Width-spW-4)))
-	y = max(area.Y+4, min(y, area.Y+max(4, area.Height-spH-4)))
-
-	a.superSummonGuardNS.Store(time.Now().Add(220 * time.Millisecond).UnixNano())
-	if a.superPres != nil {
-		a.superPres.Present(desktop.PanelPresentOptions{
-			X:         x,
-			Y:         y,
-			Width:     spW,
-			Height:    spH,
-			Focus:     true,
-			KeepAbove: true,
-		})
-	} else {
-		a.superWin.SetBounds(desktop.Rectangle{X: x, Y: y, Width: spW, Height: spH})
-		a.superWin.Show()
-		a.superWin.Focus()
-	}
 }
 
 // OpenFeatureDetached opens a built-in feature directly inside a standalone detached window with full SessionContext.
@@ -1219,8 +746,7 @@ func (a *Application) OpenSettingsSection(section string) {
 	}
 }
 
-// OpenSettings opens or focuses the visual Settings & Tool Management window, always hiding
-// any active layer-shell Panel first so Wayland compositors never hold exclusive keyboard focus.
+// OpenSettings opens or focuses the visual Settings & Tool Management window.
 func (a *Application) OpenSettings() {
 	a.setPreviewActive(false)
 	if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
@@ -1238,18 +764,23 @@ func (a *Application) OpenSettings() {
 	ctrl := launcherui.NewSettingsController(a.cfgStore, a.registry, launcherui.SettingsHooks{
 		ApplyTheme: applyThemeMode,
 		RepositionPanel: func() {
-			a.previewOrRepositionFromSettings(false)
+			a.applySettingsPositionPreview(false)
 		},
 		PreviewMainPanel: func() {
-			a.previewOrRepositionFromSettings(true)
+			a.applySettingsPositionPreview(true)
 		},
 		DismissPanelPreview: a.dismissSettingsPreview,
 		DefaultCustomPos: func() (int, int) {
-			area := desktop.Screen.DisplayNearestPoint(a.cursorScreenPoint()).WorkArea
+			cfg := a.cfgStore.Get()
+			area, _ := a.targetWorkArea(cfg, true)
 			if area.Width > 0 && area.Height > 0 {
-				pct := max(1, min(75, a.cfgStore.Get().PanelOffsetYPct))
-				visW, _ := a.scaledPanelSize(launcherui.PanelCompactHeight)
-				return area.X + max(0, (area.Width-visW)/2), area.Y + (area.Height*pct)/100
+				pct := cfg.PanelOffsetYPct
+				if pct <= 0 {
+					pct = 22
+				}
+				pct = max(1, min(75, pct))
+				visW, compactH := a.clampSizeToArea(area, a.scaleDIP(launcherui.PanelWidth), a.scaleDIP(launcherui.PanelCompactHeight))
+				return area.X + max(0, (area.Width-visW)/2), area.Y + (max(0, area.Height-compactH)*pct)/100
 			}
 			return 360, 180
 		},
@@ -1329,544 +860,6 @@ func (a *Application) OpenSettings() {
 	a.settingsWin.Focus()
 }
 
-// --- Global Shortcut Management ---
-
-const (
-	linuxAppDesktopSlug = "io.github.scriptk1d.myl4uncher"
-	mainShortcutID      = "toggle-main-panel"
-	superShortcutID     = "toggle-super-panel"
-)
-
-func toolShortcutID(featureCode string) string {
-	return "tool-" + strings.ReplaceAll(featureCode, ".", "-")
-}
-
-// shouldProbeFallbackShortcuts reports whether synchronous multi-candidate fallback
-// probing should run when registering initial global shortcuts. Desktop global-shortcut
-// sessions bind persistent shortcut IDs asynchronously, so cycling fallback candidates
-// inside OnKeys("") would recreate sessions repeatedly and overwrite user bindings.
-func shouldProbeFallbackShortcuts(waylandSession bool) bool {
-	return !waylandSession
-}
-
-func formatUnboundMainShortcutNote(requested string) string {
-	return i18n.T(
-		"提示："+requested+" 当前已被系统默认搜索或其他程序占用。可在系统设置 → 快捷键中为 myL4uncher 指定快捷键，或在下方直接点击录制新热键（如 Alt+Shift+Space）。",
-		"Note: "+requested+" is currently used by a system shortcut or another app. Assign a shortcut for myL4uncher in System Settings -> Shortcuts, or click below to record a new shortcut (such as Alt+Shift+Space).",
-	)
-}
-
-func (a *Application) onMainHotkeyPressed() {
-	if a.hkPausedAtomic.Load() {
-		return
-	}
-	a.ToggleMain()
-}
-
-func (a *Application) onSuperHotkeyPressed() {
-	if a.hkPausedAtomic.Load() {
-		return
-	}
-	a.ToggleSuperPanel()
-}
-
-func (a *Application) onToolHotkeyPressed(featureCode string) {
-	if a.hkPausedAtomic.Load() {
-		return
-	}
-	a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
-}
-
-func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutOptions {
-	return desktop.GlobalShortcutOptions{
-		ID:          mainShortcutID,
-		Description: "Summon or hide myL4uncher search bar",
-		OnKeys: func(bound string) {
-			var note string
-			var finalKey string
-			a.hkMu.Lock()
-			if bound != "" {
-				a.activeMainKey = bound
-				a.mainProbing = false
-				finalKey = bound
-				if !a.fixedPanelCanvas && len(a.mainCandidates) > 0 && a.mainCandIdx > 0 {
-					first := a.mainCandidates[0]
-					note = i18n.T(
-						"提示："+first+" 已被系统或其他程序占用，当前已自动绑定为 "+bound+"（可在下方重新录制）。",
-						"Note: "+first+" is held by another app; automatically bound to "+bound+" instead.",
-					)
-				}
-				a.portalHotkeyNote = note
-				a.hkMu.Unlock()
-			} else if !a.fixedPanelCanvas && a.mainProbing && !a.hotkeysPaused && a.activeMainKey == requested {
-				var remaining []string
-				var first string
-				baseIdx := a.mainCandIdx
-				if len(a.mainCandidates) > 0 {
-					first = a.mainCandidates[0]
-				}
-				if baseIdx+1 < len(a.mainCandidates) {
-					remaining = append([]string(nil), a.mainCandidates[baseIdx+1:]...)
-				}
-				a.hkMu.Unlock()
-
-				desktop.GlobalShortcut.Unregister(requested)
-				boundNext := ""
-				boundOffset := -1
-				for i, nextAcc := range remaining {
-					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.mainShortcutOpts(nextAcc), a.onMainHotkeyPressed); err == nil {
-						boundNext = nextAcc
-						boundOffset = i + 1
-						break
-					}
-				}
-				a.hkMu.Lock()
-				if boundNext != "" {
-					a.mainCandIdx = baseIdx + boundOffset
-					a.activeMainKey = boundNext
-					finalKey = boundNext
-					note = i18n.T(
-						"提示："+first+" 已被系统占用，当前已自动绑定备用热键 "+boundNext+"。",
-						"Note: "+first+" is unavailable; bound fallback "+boundNext+" instead.",
-					)
-					a.portalHotkeyNote = note
-				} else {
-					a.mainProbing = false
-					note = formatUnboundMainShortcutNote(requested)
-					a.portalHotkeyNote = note
-				}
-				a.hkMu.Unlock()
-			} else {
-				a.mainProbing = false
-				note = formatUnboundMainShortcutNote(requested)
-				a.portalHotkeyNote = note
-				a.hkMu.Unlock()
-			}
-
-			a.broadcastUIUpdate(func() {
-				a.portalNoteSig.Set(note)
-				if finalKey != "" && a.panelCtrl != nil {
-					a.panelCtrl.ShortcutHint.Set(finalKey)
-				}
-				a.refreshTrayMenu()
-			})
-		},
-	}
-}
-
-func (a *Application) superShortcutOpts(requested string) desktop.GlobalShortcutOptions {
-	return desktop.GlobalShortcutOptions{
-		ID:          superShortcutID,
-		Description: "Summon or hide myL4uncher Super Panel",
-		OnKeys: func(bound string) {
-			var finalKey string
-			a.hkMu.Lock()
-			if bound != "" {
-				a.activeSuperKey = bound
-				a.superProbing = false
-				finalKey = bound
-				a.hkMu.Unlock()
-			} else if !a.fixedPanelCanvas && a.superProbing && !a.hotkeysPaused && a.activeSuperKey == requested {
-				var remaining []string
-				baseIdx := a.superCandIdx
-				mainKey := a.activeMainKey
-				if baseIdx+1 < len(a.superCandidates) {
-					remaining = append([]string(nil), a.superCandidates[baseIdx+1:]...)
-				}
-				a.hkMu.Unlock()
-
-				desktop.GlobalShortcut.Unregister(requested)
-				boundNext := ""
-				boundOffset := -1
-				for i, nextAcc := range remaining {
-					if nextAcc == mainKey {
-						continue
-					}
-					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.superShortcutOpts(nextAcc), a.onSuperHotkeyPressed); err == nil {
-						boundNext = nextAcc
-						boundOffset = i + 1
-						break
-					}
-				}
-				a.hkMu.Lock()
-				if boundNext != "" {
-					a.superCandIdx = baseIdx + boundOffset
-					a.activeSuperKey = boundNext
-					finalKey = boundNext
-				} else {
-					a.superProbing = false
-				}
-				a.hkMu.Unlock()
-			} else {
-				a.superProbing = false
-				a.hkMu.Unlock()
-			}
-
-			if finalKey != "" {
-				a.broadcastUIUpdate(func() {
-					if a.superCtrl != nil {
-						a.superCtrl.ShortcutHint.Set(finalKey)
-					}
-					a.refreshTrayMenu()
-				})
-			}
-		},
-	}
-}
-
-func (a *Application) registerInitialHotkeys(cfg store.Config) {
-	a.hkMu.Lock()
-	defer a.hkMu.Unlock()
-
-	probeFallbacks := shouldProbeFallbackShortcuts(a.fixedPanelCanvas)
-
-	var mainCandidates []string
-	if cfg.MainShortcut != "" {
-		mainCandidates = append(mainCandidates, cfg.MainShortcut)
-	}
-	if probeFallbacks || len(mainCandidates) == 0 {
-		for _, def := range defaultMainShortcuts {
-			if !slices.Contains(mainCandidates, def) {
-				mainCandidates = append(mainCandidates, def)
-			}
-			if !probeFallbacks {
-				break
-			}
-		}
-	}
-	a.mainCandidates = mainCandidates
-	a.mainProbing = probeFallbacks
-	requestedMain := mainCandidates[0]
-	for idx, acc := range mainCandidates {
-		if err := desktop.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.onMainHotkeyPressed); err == nil {
-			a.mainCandIdx = idx
-			a.activeMainKey = acc
-			a.panelCtrl.ShortcutHint.Set(acc)
-			if acc != requestedMain {
-				note := i18n.T(
-					"提示："+requestedMain+" 已被系统或其他程序占用，当前已自动绑定为 "+acc+"（可在下方重新录制）。",
-					"Note: "+requestedMain+" is held by another app; automatically bound to "+acc+" instead.",
-				)
-				a.portalHotkeyNote = note
-				a.portalNoteSig.Set(note)
-			}
-			break
-		} else {
-			log.Printf("main shortcut %s unavailable: %v", acc, err)
-		}
-	}
-
-	var superCandidates []string
-	if cfg.SuperPanelShortcut != "" {
-		superCandidates = append(superCandidates, cfg.SuperPanelShortcut)
-	}
-	if probeFallbacks || len(superCandidates) == 0 {
-		for _, def := range defaultSuperShortcuts {
-			if !slices.Contains(superCandidates, def) {
-				superCandidates = append(superCandidates, def)
-			}
-			if !probeFallbacks && len(superCandidates) > 0 && superCandidates[0] != a.activeMainKey {
-				break
-			}
-		}
-	}
-	a.superCandidates = superCandidates
-	a.superProbing = probeFallbacks
-	for idx, acc := range superCandidates {
-		if acc == a.activeMainKey {
-			continue
-		}
-		if err := desktop.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(acc), a.onSuperHotkeyPressed); err == nil {
-			a.superCandIdx = idx
-			a.activeSuperKey = acc
-			a.superCtrl.ShortcutHint.Set(acc)
-			break
-		}
-		if !probeFallbacks {
-			break
-		}
-	}
-
-	for code, acc := range cfg.FeatureShortcuts {
-		if acc == "" {
-			continue
-		}
-		cCopy := code
-		opts := desktop.GlobalShortcutOptions{
-			ID:          toolShortcutID(cCopy),
-			Description: "Open myL4uncher tool: " + cCopy,
-		}
-		if err := desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
-			a.onToolHotkeyPressed(cCopy)
-		}); err == nil {
-			a.activeToolKeys[cCopy] = acc
-		}
-	}
-}
-
-// detectSuspendWallJump reports whether wall-clock time jumped significantly
-// ahead of monotonic elapsed time, indicating a system suspend/hibernate wake
-// even when logind PrepareForSleep signals were missed.
-func detectSuspendWallJump(wallDelta, monoDelta time.Duration) bool {
-	return wallDelta-monoDelta > 15*time.Second
-}
-
-func (a *Application) startSleepWakeWatchdog() {
-	go func() {
-		prev := time.Now()
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for now := range ticker.C {
-			wallDelta := now.Round(0).Sub(prev.Round(0))
-			monoDelta := now.Sub(prev)
-			prev = now
-			if detectSuspendWallJump(wallDelta, monoDelta) {
-				a.schedulePostResumeRecovery("clock-jump")
-			}
-		}
-	}()
-}
-
-func (a *Application) schedulePostResumeRecovery(reason string) {
-	seq := a.resumeSeq.Add(1)
-	time.AfterFunc(1500*time.Millisecond, func() {
-		if a.resumeSeq.Load() != seq {
-			return
-		}
-		a.recoverAfterSystemResume(reason)
-	})
-}
-
-func (a *Application) recoverAfterSystemResume(reason string) {
-	if a.hkPausedAtomic.Load() {
-		return
-	}
-	nowNS := time.Now().UnixNano()
-	prevNS := a.lastResumeAtNS.Load()
-	if prevNS > 0 && time.Duration(nowNS-prevNS) < 4*time.Second {
-		return
-	}
-	if !a.lastResumeAtNS.CompareAndSwap(prevNS, nowNS) {
-		return
-	}
-
-	a.hkMu.Lock()
-	if a.hotkeysPaused {
-		a.hkMu.Unlock()
-		return
-	}
-	mainKey := a.activeMainKey
-	superKey := a.activeSuperKey
-	toolKeys := make(map[string]string, len(a.activeToolKeys))
-	for code, acc := range a.activeToolKeys {
-		if acc != "" {
-			toolKeys[code] = acc
-		}
-	}
-	a.hkMu.Unlock()
-
-	if mainKey == "" && superKey == "" && len(toolKeys) == 0 {
-		return
-	}
-
-	log.Printf("myL4uncher refreshing global shortcuts after %s", reason)
-	desktop.GlobalShortcut.UnregisterAll()
-
-	if mainKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(mainKey, a.mainShortcutOpts(mainKey), a.onMainHotkeyPressed)
-	}
-	if superKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(superKey, a.superShortcutOpts(superKey), a.onSuperHotkeyPressed)
-	}
-	for code, acc := range toolKeys {
-		cCopy := code
-		opts := desktop.GlobalShortcutOptions{
-			ID:          toolShortcutID(cCopy),
-			Description: "Open myL4uncher tool: " + cCopy,
-		}
-		_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
-			a.onToolHotkeyPressed(cCopy)
-		})
-	}
-	if a.panelPres != nil && a.hasPanelTopAnchor {
-		a.panelPres.SyncRule(a.panelTopX, a.panelTopY, true)
-	}
-}
-
-func (a *Application) pauseHotkeys(paused bool) {
-	a.hkMu.Lock()
-	defer a.hkMu.Unlock()
-	if a.hotkeysPaused == paused {
-		return
-	}
-	a.hotkeysPaused = paused
-	a.hkPausedAtomic.Store(paused)
-	if a.fixedPanelCanvas {
-		// Preserve the active Wayland desktop shortcut session without tearing down
-		// and re-injecting portal registrations during shortcut recorder focus changes.
-		return
-	}
-	if paused {
-		if a.activeMainKey != "" {
-			desktop.GlobalShortcut.Unregister(a.activeMainKey)
-		}
-		if a.activeSuperKey != "" {
-			desktop.GlobalShortcut.Unregister(a.activeSuperKey)
-		}
-		for _, acc := range a.activeToolKeys {
-			if acc != "" {
-				desktop.GlobalShortcut.Unregister(acc)
-			}
-		}
-		return
-	}
-	if a.activeMainKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.onMainHotkeyPressed)
-	}
-	if a.activeSuperKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.onSuperHotkeyPressed)
-	}
-	for code, acc := range a.activeToolKeys {
-		cCopy := code
-		if acc != "" {
-			opts := desktop.GlobalShortcutOptions{
-				ID:          toolShortcutID(cCopy),
-				Description: "Open myL4uncher tool: " + cCopy,
-			}
-			_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
-				a.onToolHotkeyPressed(cCopy)
-			})
-		}
-	}
-}
-
-func (a *Application) rebindMainHotkey(accel string) error {
-	a.hkMu.Lock()
-	a.mainProbing = false
-	prev := a.activeMainKey
-	if accel != "" && accel == prev && a.portalHotkeyNote == "" {
-		a.hkMu.Unlock()
-		return nil
-	}
-	live := !a.hotkeysPaused || a.fixedPanelCanvas
-	if prev != "" && live {
-		desktop.GlobalShortcut.Unregister(prev)
-	}
-	if a.fixedPanelCanvas {
-		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, mainShortcutID)
-	}
-	a.portalHotkeyNote = ""
-	if accel == "" {
-		a.activeMainKey = ""
-		a.hkMu.Unlock()
-		a.portalNoteSig.Set("")
-		a.panelCtrl.ShortcutHint.Set("")
-		a.refreshTrayMenu()
-		return nil
-	}
-	if live {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.onMainHotkeyPressed); err != nil {
-			if prev != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.mainShortcutOpts(prev), a.onMainHotkeyPressed); rbErr != nil {
-					a.activeMainKey = ""
-				}
-			}
-			a.hkMu.Unlock()
-			return err
-		}
-	}
-	a.activeMainKey = accel
-	a.hkMu.Unlock()
-	a.portalNoteSig.Set("")
-	a.panelCtrl.ShortcutHint.Set(accel)
-	a.refreshTrayMenu()
-	return nil
-}
-
-func (a *Application) rebindSuperHotkey(accel string) error {
-	a.hkMu.Lock()
-	a.superProbing = false
-	prev := a.activeSuperKey
-	if accel != "" && accel == prev {
-		a.hkMu.Unlock()
-		return nil
-	}
-	live := !a.hotkeysPaused || a.fixedPanelCanvas
-	if prev != "" && live {
-		desktop.GlobalShortcut.Unregister(prev)
-	}
-	if a.fixedPanelCanvas {
-		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, superShortcutID)
-	}
-	if accel == "" {
-		a.activeSuperKey = ""
-		a.hkMu.Unlock()
-		a.superCtrl.ShortcutHint.Set("")
-		a.refreshTrayMenu()
-		return nil
-	}
-	if live {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(accel), a.onSuperHotkeyPressed); err != nil {
-			if prev != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.superShortcutOpts(prev), a.onSuperHotkeyPressed); rbErr != nil {
-					a.activeSuperKey = ""
-				}
-			}
-			a.hkMu.Unlock()
-			return err
-		}
-	}
-	a.activeSuperKey = accel
-	a.hkMu.Unlock()
-	a.superCtrl.ShortcutHint.Set(accel)
-	a.refreshTrayMenu()
-	return nil
-}
-
-func (a *Application) rebindToolHotkey(featureCode, accel string) error {
-	a.hkMu.Lock()
-	defer a.hkMu.Unlock()
-	old := a.activeToolKeys[featureCode]
-	if accel != "" && accel == old {
-		return nil
-	}
-	live := !a.hotkeysPaused || a.fixedPanelCanvas
-	if old != "" && live {
-		desktop.GlobalShortcut.Unregister(old)
-	}
-	scID := toolShortcutID(featureCode)
-	if a.fixedPanelCanvas {
-		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, scID)
-	}
-	if accel == "" {
-		delete(a.activeToolKeys, featureCode)
-		return nil
-	}
-	opts := desktop.GlobalShortcutOptions{
-		ID:          scID,
-		Description: "Open myL4uncher tool: " + featureCode,
-	}
-	if live {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, opts, func() {
-			a.onToolHotkeyPressed(featureCode)
-		}); err == nil {
-			a.activeToolKeys[featureCode] = accel
-			return nil
-		} else {
-			if old != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(old, opts, func() {
-					a.onToolHotkeyPressed(featureCode)
-				}); rbErr != nil {
-					delete(a.activeToolKeys, featureCode)
-				}
-			}
-			return err
-		}
-	}
-	a.activeToolKeys[featureCode] = accel
-	return nil
-}
-
 // --- Non-Blocking Clipboard Observation ---
 
 func (a *Application) safeCopyText(text string) {
@@ -1877,8 +870,6 @@ func (a *Application) safeCopyText(text string) {
 	a.clipStore.AddText(text)
 }
 
-// startClipboardDaemon atomically marks clipDirty on change without performing synchronous
-// blocking clipboard reads inside the OS notification callback.
 func (a *Application) startClipboardDaemon() {
 	a.clipDirty.Store(true)
 
@@ -1925,8 +916,6 @@ func (a *Application) readLiveClipboardPayload() core.Payload {
 	return payload
 }
 
-// readClipboardFormatChecked checks advertised formats via desktop.PreferredFormat
-// before requesting the single preferred representation via desktop.Clipboard.Read.
 func (a *Application) readClipboardFormatChecked(recordToStore bool) core.Payload {
 	if !a.clipReading.CompareAndSwap(false, true) {
 		return core.Payload{}
@@ -2137,7 +1126,6 @@ func buildTrayIconPNG() []byte {
 		}
 	}
 
-	// Sharp geometric lightning bolt glyph
 	pointInTri := func(px, py, ax, ay, bx, by, cx, cy float64) bool {
 		d1 := (px-bx)*(ay-by) - (ax-bx)*(py-by)
 		d2 := (px-cx)*(by-cy) - (bx-cx)*(py-cy)

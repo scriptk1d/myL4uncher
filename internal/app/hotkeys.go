@@ -1,0 +1,471 @@
+package app
+
+import (
+	"log"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
+	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/nothing/desktop"
+)
+
+const (
+	linuxAppDesktopSlug = "io.github.scriptk1d.myl4uncher"
+	mainShortcutID      = "toggle-main-panel"
+	superShortcutID     = "toggle-super-panel"
+)
+
+var (
+	defaultMainShortcuts  = []string{"Alt+Space", "Alt+Shift+Space", "CmdOrCtrl+Alt+Shift+Space"}
+	defaultSuperShortcuts = []string{"Alt+Shift+C", "Ctrl+Space", "CmdOrCtrl+Shift+Space"}
+)
+
+func toolShortcutID(featureCode string) string {
+	return "tool-" + strings.ReplaceAll(featureCode, ".", "-")
+}
+
+func shouldProbeFallbackShortcuts(waylandSession bool) bool {
+	return !waylandSession
+}
+
+func formatUnboundMainShortcutNote(requested string) string {
+	return i18n.T(
+		"提示："+requested+" 当前已被系统默认搜索或其他程序占用。可在系统设置 → 快捷键中为 myL4uncher 指定快捷键，或在下方直接点击录制新热键（如 Alt+Shift+Space）。",
+		"Note: "+requested+" is currently used by a system shortcut or another app. Assign a shortcut for myL4uncher in System Settings -> Shortcuts, or click below to record a new shortcut (such as Alt+Shift+Space).",
+	)
+}
+
+func (a *Application) onMainHotkeyPressed() {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	a.ToggleMain()
+}
+
+func (a *Application) onSuperHotkeyPressed() {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	a.ToggleSuperPanel()
+}
+
+func (a *Application) onToolHotkeyPressed(featureCode string) {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
+}
+
+func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutOptions {
+	return desktop.GlobalShortcutOptions{
+		ID:          mainShortcutID,
+		Description: "Summon or hide myL4uncher search bar",
+		OnKeys: func(bound string) {
+			var note string
+			var finalKey string
+			a.hkMu.Lock()
+			if bound != "" {
+				a.activeMainKey = bound
+				finalKey = bound
+				a.portalHotkeyNote = ""
+			} else {
+				note = formatUnboundMainShortcutNote(requested)
+				a.portalHotkeyNote = note
+			}
+			a.hkMu.Unlock()
+
+			a.broadcastUIUpdate(func() {
+				if a.portalNoteSig != nil {
+					a.portalNoteSig.Set(note)
+				}
+				if finalKey != "" && a.panelCtrl != nil {
+					a.panelCtrl.ShortcutHint.Set(finalKey)
+				}
+				a.refreshTrayMenu()
+			})
+		},
+	}
+}
+
+func (a *Application) superShortcutOpts() desktop.GlobalShortcutOptions {
+	return desktop.GlobalShortcutOptions{
+		ID:          superShortcutID,
+		Description: "Summon or hide myL4uncher Super Panel",
+		OnKeys: func(bound string) {
+			if bound == "" {
+				return
+			}
+			a.hkMu.Lock()
+			a.activeSuperKey = bound
+			a.hkMu.Unlock()
+			a.broadcastUIUpdate(func() {
+				if a.superCtrl != nil {
+					a.superCtrl.ShortcutHint.Set(bound)
+				}
+				a.refreshTrayMenu()
+			})
+		},
+	}
+}
+
+func buildShortcutCandidates(configured string, defaults []string, allowFallbacks bool) []string {
+	var out []string
+	if configured != "" {
+		out = append(out, configured)
+	}
+	if allowFallbacks || len(out) == 0 {
+		for _, d := range defaults {
+			if !slices.Contains(out, d) {
+				out = append(out, d)
+			}
+			if !allowFallbacks && len(out) > 0 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (a *Application) registerInitialHotkeys(cfg store.Config) {
+	a.hkMu.Lock()
+	defer a.hkMu.Unlock()
+
+	allowFallbacks := shouldProbeFallbackShortcuts(a.waylandSession)
+
+	mainCands := buildShortcutCandidates(strings.TrimSpace(cfg.MainShortcut), defaultMainShortcuts, allowFallbacks)
+	var mainBound string
+	for idx, acc := range mainCands {
+		if err := desktop.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.onMainHotkeyPressed); err == nil {
+			mainBound = acc
+			if idx > 0 && !a.waylandSession {
+				first := mainCands[0]
+				note := i18n.T(
+					"提示："+first+" 已被系统占用，当前已自动绑定备用热键 "+acc+"。",
+					"Note: "+first+" is unavailable; bound fallback "+acc+" instead.",
+				)
+				a.portalHotkeyNote = note
+				if a.portalNoteSig != nil {
+					a.portalNoteSig.Set(note)
+				}
+			}
+			break
+		}
+	}
+	if mainBound != "" {
+		a.activeMainKey = mainBound
+		if a.panelCtrl != nil {
+			a.panelCtrl.ShortcutHint.Set(mainBound)
+		}
+	} else if len(mainCands) > 0 {
+		note := formatUnboundMainShortcutNote(mainCands[0])
+		a.portalHotkeyNote = note
+		if a.portalNoteSig != nil {
+			a.portalNoteSig.Set(note)
+		}
+	}
+
+	superCands := buildShortcutCandidates(strings.TrimSpace(cfg.SuperPanelShortcut), defaultSuperShortcuts, allowFallbacks)
+	for _, acc := range superCands {
+		if acc == a.activeMainKey {
+			continue
+		}
+		if err := desktop.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(), a.onSuperHotkeyPressed); err == nil {
+			a.activeSuperKey = acc
+			if a.superCtrl != nil {
+				a.superCtrl.ShortcutHint.Set(acc)
+			}
+			break
+		}
+	}
+
+	for code, acc := range cfg.FeatureShortcuts {
+		acc = strings.TrimSpace(acc)
+		if acc == "" || acc == a.activeMainKey || acc == a.activeSuperKey {
+			continue
+		}
+		cCopy := code
+		opts := desktop.GlobalShortcutOptions{
+			ID:          toolShortcutID(cCopy),
+			Description: "Open myL4uncher tool: " + cCopy,
+		}
+		if err := desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+			a.onToolHotkeyPressed(cCopy)
+		}); err == nil {
+			a.activeToolKeys[cCopy] = acc
+		}
+	}
+}
+
+func (a *Application) pauseHotkeys(paused bool) {
+	a.hkMu.Lock()
+	defer a.hkMu.Unlock()
+	if a.hotkeysPaused == paused {
+		return
+	}
+	a.hotkeysPaused = paused
+	a.hkPausedAtomic.Store(paused)
+	if a.waylandSession {
+		// Keep the Wayland desktop shortcut session alive across ShortcutRecorder focus
+		// transitions so portal registrations are never torn down or re-prompted.
+		return
+	}
+	if paused {
+		if a.activeMainKey != "" {
+			desktop.GlobalShortcut.Unregister(a.activeMainKey)
+		}
+		if a.activeSuperKey != "" {
+			desktop.GlobalShortcut.Unregister(a.activeSuperKey)
+		}
+		for _, acc := range a.activeToolKeys {
+			if acc != "" {
+				desktop.GlobalShortcut.Unregister(acc)
+			}
+		}
+		return
+	}
+	if a.activeMainKey != "" {
+		_ = desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.onMainHotkeyPressed)
+	}
+	if a.activeSuperKey != "" {
+		_ = desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(), a.onSuperHotkeyPressed)
+	}
+	for code, acc := range a.activeToolKeys {
+		cCopy := code
+		if acc != "" {
+			opts := desktop.GlobalShortcutOptions{
+				ID:          toolShortcutID(cCopy),
+				Description: "Open myL4uncher tool: " + cCopy,
+			}
+			_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+				a.onToolHotkeyPressed(cCopy)
+			})
+		}
+	}
+}
+
+func (a *Application) rebindMainHotkey(accel string) error {
+	accel = strings.TrimSpace(accel)
+	a.hkMu.Lock()
+	prev := a.activeMainKey
+	if accel != "" && accel == prev && a.portalHotkeyNote == "" {
+		a.hkMu.Unlock()
+		return nil
+	}
+	live := !a.hotkeysPaused || a.waylandSession
+	if prev != "" && live {
+		desktop.GlobalShortcut.Unregister(prev)
+	}
+	if a.waylandSession {
+		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, mainShortcutID)
+	}
+	a.portalHotkeyNote = ""
+	if accel == "" {
+		a.activeMainKey = ""
+		a.hkMu.Unlock()
+		if a.portalNoteSig != nil {
+			a.portalNoteSig.Set("")
+		}
+		if a.panelCtrl != nil {
+			a.panelCtrl.ShortcutHint.Set("")
+		}
+		a.refreshTrayMenu()
+		return nil
+	}
+	if live {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.onMainHotkeyPressed); err != nil {
+			if prev != "" {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.mainShortcutOpts(prev), a.onMainHotkeyPressed); rbErr != nil {
+					a.activeMainKey = ""
+				}
+			}
+			a.hkMu.Unlock()
+			return err
+		}
+	}
+	a.activeMainKey = accel
+	a.hkMu.Unlock()
+	if a.portalNoteSig != nil {
+		a.portalNoteSig.Set("")
+	}
+	if a.panelCtrl != nil {
+		a.panelCtrl.ShortcutHint.Set(accel)
+	}
+	a.refreshTrayMenu()
+	return nil
+}
+
+func (a *Application) rebindSuperHotkey(accel string) error {
+	accel = strings.TrimSpace(accel)
+	a.hkMu.Lock()
+	prev := a.activeSuperKey
+	if accel != "" && accel == prev {
+		a.hkMu.Unlock()
+		return nil
+	}
+	live := !a.hotkeysPaused || a.waylandSession
+	if prev != "" && live {
+		desktop.GlobalShortcut.Unregister(prev)
+	}
+	if a.waylandSession {
+		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, superShortcutID)
+	}
+	if accel == "" {
+		a.activeSuperKey = ""
+		a.hkMu.Unlock()
+		if a.superCtrl != nil {
+			a.superCtrl.ShortcutHint.Set("")
+		}
+		a.refreshTrayMenu()
+		return nil
+	}
+	if live {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(), a.onSuperHotkeyPressed); err != nil {
+			if prev != "" {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.superShortcutOpts(), a.onSuperHotkeyPressed); rbErr != nil {
+					a.activeSuperKey = ""
+				}
+			}
+			a.hkMu.Unlock()
+			return err
+		}
+	}
+	a.activeSuperKey = accel
+	a.hkMu.Unlock()
+	if a.superCtrl != nil {
+		a.superCtrl.ShortcutHint.Set(accel)
+	}
+	a.refreshTrayMenu()
+	return nil
+}
+
+func (a *Application) rebindToolHotkey(featureCode, accel string) error {
+	accel = strings.TrimSpace(accel)
+	a.hkMu.Lock()
+	defer a.hkMu.Unlock()
+	old := a.activeToolKeys[featureCode]
+	if accel != "" && accel == old {
+		return nil
+	}
+	live := !a.hotkeysPaused || a.waylandSession
+	if old != "" && live {
+		desktop.GlobalShortcut.Unregister(old)
+	}
+	scID := toolShortcutID(featureCode)
+	if a.waylandSession {
+		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, scID)
+	}
+	if accel == "" {
+		delete(a.activeToolKeys, featureCode)
+		return nil
+	}
+	opts := desktop.GlobalShortcutOptions{
+		ID:          scID,
+		Description: "Open myL4uncher tool: " + featureCode,
+	}
+	if live {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, opts, func() {
+			a.onToolHotkeyPressed(featureCode)
+		}); err != nil {
+			if old != "" {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(old, opts, func() {
+					a.onToolHotkeyPressed(featureCode)
+				}); rbErr != nil {
+					delete(a.activeToolKeys, featureCode)
+				}
+			}
+			return err
+		}
+	}
+	a.activeToolKeys[featureCode] = accel
+	return nil
+}
+
+// detectSuspendWallJump reports whether wall-clock time jumped significantly ahead of
+// monotonic elapsed time, indicating a system suspend/hibernate wake.
+func detectSuspendWallJump(wallDelta, monoDelta time.Duration) bool {
+	return wallDelta-monoDelta > 15*time.Second
+}
+
+func (a *Application) startSleepWakeWatchdog() {
+	go func() {
+		prev := time.Now()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			wallDelta := now.Round(0).Sub(prev.Round(0))
+			monoDelta := now.Sub(prev)
+			prev = now
+			if detectSuspendWallJump(wallDelta, monoDelta) {
+				a.schedulePostResumeRecovery("clock-jump")
+			}
+		}
+	}()
+}
+
+func (a *Application) schedulePostResumeRecovery(reason string) {
+	seq := a.resumeSeq.Add(1)
+	time.AfterFunc(1500*time.Millisecond, func() {
+		if a.resumeSeq.Load() != seq {
+			return
+		}
+		a.recoverAfterSystemResume(reason)
+	})
+}
+
+func (a *Application) recoverAfterSystemResume(reason string) {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	nowNS := time.Now().UnixNano()
+	prevNS := a.lastResumeAtNS.Load()
+	if prevNS > 0 && time.Duration(nowNS-prevNS) < 4*time.Second {
+		return
+	}
+	if !a.lastResumeAtNS.CompareAndSwap(prevNS, nowNS) {
+		return
+	}
+
+	a.hkMu.Lock()
+	if a.hotkeysPaused {
+		a.hkMu.Unlock()
+		return
+	}
+	mainKey := a.activeMainKey
+	superKey := a.activeSuperKey
+	toolKeys := make(map[string]string, len(a.activeToolKeys))
+	for code, acc := range a.activeToolKeys {
+		if acc != "" {
+			toolKeys[code] = acc
+		}
+	}
+	a.hkMu.Unlock()
+
+	if mainKey == "" && superKey == "" && len(toolKeys) == 0 {
+		return
+	}
+
+	log.Printf("myL4uncher refreshing global shortcuts after %s", reason)
+	desktop.GlobalShortcut.UnregisterAll()
+
+	if mainKey != "" {
+		_ = desktop.GlobalShortcut.RegisterWith(mainKey, a.mainShortcutOpts(mainKey), a.onMainHotkeyPressed)
+	}
+	if superKey != "" {
+		_ = desktop.GlobalShortcut.RegisterWith(superKey, a.superShortcutOpts(), a.onSuperHotkeyPressed)
+	}
+	for code, acc := range toolKeys {
+		cCopy := code
+		opts := desktop.GlobalShortcutOptions{
+			ID:          toolShortcutID(cCopy),
+			Description: "Open myL4uncher tool: " + cCopy,
+		}
+		_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+			a.onToolHotkeyPressed(cCopy)
+		})
+	}
+	if a.panelPres != nil {
+		a.panelPres.SyncRule(a.anchorX, a.anchorY, true)
+	}
+}
