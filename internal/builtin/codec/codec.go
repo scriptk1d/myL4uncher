@@ -480,9 +480,11 @@ func (js *jsonSession) Render() {
 			uikit.SecondaryButtonSM(i18n.TFunc("反转义", "Unescape"), func() {
 				js.applyTransform(unescapeJSONText, "Unescaped string")
 			})
-			uikit.SecondaryButtonSM(i18n.TFunc("加载文件…", "File…"), js.openJSONFile)
+			uikit.SecondaryButtonSM(i18n.TFunc("打开文件", "Open File"), js.openJSONFile)
 
-			uikit.SearchInput(js.pathQuery, i18n.TFunc("JSONPath 路径提取 (如 user.name / items[0].id)…", "JSONPath query (e.g. user.name / items[0].id)…"), js.evaluatePathQuery)
+			ui.Box().Style(s.Grow(1), s.MinWidth(220)).Children(func() {
+				uikit.SearchInput(js.pathQuery, i18n.TFunc("JSONPath 路径提取 (如 user.name / items[0].id)…", "JSONPath query (e.g. user.name / items[0].id)…"), js.evaluatePathQuery)
+			})
 
 			uikit.SecondaryButtonSM(i18n.TFunc("示例", "Sample"), func() {
 				sample := "{\n  \"project\": \"myL4uncher\",\n  \"version\": \"1.0.0\",\n  \"features\": [\n    {\"id\": \"crypto\", \"ops\": 83},\n    {\"id\": \"keepass\", \"kdbx\": \"4.0\"}\n  ]\n}"
@@ -712,6 +714,10 @@ func newDiffSession(ctx core.SessionContext) *diffSession {
 	} else {
 		leftText = seedTextFromContext(ctx, "diff")
 	}
+	if leftText == "" && rightText == "" {
+		leftText = "{\n  \"name\": \"myL4uncher\",\n  \"version\": \"0.4.3\",\n  \"theme\": \"dark\",\n  \"shortcut\": \"Alt+Space\"\n}\n"
+		rightText = "{\n  \"name\": \"myL4uncher\",\n  \"version\": \"0.4.4\",\n  \"theme\": \"system\",\n  \"shortcut\": \"Alt+Space\",\n  \"position\": \"top-center\"\n}\n"
+	}
 	oldBuf := code.NewBuffer(leftText)
 	newBuf := code.NewBuffer(rightText)
 	if ctx.SubPlaceholder != nil {
@@ -793,8 +799,12 @@ func (ds *diffSession) Render() {
 		ui.Row().Style(uikit.ToolbarRow, s.Wrap(true)).Children(func() {
 			uikit.SecondaryButtonSM(i18n.TFunc("粘贴左侧", "Paste Left"), func() { ds.oldBuf.Set(desktop.Clipboard.ReadText()) })
 			uikit.SecondaryButtonSM(i18n.TFunc("粘贴右侧", "Paste Right"), func() { ds.newBuf.Set(desktop.Clipboard.ReadText()) })
-			uikit.SecondaryButtonSM(i18n.TFunc("左文件…", "Left File…"), func() { ds.pickFileInto(ds.oldBuf) })
-			uikit.SecondaryButtonSM(i18n.TFunc("右文件…", "Right File…"), func() { ds.pickFileInto(ds.newBuf) })
+			uikit.SecondaryButtonSM(i18n.TFunc("左文件", "Left File"), func() { ds.pickFileInto(ds.oldBuf) })
+			uikit.SecondaryButtonSM(i18n.TFunc("右文件", "Right File"), func() { ds.pickFileInto(ds.newBuf) })
+			uikit.SecondaryButtonSM(i18n.TFunc("示例", "Sample"), func() {
+				ds.oldBuf.Set("{\n  \"name\": \"myL4uncher\",\n  \"version\": \"0.4.3\",\n  \"theme\": \"dark\",\n  \"shortcut\": \"Alt+Space\"\n}\n")
+				ds.newBuf.Set("{\n  \"name\": \"myL4uncher\",\n  \"version\": \"0.4.4\",\n  \"theme\": \"system\",\n  \"shortcut\": \"Alt+Space\",\n  \"position\": \"top-center\"\n}\n")
+			})
 			uikit.SecondaryButtonSM(i18n.TFunc("左右交换", "Swap"), func() {
 				a, b := ds.oldBuf.String(), ds.newBuf.String()
 				ds.oldBuf.Set(b)

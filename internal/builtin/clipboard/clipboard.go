@@ -80,6 +80,7 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 	sess.previewState = &code.State{
 		Buffer:   sess.previewBuf,
 		ReadOnly: true,
+		SoftWrap: true,
 	}
 	sess.unsub = p.clipStore.OnChange(func() {
 		sess.refreshSignal()

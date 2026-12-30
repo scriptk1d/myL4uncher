@@ -391,6 +391,7 @@ func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en s
 				s.Padding(0, 10),
 				s.Gap(8),
 				s.Align(s.Center),
+				s.Justify(s.Start),
 				s.Radius(0),
 				s.Background(bg),
 				s.BorderWidth(0, 0, 0, 2),
@@ -633,7 +634,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 
 		// UI Zoom (from `nothing/components.ZoomController`)
 		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.TFunc("界面缩放比例 (UI Zoom)", "Interface Zoom Scale")).Style(s.Grow(1), s.MinWidth(150), s.FontSize(12.5))
+			ui.Text(i18n.TFunc("界面缩放比例", "Interface Zoom Scale")).Style(s.Grow(1), s.MinWidth(150), s.FontSize(12.5))
 			ui.SelectNamed(sc.zoomPct, []string{"80", "90", "100", "110", "125", "150"}, func(v string) string {
 				p, _ := strconv.Atoi(v)
 				return components.FormatZoomMultiplier(p)
@@ -1526,7 +1527,7 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			if bmp := appicon.Bitmap64(); bmp != nil {
 				ui.Image(bmp).Style(s.Width(40), s.Height(40), s.Radius(0))
 			}
-			uikit.SectionHeader(uikit.IconBolt, "myL4uncher", i18n.T("桌面快速启动器与效率工具箱", "Desktop Launcher & Productivity Suite"), nil)
+			uikit.SectionHeader(nil, "myL4uncher", i18n.T("桌面快速启动器与效率工具箱", "Desktop Launcher & Productivity Suite"), nil)
 		})
 		ui.Text(i18n.TFunc(
 			"集应用快速启动、智能计算、剪贴板管理、加解密与编码、KeePass 密码库、便签笔记、局域网文件共享与网络诊断于一体的桌面效率工具。",

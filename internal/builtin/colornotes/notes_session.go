@@ -924,12 +924,12 @@ func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActi
 func (ns *notesSession) renderRightWorkspace() {
 	ui.Column().Style(s.Grow(1), s.Width(0), s.Height(s.Fill), s.Gap(0)).Children(func() {
 		// Row 1: Primary document & encryption/sync toolbar
-		ui.Row().Style(uikit.ToolbarRow, s.Background(s.Palette.Surface), s.Wrap(false)).Children(func() {
+		ui.Row().Style(uikit.ToolbarRow, s.Background(s.Palette.Surface), s.Wrap(true)).Children(func() {
 			ui.TextInput(ns.titleDraft).
 				Placeholder(i18n.TFunc("笔记文件名…", "Note filename…")).
 				OnSubmit(ns.applyNoteRenameOrMove).
 				Label("Note filename").
-				Style(uikit.SquareInput, s.Width(164), s.FontSize(12.5))
+				Style(uikit.SquareInput, s.Width(140), s.FontSize(12.5))
 
 			ui.Dynamic(func() {
 				folders := ns.folders.Get()
@@ -941,7 +941,7 @@ func (ns *notesSession) renderRightWorkspace() {
 						return i18n.T("/ (根目录)", "/ (Root)")
 					}
 					return v
-				}).Label("Category folder").Style(uikit.SquareControl, s.Width(136))
+				}).Label("Category folder").Style(uikit.SquareControl, s.Width(120))
 			})
 
 			uikit.SecondaryButtonSM(i18n.TFunc("重命名", "Save Name"), ns.applyNoteRenameOrMove)
@@ -1048,6 +1048,7 @@ func (ns *notesSession) renderRightWorkspace() {
 				s.Gap(6),
 				s.Align(s.Center),
 				s.Width(s.Fill),
+				s.Wrap(true),
 				s.Background(s.Palette.Background),
 			).Children(func() {
 				ui.Text("MD").Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
@@ -1181,7 +1182,7 @@ func (ns *notesSession) renderRightWorkspace() {
 				if !ok {
 					return ""
 				}
-				modeTag := i18n.T("原生 Markdown (.md)", "Native Markdown (.md)")
+				modeTag := i18n.T("Markdown", "Markdown")
 				if cur.Encrypted {
 					if cur.Unlocked {
 						modeTag = i18n.T("AES-256-GCM 加密存储 (已解锁)", "AES-256-GCM Encrypted (Unlocked)")
@@ -1203,9 +1204,9 @@ func (ns *notesSession) renderRightWorkspace() {
 				words := len(strings.Fields(txt))
 				chars := len([]rune(txt))
 				if i18n.IsZH() {
-					return fmt.Sprintf("无符号自动补全  ·  %d 行  ·  %d 词  ·  %d 字符", lines, words, chars)
+					return fmt.Sprintf("%d 行 · %d 词 · %d 字", lines, words, chars)
 				}
-				return fmt.Sprintf("Auto-Pair OFF  ·  %d lines  ·  %d words  ·  %d chars", lines, words, chars)
+				return fmt.Sprintf("%d lines · %d words · %d chars", lines, words, chars)
 			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Font("monospace"), s.SingleLine(true))
 		})
 	})

@@ -227,12 +227,13 @@ func (cs *colorSession) Render() {
 		})
 	}
 
-	ui.Row().Style(uikit.PageFill, s.Padding(14, 16), s.Gap(18)).Children(func() {
+	ui.Row().Style(uikit.PageFill, s.Padding(14, 16), s.Gap(16), s.Align(s.Start)).Children(func() {
 		ui.Column().Style(s.Gap(10), s.NoShrink(true)).Children(func() {
 			ui.ColorPicker(cs.color)
 		})
-		ui.ScrollView().Style(s.Grow(1), s.Gap(8)).Children(func() {
+		ui.ScrollView().Style(s.Grow(1), s.Height(s.Fill), s.Padding(0, 0, 8, 0)).Children(func() {
 			// Reactive Dynamic block follows cs.color.Get() at 60fps as user drags picker!
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Dynamic(func() {
 				cpLbl := i18n.T("复制", "Copy")
 				col := cs.color.Get()
@@ -254,7 +255,7 @@ func (cs *colorSession) Render() {
 
 				ui.Box().Style(
 					s.Width(s.Fill),
-					s.Height(48),
+					s.Height(40),
 					s.Radius(0),
 					s.BorderWidth(1),
 					s.BorderColor(s.Palette.Border),
@@ -286,10 +287,11 @@ func (cs *colorSession) Render() {
 				}
 				uikit.RenderKVCard(
 					"WCAG Contrast",
-					fmt.Sprintf("White %.2f:1 (%s)  ·  Black %.2f:1 (%s)", whiteContrast, wcagTag(whiteContrast), blackContrast, wcagTag(blackContrast)),
+					fmt.Sprintf("W %.2f (%s) · B %.2f (%s)", whiteContrast, wcagTag(whiteContrast), blackContrast, wcagTag(blackContrast)),
 					cpLbl,
 					cs.copyColorValue,
 				)
+			})
 			})
 		})
 	})

@@ -14,7 +14,7 @@ import (
 
 const (
 	SuperPanelWidth  = 360
-	SuperPanelHeight = 410
+	SuperPanelHeight = 406
 )
 
 // SuperPanelController drives the cursor-anchored context quick-action panel.

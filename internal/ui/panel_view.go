@@ -728,7 +728,7 @@ func (p *PanelController) renderOmniBar() {
 							ui.Icon(ic).Style(s.Width(13), s.Height(13))
 						}
 						ui.Text(sess.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
-						ui.Text("×").Style(s.FontSize(13), s.TextColor(s.Palette.AccentText))
+						ui.Text("×").Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent))
 					})
 
 					subInp := ui.TextInput(p.SubInput).

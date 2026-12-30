@@ -4,6 +4,12 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.4.5 -- Full 20-Screen UI Audit & Polish, Illustrated Bilingual Manuals & Standardized Release Artifacts
+
+- **Comprehensive 20-Screen UI Visual Audit & Layout Polish**: Inspected and refined every panel across the launcher, built-in tools, and Settings Center—fixing sidebar navigation alignment, removing duplicate About header badges and internal engineering jargon from OSS Sync copy, improving active tool-chip close button contrast, eliminating Super Panel bottom-row clipping (`406px` exact fit), enabling soft-wrap in Clipboard History previews, tightening Color Converter card spacing and WCAG contrast badges, enabling toolbar wrapping in Quick Notes, adding empty-history expression examples to the Calculator, preventing JSONPath search bar squishing, and seeding editable sample diffs in Text Diff.
+- **20 Verified UI Screenshots & Illustrated Bilingual User Manuals**: Added 20 verified UI screenshots under `docs/assets/screenshots/` (with an opt-in regeneration test `internal/ui/screenshot_audit_test.go`) and embedded them across all 5 English and 5 Simplified Chinese user manual chapters (`docs/en/manual/` and `docs/zh-CN/manual/`).
+- **Standardized Cross-Platform Release Artifact Naming**: Aligned all GitHub Release binary, archive, and installer filenames across Linux, macOS, and Windows with the canonical `<app>-v<version>-<os>-<arch>[-<variant>].<ext>` convention and updated getting-started download instructions in both English and Simplified Chinese.
+
 ## v0.4.4 -- Linux Wayland Global Shortcut Reliability, Duplicate Entry Cleanup & Floating Panel Visibility
 
 - **Reliable `Alt+Space` Global Shortcut Summon on Linux Wayland**: Unified the Linux desktop entry and global-shortcut registration identity (`myl4uncher`), automatically removing legacy mixed-case `.desktop` entries and cleaning up stale inactive duplicate shortcut components so `Alt+Space`, `Alt+Shift+C`, and direct tool shortcuts bind cleanly under a single `myL4uncher` entry in System Settings.

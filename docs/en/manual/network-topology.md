@@ -4,6 +4,8 @@
 
 ## HTTP Local File Share (`share`)
 
+![HTTP Local File Share](../../assets/screenshots/lan-fileshare.png)
+
 Type `share` to turn any folder on your computer into a temporary web file server for colleagues, phones, or virtual machines on the same network:
 
 1. **Pick a Folder & Network Address**: Choose the directory to share, bind to **All Interfaces (`0.0.0.0`)** (which lists clickable LAN URLs for every active Wi-Fi/Ethernet/VPN adapter) or **Localhost**, and choose a port.
@@ -15,6 +17,8 @@ Type `share` to turn any folder on your computer into a temporary web file serve
    - Prefer the terminal? Copy ready-made `curl` and `wget` download/upload commands directly from the panel, and monitor live access logs in real time.
 
 ## Local Network Viewer (`topo`)
+
+![Local Network Viewer](../../assets/screenshots/network-topology.png)
 
 Type `topo` to see how your computer is connected and which apps are using the network—no administrator privileges required:
 

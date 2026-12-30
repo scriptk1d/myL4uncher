@@ -156,8 +156,8 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 		ui.Dynamic(func() {
 			uikit.SectionHeader(
 				uikit.IconCloud,
-				i18n.T("OSS / 对象存储云同步配置（预留同步接口）", "OSS / Object Storage Sync Configuration (Reserved Interface)"),
-				i18n.T("面向原生 .md 与加密 .md.enc 笔记目录的对象存储同步参数，已预留 NotesOSSSyncDriver 接入层", "Object-storage sync configuration for .md and encrypted .md.enc trees via NotesOSSSyncDriver"),
+				i18n.T("OSS / 对象存储云同步配置", "OSS / Object Storage Cloud Sync"),
+				i18n.T("配置对象存储连接参数，用于同步本地 Markdown（.md）与加密笔记（.md.enc）目录", "Configure object-storage credentials to sync local Markdown (.md) and encrypted (.md.enc) notes"),
 				nil,
 			)
 		})

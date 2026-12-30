@@ -923,7 +923,9 @@ func (cs *calcSession) Render() {
 						ui.Text(res.Secondary).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					}
 				})
-				return
+				if len(cs.tape.Get()) > 0 {
+					return
+				}
 			}
 
 			ui.Column().Style(uikit.CardBox, s.Gap(4)).Children(func() {
