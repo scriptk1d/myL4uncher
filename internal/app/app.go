@@ -81,6 +81,8 @@ type Application struct {
 
 	isPositioningMain   atomic.Bool
 	mainPosGuardSeq     atomic.Uint64
+	summonGuardUntilNS  atomic.Int64
+	superSummonGuardNS  atomic.Int64
 	dragGuardUntilNS    atomic.Int64
 	dragFocusSeq        atomic.Uint64
 	waylandDragProbeSeq atomic.Uint64
@@ -88,6 +90,7 @@ type Application struct {
 	previewPanelActive  atomic.Bool
 
 	hkMu             sync.Mutex
+	hkPausedAtomic   atomic.Bool
 	activeMainKey    string
 	activeSuperKey   string
 	activeToolKeys   map[string]string // featureCode -> accelerator
@@ -333,7 +336,8 @@ func (a *Application) Ready() {
 		}
 	})
 	a.panelWin.OnBlur(func() {
-		if time.Now().UnixNano() < a.dragGuardUntilNS.Load() {
+		nowNS := time.Now().UnixNano()
+		if nowNS < a.dragGuardUntilNS.Load() || nowNS < a.summonGuardUntilNS.Load() {
 			return
 		}
 		if a.isSettingsPreviewHoldActive() {
@@ -350,7 +354,8 @@ func (a *Application) Ready() {
 				if a.panelWin == nil || a.panelWin.IsDestroyed() || !a.panelWin.IsVisible() || a.panelWin.IsFocused() {
 					return
 				}
-				if time.Now().UnixNano() < a.dragGuardUntilNS.Load() || a.isSettingsPreviewHoldActive() {
+				curNS := time.Now().UnixNano()
+				if curNS < a.dragGuardUntilNS.Load() || curNS < a.summonGuardUntilNS.Load() || a.isSettingsPreviewHoldActive() {
 					return
 				}
 				if a.cfgStore.Get().HideOnBlur && !a.panelCtrl.Pinned.Peek() {
@@ -444,6 +449,7 @@ func (a *Application) Ready() {
 			a.superCtrl.Cloaked.Set(cloaked)
 		}
 	})
+	a.superPres.SyncRule(initX, initY, true)
 
 	appicon.ApplyWindowIcon(a.superWin)
 	a.superWin.OnClose(func(e *desktop.CloseEvent) {
@@ -453,7 +459,23 @@ func (a *Application) Ready() {
 		}
 	})
 	a.superWin.OnBlur(func() {
-		a.hideSuperPanel()
+		if time.Now().UnixNano() < a.superSummonGuardNS.Load() {
+			return
+		}
+		time.AfterFunc(80*time.Millisecond, func() {
+			if a.superWin == nil || a.superWin.IsDestroyed() {
+				return
+			}
+			a.superWin.Update(func() {
+				if a.superWin == nil || a.superWin.IsDestroyed() || !a.superWin.IsVisible() || a.superWin.IsFocused() {
+					return
+				}
+				if time.Now().UnixNano() < a.superSummonGuardNS.Load() {
+					return
+				}
+				a.hideSuperPanel()
+			})
+		})
 	})
 
 	a.cfgStore.OnChange(func(updated store.Config) {
@@ -766,6 +788,9 @@ func (a *Application) presentMainPanel(focus bool) {
 	tx, ty, visW, visH := a.computeMainPanelTargetBounds(logicalH)
 	a.panelTopX, a.panelTopY, a.hasPanelTopAnchor = tx, ty, true
 	a.armMainPositionGuard()
+	if focus {
+		a.summonGuardUntilNS.Store(time.Now().Add(220 * time.Millisecond).UnixNano())
+	}
 	a.panelPres.Present(desktop.PanelPresentOptions{
 		X:         tx,
 		Y:         ty,
@@ -996,6 +1021,7 @@ func (a *Application) ToggleSuperPanel() {
 	x = max(area.X+4, min(x, area.X+max(4, area.Width-spW-4)))
 	y = max(area.Y+4, min(y, area.Y+max(4, area.Height-spH-4)))
 
+	a.superSummonGuardNS.Store(time.Now().Add(220 * time.Millisecond).UnixNano())
 	if a.superPres != nil {
 		a.superPres.Present(desktop.PanelPresentOptions{
 			X:         x,
@@ -1253,6 +1279,9 @@ func (a *Application) OpenSettings() {
 	appicon.ApplyWindowIcon(a.settingsWin)
 	sw := a.settingsWin
 	sw.OnBlur(func() {
+		if !a.hkPausedAtomic.Load() {
+			return
+		}
 		time.AfterFunc(60*time.Millisecond, func() {
 			sw.Update(func() {
 				if a.settingsWin == nil || a.settingsWin.IsDestroyed() || !a.settingsWin.IsFocused() {
@@ -1273,9 +1302,55 @@ func (a *Application) OpenSettings() {
 
 // --- Global Shortcut Management ---
 
+const (
+	linuxAppDesktopSlug = "myl4uncher"
+	mainShortcutID      = "toggle-main-panel"
+	superShortcutID     = "toggle-super-panel"
+)
+
+func toolShortcutID(featureCode string) string {
+	return "tool-" + strings.ReplaceAll(featureCode, ".", "-")
+}
+
+// shouldProbeFallbackShortcuts reports whether synchronous multi-candidate fallback
+// probing should run when registering initial global shortcuts. Desktop global-shortcut
+// sessions bind persistent shortcut IDs asynchronously, so cycling fallback candidates
+// inside OnKeys("") would recreate sessions repeatedly and overwrite user bindings.
+func shouldProbeFallbackShortcuts(waylandSession bool) bool {
+	return !waylandSession
+}
+
+func formatUnboundMainShortcutNote(requested string) string {
+	return i18n.T(
+		"提示："+requested+" 当前已被系统默认搜索或其他程序占用。可在系统设置 → 快捷键中为 myL4uncher 指定快捷键，或在下方直接点击录制新热键（如 Alt+Shift+Space）。",
+		"Note: "+requested+" is currently used by a system shortcut or another app. Assign a shortcut for myL4uncher in System Settings -> Shortcuts, or click below to record a new shortcut (such as Alt+Shift+Space).",
+	)
+}
+
+func (a *Application) onMainHotkeyPressed() {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	a.ToggleMain()
+}
+
+func (a *Application) onSuperHotkeyPressed() {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	a.ToggleSuperPanel()
+}
+
+func (a *Application) onToolHotkeyPressed(featureCode string) {
+	if a.hkPausedAtomic.Load() {
+		return
+	}
+	a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
+}
+
 func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutOptions {
 	return desktop.GlobalShortcutOptions{
-		ID:          "toggle-main-panel",
+		ID:          mainShortcutID,
 		Description: "Summon or hide myL4uncher search bar",
 		OnKeys: func(bound string) {
 			var note string
@@ -1285,7 +1360,7 @@ func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutO
 				a.activeMainKey = bound
 				a.mainProbing = false
 				finalKey = bound
-				if len(a.mainCandidates) > 0 && a.mainCandIdx > 0 {
+				if !a.fixedPanelCanvas && len(a.mainCandidates) > 0 && a.mainCandIdx > 0 {
 					first := a.mainCandidates[0]
 					note = i18n.T(
 						"提示："+first+" 已被系统或其他程序占用，当前已自动绑定为 "+bound+"（可在下方重新录制）。",
@@ -1294,7 +1369,7 @@ func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutO
 				}
 				a.portalHotkeyNote = note
 				a.hkMu.Unlock()
-			} else if a.mainProbing && !a.hotkeysPaused && a.activeMainKey == requested {
+			} else if !a.fixedPanelCanvas && a.mainProbing && !a.hotkeysPaused && a.activeMainKey == requested {
 				var remaining []string
 				var first string
 				baseIdx := a.mainCandIdx
@@ -1310,7 +1385,7 @@ func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutO
 				boundNext := ""
 				boundOffset := -1
 				for i, nextAcc := range remaining {
-					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.mainShortcutOpts(nextAcc), a.ToggleMain); err == nil {
+					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.mainShortcutOpts(nextAcc), a.onMainHotkeyPressed); err == nil {
 						boundNext = nextAcc
 						boundOffset = i + 1
 						break
@@ -1322,24 +1397,19 @@ func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutO
 					a.activeMainKey = boundNext
 					finalKey = boundNext
 					note = i18n.T(
-						"提示："+first+" 已被系统占用，正在尝试绑定备用热键 "+boundNext+"…",
-						"Note: "+first+" was declined by desktop portal; binding fallback "+boundNext+"…",
+						"提示："+first+" 已被系统占用，当前已自动绑定备用热键 "+boundNext+"。",
+						"Note: "+first+" is unavailable; bound fallback "+boundNext+" instead.",
 					)
 					a.portalHotkeyNote = note
 				} else {
 					a.mainProbing = false
-					note = i18n.T(
-						"提示：Wayland 桌面未绑定 "+requested+"。可在系统设置 → 快捷键中为 myL4uncher 启用，或在下方录制新热键（如 Alt+Shift+Space）。",
-						"Note: Desktop portal did not bind "+requested+". Free it in OS Shortcuts or record a new chord below.",
-					)
+					note = formatUnboundMainShortcutNote(requested)
 					a.portalHotkeyNote = note
 				}
 				a.hkMu.Unlock()
 			} else {
-				note = i18n.T(
-					"提示：Wayland 桌面未绑定 "+requested+"（KDE Plasma 中 Alt+Space 默认被 KRunner 占用）。可在系统设置 → 快捷键中为 myL4uncher 启用，或在下方录制新热键（如 Alt+Shift+Space）。",
-					"Note: Desktop portal did not bind "+requested+" (often held by KRunner on KDE). Free it in OS Shortcuts or record a new chord below.",
-				)
+				a.mainProbing = false
+				note = formatUnboundMainShortcutNote(requested)
 				a.portalHotkeyNote = note
 				a.hkMu.Unlock()
 			}
@@ -1357,7 +1427,7 @@ func (a *Application) mainShortcutOpts(requested string) desktop.GlobalShortcutO
 
 func (a *Application) superShortcutOpts(requested string) desktop.GlobalShortcutOptions {
 	return desktop.GlobalShortcutOptions{
-		ID:          "toggle-super-panel",
+		ID:          superShortcutID,
 		Description: "Summon or hide myL4uncher Super Panel",
 		OnKeys: func(bound string) {
 			var finalKey string
@@ -1367,7 +1437,7 @@ func (a *Application) superShortcutOpts(requested string) desktop.GlobalShortcut
 				a.superProbing = false
 				finalKey = bound
 				a.hkMu.Unlock()
-			} else if a.superProbing && !a.hotkeysPaused && a.activeSuperKey == requested {
+			} else if !a.fixedPanelCanvas && a.superProbing && !a.hotkeysPaused && a.activeSuperKey == requested {
 				var remaining []string
 				baseIdx := a.superCandIdx
 				mainKey := a.activeMainKey
@@ -1383,7 +1453,7 @@ func (a *Application) superShortcutOpts(requested string) desktop.GlobalShortcut
 					if nextAcc == mainKey {
 						continue
 					}
-					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.superShortcutOpts(nextAcc), a.ToggleSuperPanel); err == nil {
+					if err := desktop.GlobalShortcut.RegisterWith(nextAcc, a.superShortcutOpts(nextAcc), a.onSuperHotkeyPressed); err == nil {
 						boundNext = nextAcc
 						boundOffset = i + 1
 						break
@@ -1399,6 +1469,7 @@ func (a *Application) superShortcutOpts(requested string) desktop.GlobalShortcut
 				}
 				a.hkMu.Unlock()
 			} else {
+				a.superProbing = false
 				a.hkMu.Unlock()
 			}
 
@@ -1418,20 +1489,27 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 	a.hkMu.Lock()
 	defer a.hkMu.Unlock()
 
+	probeFallbacks := shouldProbeFallbackShortcuts(a.fixedPanelCanvas)
+
 	var mainCandidates []string
 	if cfg.MainShortcut != "" {
 		mainCandidates = append(mainCandidates, cfg.MainShortcut)
 	}
-	for _, def := range defaultMainShortcuts {
-		if !slices.Contains(mainCandidates, def) {
-			mainCandidates = append(mainCandidates, def)
+	if probeFallbacks || len(mainCandidates) == 0 {
+		for _, def := range defaultMainShortcuts {
+			if !slices.Contains(mainCandidates, def) {
+				mainCandidates = append(mainCandidates, def)
+			}
+			if !probeFallbacks {
+				break
+			}
 		}
 	}
 	a.mainCandidates = mainCandidates
-	a.mainProbing = true
+	a.mainProbing = probeFallbacks
 	requestedMain := mainCandidates[0]
 	for idx, acc := range mainCandidates {
-		if err := desktop.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.ToggleMain); err == nil {
+		if err := desktop.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.onMainHotkeyPressed); err == nil {
 			a.mainCandIdx = idx
 			a.activeMainKey = acc
 			a.panelCtrl.ShortcutHint.Set(acc)
@@ -1453,21 +1531,29 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 	if cfg.SuperPanelShortcut != "" {
 		superCandidates = append(superCandidates, cfg.SuperPanelShortcut)
 	}
-	for _, def := range defaultSuperShortcuts {
-		if !slices.Contains(superCandidates, def) {
-			superCandidates = append(superCandidates, def)
+	if probeFallbacks || len(superCandidates) == 0 {
+		for _, def := range defaultSuperShortcuts {
+			if !slices.Contains(superCandidates, def) {
+				superCandidates = append(superCandidates, def)
+			}
+			if !probeFallbacks && len(superCandidates) > 0 && superCandidates[0] != a.activeMainKey {
+				break
+			}
 		}
 	}
 	a.superCandidates = superCandidates
-	a.superProbing = true
+	a.superProbing = probeFallbacks
 	for idx, acc := range superCandidates {
 		if acc == a.activeMainKey {
 			continue
 		}
-		if err := desktop.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(acc), a.ToggleSuperPanel); err == nil {
+		if err := desktop.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(acc), a.onSuperHotkeyPressed); err == nil {
 			a.superCandIdx = idx
 			a.activeSuperKey = acc
 			a.superCtrl.ShortcutHint.Set(acc)
+			break
+		}
+		if !probeFallbacks {
 			break
 		}
 	}
@@ -1478,11 +1564,11 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		}
 		cCopy := code
 		opts := desktop.GlobalShortcutOptions{
-			ID:          "tool-" + strings.ReplaceAll(cCopy, ".", "-"),
+			ID:          toolShortcutID(cCopy),
 			Description: "Open myL4uncher tool: " + cCopy,
 		}
 		if err := desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
-			a.ShowMainWithFeature(cCopy, a.readLiveClipboardPayload())
+			a.onToolHotkeyPressed(cCopy)
 		}); err == nil {
 			a.activeToolKeys[cCopy] = acc
 		}
@@ -1496,6 +1582,12 @@ func (a *Application) pauseHotkeys(paused bool) {
 		return
 	}
 	a.hotkeysPaused = paused
+	a.hkPausedAtomic.Store(paused)
+	if a.fixedPanelCanvas {
+		// Preserve the active Wayland desktop shortcut session without tearing down
+		// and re-injecting portal registrations during shortcut recorder focus changes.
+		return
+	}
 	if paused {
 		if a.activeMainKey != "" {
 			desktop.GlobalShortcut.Unregister(a.activeMainKey)
@@ -1511,20 +1603,20 @@ func (a *Application) pauseHotkeys(paused bool) {
 		return
 	}
 	if a.activeMainKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain)
+		_ = desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.onMainHotkeyPressed)
 	}
 	if a.activeSuperKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel)
+		_ = desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.onSuperHotkeyPressed)
 	}
 	for code, acc := range a.activeToolKeys {
 		cCopy := code
 		if acc != "" {
 			opts := desktop.GlobalShortcutOptions{
-				ID:          "tool-" + strings.ReplaceAll(cCopy, ".", "-"),
+				ID:          toolShortcutID(cCopy),
 				Description: "Open myL4uncher tool: " + cCopy,
 			}
 			_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
-				a.ShowMainWithFeature(cCopy, a.readLiveClipboardPayload())
+				a.onToolHotkeyPressed(cCopy)
 			})
 		}
 	}
@@ -1533,8 +1625,17 @@ func (a *Application) pauseHotkeys(paused bool) {
 func (a *Application) rebindMainHotkey(accel string) error {
 	a.hkMu.Lock()
 	a.mainProbing = false
-	if a.activeMainKey != "" && !a.hotkeysPaused {
-		desktop.GlobalShortcut.Unregister(a.activeMainKey)
+	prev := a.activeMainKey
+	if accel != "" && accel == prev && a.portalHotkeyNote == "" {
+		a.hkMu.Unlock()
+		return nil
+	}
+	live := !a.hotkeysPaused || a.fixedPanelCanvas
+	if prev != "" && live {
+		desktop.GlobalShortcut.Unregister(prev)
+	}
+	if a.fixedPanelCanvas {
+		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, mainShortcutID)
 	}
 	a.portalHotkeyNote = ""
 	if accel == "" {
@@ -1545,10 +1646,10 @@ func (a *Application) rebindMainHotkey(accel string) error {
 		a.refreshTrayMenu()
 		return nil
 	}
-	if !a.hotkeysPaused {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.ToggleMain); err != nil {
-			if a.activeMainKey != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.ToggleMain); rbErr != nil {
+	if live {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.onMainHotkeyPressed); err != nil {
+			if prev != "" {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.mainShortcutOpts(prev), a.onMainHotkeyPressed); rbErr != nil {
 					a.activeMainKey = ""
 				}
 			}
@@ -1567,8 +1668,17 @@ func (a *Application) rebindMainHotkey(accel string) error {
 func (a *Application) rebindSuperHotkey(accel string) error {
 	a.hkMu.Lock()
 	a.superProbing = false
-	if a.activeSuperKey != "" && !a.hotkeysPaused {
-		desktop.GlobalShortcut.Unregister(a.activeSuperKey)
+	prev := a.activeSuperKey
+	if accel != "" && accel == prev {
+		a.hkMu.Unlock()
+		return nil
+	}
+	live := !a.hotkeysPaused || a.fixedPanelCanvas
+	if prev != "" && live {
+		desktop.GlobalShortcut.Unregister(prev)
+	}
+	if a.fixedPanelCanvas {
+		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, superShortcutID)
 	}
 	if accel == "" {
 		a.activeSuperKey = ""
@@ -1577,10 +1687,10 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 		a.refreshTrayMenu()
 		return nil
 	}
-	if !a.hotkeysPaused {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(accel), a.ToggleSuperPanel); err != nil {
-			if a.activeSuperKey != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(a.activeSuperKey), a.ToggleSuperPanel); rbErr != nil {
+	if live {
+		if err := desktop.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(accel), a.onSuperHotkeyPressed); err != nil {
+			if prev != "" {
+				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.superShortcutOpts(prev), a.onSuperHotkeyPressed); rbErr != nil {
 					a.activeSuperKey = ""
 				}
 			}
@@ -1599,27 +1709,35 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	a.hkMu.Lock()
 	defer a.hkMu.Unlock()
 	old := a.activeToolKeys[featureCode]
-	if old != "" && !a.hotkeysPaused {
+	if accel != "" && accel == old {
+		return nil
+	}
+	live := !a.hotkeysPaused || a.fixedPanelCanvas
+	if old != "" && live {
 		desktop.GlobalShortcut.Unregister(old)
+	}
+	scID := toolShortcutID(featureCode)
+	if a.fixedPanelCanvas {
+		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, scID)
 	}
 	if accel == "" {
 		delete(a.activeToolKeys, featureCode)
 		return nil
 	}
 	opts := desktop.GlobalShortcutOptions{
-		ID:          "tool-" + strings.ReplaceAll(featureCode, ".", "-"),
+		ID:          scID,
 		Description: "Open myL4uncher tool: " + featureCode,
 	}
-	if !a.hotkeysPaused {
+	if live {
 		if err := desktop.GlobalShortcut.RegisterWith(accel, opts, func() {
-			a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
+			a.onToolHotkeyPressed(featureCode)
 		}); err == nil {
 			a.activeToolKeys[featureCode] = accel
 			return nil
 		} else {
 			if old != "" {
 				if rbErr := desktop.GlobalShortcut.RegisterWith(old, opts, func() {
-					a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
+					a.onToolHotkeyPressed(featureCode)
 				}); rbErr != nil {
 					delete(a.activeToolKeys, featureCode)
 				}

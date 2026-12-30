@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.4.4" date="2026-12-30">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.4.4</url>
+      <description>
+        <p>Fixed Linux Wayland Alt+Space summon reliability, removed duplicate System Settings shortcut entries and repeated shortcut re-registration, hid floating panels from the taskbar while ensuring reliable popup visibility, and refreshed desktop icon caches.</p>
+      </description>
+    </release>
     <release version="0.4.3" date="2026-12-30">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.4.3</url>
       <description>

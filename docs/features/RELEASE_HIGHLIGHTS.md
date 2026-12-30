@@ -4,6 +4,13 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.4.4 -- Linux Wayland Global Shortcut Reliability, Duplicate Entry Cleanup & Floating Panel Visibility
+
+- **Reliable `Alt+Space` Global Shortcut Summon on Linux Wayland**: Unified the Linux desktop entry and global-shortcut registration identity (`myl4uncher`), automatically removing legacy mixed-case `.desktop` entries and cleaning up stale inactive duplicate shortcut components so `Alt+Space`, `Alt+Shift+C`, and direct tool shortcuts bind cleanly under a single `myL4uncher` entry in System Settings.
+- **Eliminated Repeated Shortcut Re-Injection Loops**: Disabled fallback chord cycling on Wayland global-shortcut sessions and preserved active desktop shortcut sessions across recorder focus changes in Settings, preventing repeated session recreation and duplicate shortcut prompts while ensuring newly recorded shortcuts take effect immediately.
+- **Fixed Floating Panel Visibility & Taskbar Suppression on Wayland**: Resolved a Wayland compositor timing issue where pre-commit `0x0` window geometry or surface opacity suppression could leave the summoned search bar invisible while showing a taskbar icon; floating search and quick-action panels now exclude themselves from the taskbar, pager, and window switcher on KDE Plasma Wayland and include summon focus-jitter protection.
+- **Immediate Desktop Icon Cache Refresh & `nothing` v0.8.1 Upgrade**: Seeded full multi-resolution Linux `hicolor` icons (`32x32` through `512x512` and `scalable`), refreshed top-level icon theme timestamps so desktop environments immediately display the updated launcher badge without stale cache artifacts, and upgraded `github.com/scriptk1d/nothing` to `v0.8.1`.
+
 ## v0.4.3 -- Extreme End-to-End Performance & Zero-Allocation Hot-Path Optimization
 
 - **70x Faster Omni-Bar Application & Feature Search**: Pre-indexed bilingual Pinyin/fuzzy search targets, 64-bit character bloom-mask pruning, zero-allocation syllable/subsequence scoring (`0 B/op`, `0 allocs/op` across 500 targets), lock-free atomic configuration snapshots, pre-built desktop application candidate templates, and pooled result buffers cut full 350-app search latency from `1,220 µs` to **`17.4 µs`** (**70.1x** faster) while reducing per-keystroke allocations by **99.92%** (`14,904` -> `12 allocs/op`, `0.14 ms` full keystroke-to-frame layout).
