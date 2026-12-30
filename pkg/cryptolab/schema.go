@@ -30,6 +30,8 @@ const (
 	MaxOutputBytes = 32 * 1024 * 1024
 	// PreviewMaxBytes caps trace and result preview strings.
 	PreviewMaxBytes = 512
+
+	hexLowerDigits = "0123456789abcdef"
 )
 
 // CategoryID identifies an operation group in the cryptolab palette.
@@ -164,8 +166,9 @@ type RecipePreset struct {
 type OpFunc func(ctx context.Context, input []byte, params map[string]string) ([]byte, error)
 
 type registeredOp struct {
-	spec OpSpec
-	fn   OpFunc
+	spec          OpSpec
+	fn            OpFunc
+	defaultParams map[string]string
 }
 
 var (
@@ -176,12 +179,19 @@ var (
 
 // Register adds an operation specification and handler to the global catalog.
 func Register(spec OpSpec, fn OpFunc) {
+	var defaults map[string]string
+	if len(spec.Params) > 0 {
+		defaults = make(map[string]string, len(spec.Params))
+		for _, p := range spec.Params {
+			defaults[p.Key] = p.Default
+		}
+	}
 	regMu.Lock()
 	defer regMu.Unlock()
 	if _, exists := reg[spec.ID]; !exists {
 		order = append(order, spec.ID)
 	}
-	reg[spec.ID] = registeredOp{spec: spec, fn: fn}
+	reg[spec.ID] = registeredOp{spec: spec, fn: fn, defaultParams: defaults}
 }
 
 // Categories returns all palette categories in display order.
@@ -265,10 +275,13 @@ func cloneOpSpec(s OpSpec) OpSpec {
 	return cp
 }
 
-func resolveParams(spec OpSpec, provided map[string]string) map[string]string {
-	res := make(map[string]string, len(spec.Params)+len(provided))
-	for _, p := range spec.Params {
-		res[p.Key] = p.Default
+func resolveEntryParams(entry registeredOp, provided map[string]string) map[string]string {
+	if len(provided) == 0 {
+		return entry.defaultParams
+	}
+	res := make(map[string]string, len(entry.defaultParams)+len(provided))
+	for k, v := range entry.defaultParams {
+		res[k] = v
 	}
 	for k, v := range provided {
 		res[k] = v
@@ -286,13 +299,22 @@ func Bake(ctx context.Context, input []byte, steps []RecipeStep) (BakeResult, er
 		return BakeResult{}, fmt.Errorf("input exceeds maximum allowed size of %d bytes", MaxOutputBytes)
 	}
 
-	cur := make([]byte, len(input))
-	copy(cur, input)
+	cur := input
+	copiedInput := false
+	ensureOwnedCur := func() []byte {
+		if !copiedInput {
+			cp := make([]byte, len(cur))
+			copy(cp, cur)
+			cur = cp
+			copiedInput = true
+		}
+		return cur
+	}
 
 	traces := make([]StepTrace, 0, len(steps))
 	for i, step := range steps {
 		if err := ctx.Err(); err != nil {
-			res := buildBakeResult(cur, traces, time.Since(startAll))
+			res := buildBakeResult(ensureOwnedCur(), traces, time.Since(startAll))
 			return res, fmt.Errorf("pipeline cancelled before step %d (%s): %w", i, step.OpID, err)
 		}
 		if step.Disabled {
@@ -310,10 +332,10 @@ func Bake(ctx context.Context, input []byte, steps []RecipeStep) (BakeResult, er
 				OpName:    step.OpID,
 				Err:       err.Error(),
 			})
-			return buildBakeResult(cur, traces, time.Since(startAll)), err
+			return buildBakeResult(ensureOwnedCur(), traces, time.Since(startAll)), err
 		}
 
-		params := resolveParams(entry.spec, step.Params)
+		params := resolveEntryParams(entry, step.Params)
 		t0 := time.Now()
 		out, err := entry.fn(ctx, cur, params)
 		dur := time.Since(t0).Microseconds()
@@ -326,7 +348,7 @@ func Bake(ctx context.Context, input []byte, steps []RecipeStep) (BakeResult, er
 				DurationMicros: dur,
 				Err:            err.Error(),
 			})
-			return buildBakeResult(cur, traces, time.Since(startAll)), fmt.Errorf("step %d (%s): %w", i, step.OpID, err)
+			return buildBakeResult(ensureOwnedCur(), traces, time.Since(startAll)), fmt.Errorf("step %d (%s): %w", i, step.OpID, err)
 		}
 		if len(out) > MaxOutputBytes {
 			err := fmt.Errorf("output exceeds maximum allowed size of %d bytes", MaxOutputBytes)
@@ -338,10 +360,11 @@ func Bake(ctx context.Context, input []byte, steps []RecipeStep) (BakeResult, er
 				DurationMicros: dur,
 				Err:            err.Error(),
 			})
-			return buildBakeResult(cur, traces, time.Since(startAll)), fmt.Errorf("step %d (%s): %w", i, step.OpID, err)
+			return buildBakeResult(ensureOwnedCur(), traces, time.Since(startAll)), fmt.Errorf("step %d (%s): %w", i, step.OpID, err)
 		}
 
 		cur = out
+		copiedInput = true
 		traces = append(traces, StepTrace{
 			StepIndex:      i,
 			OpID:           step.OpID,
@@ -352,7 +375,7 @@ func Bake(ctx context.Context, input []byte, steps []RecipeStep) (BakeResult, er
 		})
 	}
 
-	return buildBakeResult(cur, traces, time.Since(startAll)), nil
+	return buildBakeResult(ensureOwnedCur(), traces, time.Since(startAll)), nil
 }
 
 func buildBakeResult(output []byte, traces []StepTrace, elapsed time.Duration) BakeResult {
@@ -508,12 +531,13 @@ func ShannonEntropy(data []byte) float64 {
 		counts[b]++
 	}
 	n := float64(len(data))
+	invN := 1.0 / n
 	var h float64
 	for _, c := range counts {
 		if c == 0 {
 			continue
 		}
-		p := float64(c) / n
+		p := float64(c) * invN
 		h -= p * math.Log2(p)
 	}
 	return h
@@ -529,16 +553,25 @@ func makePreview(data []byte, maxBytes int) string {
 		slice = slice[:maxBytes]
 		truncated = true
 	}
-	var b strings.Builder
 	if utf8.Valid(slice) && isMostlyPrintable(slice) {
-		b.Write(slice)
-	} else {
-		b.WriteString(hex.EncodeToString(slice))
+		if !truncated {
+			return string(slice)
+		}
+		buf := make([]byte, len(slice)+3)
+		copy(buf, slice)
+		copy(buf[len(slice):], "...")
+		return string(buf)
 	}
+	extra := 0
 	if truncated {
-		b.WriteString("...")
+		extra = 3
 	}
-	return b.String()
+	buf := make([]byte, len(slice)*2+extra)
+	hex.Encode(buf[:len(slice)*2], slice)
+	if truncated {
+		copy(buf[len(slice)*2:], "...")
+	}
+	return string(buf)
 }
 
 func makeHexPreview(data []byte, maxBytes int) string {
@@ -551,18 +584,25 @@ func makeHexPreview(data []byte, maxBytes int) string {
 		slice = slice[:maxBytes]
 		truncated = true
 	}
-	encoded := hex.EncodeToString(slice)
-	var b strings.Builder
-	for i := 0; i < len(encoded); i += 2 {
+	outLen := len(slice)*3 - 1
+	if truncated {
+		outLen += 4
+	}
+	buf := make([]byte, outLen)
+	pos := 0
+	for i, c := range slice {
 		if i > 0 {
-			b.WriteByte(' ')
+			buf[pos] = ' '
+			pos++
 		}
-		b.WriteString(encoded[i : i+2])
+		buf[pos] = hexLowerDigits[c>>4]
+		buf[pos+1] = hexLowerDigits[c&0x0f]
+		pos += 2
 	}
 	if truncated {
-		b.WriteString(" ...")
+		copy(buf[pos:], " ...")
 	}
-	return b.String()
+	return string(buf)
 }
 
 func isMostlyPrintable(data []byte) bool {
@@ -570,15 +610,19 @@ func isMostlyPrintable(data []byte) bool {
 		return true
 	}
 	nonPrint := 0
+	limit := len(data) / 10
 	for _, b := range data {
 		if b == '\n' || b == '\r' || b == '\t' {
 			continue
 		}
 		if b < 0x20 || b == 0x7f {
 			nonPrint++
+			if nonPrint > limit {
+				return false
+			}
 		}
 	}
-	return float64(nonPrint)/float64(len(data)) <= 0.1
+	return true
 }
 
 func paramInt(params map[string]string, key string, fallback int) (int, error) {
@@ -604,13 +648,24 @@ func paramBool(params map[string]string, key string, fallback bool) bool {
 func formatOutputBytes(data []byte, format string) []byte {
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "hex_upper":
-		return []byte(strings.ToUpper(hex.EncodeToString(data)))
+		buf := make([]byte, hex.EncodedLen(len(data)))
+		hex.Encode(buf, data)
+		for i, c := range buf {
+			if c >= 'a' && c <= 'f' {
+				buf[i] = c - ('a' - 'A')
+			}
+		}
+		return buf
 	case "base64":
-		return []byte(base64.StdEncoding.EncodeToString(data))
+		buf := make([]byte, base64.StdEncoding.EncodedLen(len(data)))
+		base64.StdEncoding.Encode(buf, data)
+		return buf
 	case "raw":
 		return append([]byte(nil), data...)
 	default:
-		return []byte(hex.EncodeToString(data))
+		buf := make([]byte, hex.EncodedLen(len(data)))
+		hex.Encode(buf, data)
+		return buf
 	}
 }
 
@@ -618,34 +673,81 @@ func decodeHexTolerant(input []byte) ([]byte, error) {
 	return DecodeHexMultiFormat(input, "auto")
 }
 
+func decodeBase64Bytes(enc *base64.Encoding, src []byte) ([]byte, error) {
+	if len(src) == 0 {
+		return []byte{}, nil
+	}
+	dst := make([]byte, enc.DecodedLen(len(src)))
+	n, err := enc.Decode(dst, src)
+	if err != nil {
+		return nil, err
+	}
+	return dst[:n], nil
+}
+
+func trimRightEquals(src []byte) []byte {
+	for len(src) > 0 && src[len(src)-1] == '=' {
+		src = src[:len(src)-1]
+	}
+	return src
+}
+
 func decodeBase64Flexible(input []byte, variant string) ([]byte, error) {
-	cleaned := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-			return -1
+	// Fast single-pass scan for ASCII whitespace and URL-safe alphabet markers ('-' or '_').
+	hasWS := false
+	hasURLChars := false
+	for _, c := range input {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			hasWS = true
+		case '-', '_':
+			hasURLChars = true
 		}
-		return r
-	}, string(input))
+	}
+
+	cleaned := input
+	if hasWS {
+		buf := make([]byte, 0, len(input))
+		for _, c := range input {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
+			}
+			buf = append(buf, c)
+		}
+		cleaned = buf
+	}
+
+	switch variant {
+	case "std", "standard":
+		return decodeBase64Bytes(base64.StdEncoding, cleaned)
+	case "url", "url_safe":
+		return decodeBase64Bytes(base64.URLEncoding, cleaned)
+	case "raw_std":
+		return decodeBase64Bytes(base64.RawStdEncoding, trimRightEquals(cleaned))
+	case "raw_url":
+		return decodeBase64Bytes(base64.RawURLEncoding, trimRightEquals(cleaned))
+	}
+
 	switch strings.ToLower(strings.TrimSpace(variant)) {
 	case "std", "standard":
-		return base64.StdEncoding.DecodeString(cleaned)
+		return decodeBase64Bytes(base64.StdEncoding, cleaned)
 	case "url", "url_safe":
-		return base64.URLEncoding.DecodeString(cleaned)
+		return decodeBase64Bytes(base64.URLEncoding, cleaned)
 	case "raw_std":
-		return base64.RawStdEncoding.DecodeString(strings.TrimRight(cleaned, "="))
+		return decodeBase64Bytes(base64.RawStdEncoding, trimRightEquals(cleaned))
 	case "raw_url":
-		return base64.RawURLEncoding.DecodeString(strings.TrimRight(cleaned, "="))
+		return decodeBase64Bytes(base64.RawURLEncoding, trimRightEquals(cleaned))
 	default:
-		// Auto-detect URL-safe vs standard and padded vs unpadded.
-		if strings.ContainsAny(cleaned, "-_") {
-			if out, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(cleaned, "=")); err == nil {
+		if hasURLChars {
+			if out, err := decodeBase64Bytes(base64.RawURLEncoding, trimRightEquals(cleaned)); err == nil {
 				return out, nil
 			}
-			return base64.URLEncoding.DecodeString(cleaned)
+			return decodeBase64Bytes(base64.URLEncoding, cleaned)
 		}
-		if out, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(cleaned, "=")); err == nil {
+		if out, err := decodeBase64Bytes(base64.RawStdEncoding, trimRightEquals(cleaned)); err == nil {
 			return out, nil
 		}
-		return base64.StdEncoding.DecodeString(cleaned)
+		return decodeBase64Bytes(base64.StdEncoding, cleaned)
 	}
 }
 

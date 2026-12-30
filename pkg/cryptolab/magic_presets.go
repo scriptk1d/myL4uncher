@@ -4,7 +4,7 @@
 
 /**
  * @file magic_presets.go
- * @brief Non-destructive Magic auto-detector and built-in DevOps/security recipe presets.
+ * @brief Non-destructive Magic auto-detector with zero-regex linear byte scanners and built-in DevOps/security recipe presets.
  */
 
 package cryptolab
@@ -15,18 +15,116 @@ import (
 	"encoding/json"
 	"regexp"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 )
 
-var (
-	magicJWTRe      = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$`)
-	magicHexRe      = regexp.MustCompile(`^(?:(?:0x|\\x)?[0-9a-fA-F]{2}[\s:,\-]*){4,}$`)
-	magicBase64Re   = regexp.MustCompile(`^[A-Za-z0-9+/=_\-\s]{8,}$`)
-	magicURLEncRe   = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
-	magicHTMLEntRe  = regexp.MustCompile(`&(amp|lt|gt|quot|#39|#x[0-9a-fA-F]+|#[0-9]+);`)
-	magicEpochNumRe = regexp.MustCompile(`^\d{10}(\d{3})?(\d{3})?(\d{3})?$`)
-)
+var magicHTMLEntRe = regexp.MustCompile(`&(amp|lt|gt|quot|#39|#x[0-9a-fA-F]+|#[0-9]+);`)
+
+func isMagicB64URLChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+func looksLikeMagicJWT(b []byte) bool {
+	if len(b) < 8 || b[0] != 'e' || b[1] != 'y' || b[2] != 'J' {
+		return false
+	}
+	dots := 0
+	segLen := 0
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c == '.' {
+			if dots == 0 && segLen < 4 {
+				return false
+			}
+			if dots == 1 && segLen < 1 {
+				return false
+			}
+			dots++
+			if dots > 2 {
+				return false
+			}
+			segLen = 0
+			continue
+		}
+		if !isMagicB64URLChar(c) {
+			return false
+		}
+		segLen++
+	}
+	return dots == 2
+}
+
+func looksLikeMagicBase64(b []byte) bool {
+	if len(b) < 8 {
+		return false
+	}
+	for _, c := range b {
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '_' || c == '-' ||
+			c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// looksLikeMagicHex matches `^(?:(?:0x|\\x)?[0-9a-fA-F]{2}[\s:,\-]*){4,}$` in linear O(N) time with 0 allocations.
+func looksLikeMagicHex(b []byte) bool {
+	if len(b) < 8 {
+		return false
+	}
+	groups := 0
+	i := 0
+	n := len(b)
+	for i < n {
+		if i+2 < n && ((b[i] == '0' && (b[i+1] == 'x' || b[i+1] == 'X')) || (b[i] == '\\' && (b[i+1] == 'x' || b[i+1] == 'X'))) {
+			i += 2
+		}
+		if i+1 >= n || !isHexByte(b[i]) || !isHexByte(b[i+1]) {
+			return false
+		}
+		i += 2
+		groups++
+		for i < n {
+			c := b[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ':' || c == ',' || c == '-' {
+				i++
+			} else {
+				break
+			}
+		}
+	}
+	return groups >= 4
+}
+
+func hasPercentHexByte(b []byte) bool {
+	for i := 0; i+2 < len(b); {
+		idx := bytes.IndexByte(b[i:], '%')
+		if idx < 0 || i+idx+2 >= len(b) {
+			return false
+		}
+		pos := i + idx
+		if isHexByte(b[pos+1]) && isHexByte(b[pos+2]) {
+			return true
+		}
+		i = pos + 1
+	}
+	return false
+}
+
+func looksLikeMagicEpoch(b []byte) bool {
+	l := len(b)
+	if l != 10 && l != 13 && l != 16 && l != 19 {
+		return false
+	}
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 // DetectMagic inspects input non-destructively and returns ranked decoding/inspection suggestions.
 func DetectMagic(input []byte) []MagicSuggestion {
@@ -34,9 +132,8 @@ func DetectMagic(input []byte) []MagicSuggestion {
 	if len(trimmed) == 0 {
 		return nil
 	}
-	s := string(trimmed)
 	ctx := context.Background()
-	suggestions := make([]MagicSuggestion, 0, 6)
+	suggestions := make([]MagicSuggestion, 0, 4)
 
 	addIfOK := func(label, conf string, steps []RecipeStep) {
 		res, err := Bake(ctx, trimmed, steps)
@@ -51,15 +148,31 @@ func DetectMagic(input []byte) []MagicSuggestion {
 		})
 	}
 
+	addDecoded := func(label, conf string, steps []RecipeStep, out []byte) {
+		if len(out) == 0 {
+			return
+		}
+		suggestions = append(suggestions, MagicSuggestion{
+			Label:      label,
+			Confidence: conf,
+			Steps:      steps,
+			Preview:    makePreview(out, 160),
+		})
+	}
+
 	// 1. JWT
-	if magicJWTRe.MatchString(s) {
+	isJWT := looksLikeMagicJWT(trimmed)
+	if isJWT {
 		addIfOK("Decode JWT Token", "high", []RecipeStep{
 			{ID: "m_jwt", OpID: "jwt_decode"},
 		})
 	}
 
 	// 2. PEM / X.509 / OpenSSH key
-	if strings.HasPrefix(s, "-----BEGIN ") || strings.HasPrefix(s, "ssh-ed25519 ") || strings.HasPrefix(s, "ssh-rsa ") || strings.HasPrefix(s, "ecdsa-sha2-") {
+	if bytes.HasPrefix(trimmed, []byte("-----BEGIN ")) ||
+		bytes.HasPrefix(trimmed, []byte("ssh-ed25519 ")) ||
+		bytes.HasPrefix(trimmed, []byte("ssh-rsa ")) ||
+		bytes.HasPrefix(trimmed, []byte("ecdsa-sha2-")) {
 		addIfOK("Inspect PEM / X.509 / SSH Key", "high", []RecipeStep{
 			{ID: "m_pem", OpID: "pem_cert_inspect"},
 		})
@@ -83,7 +196,7 @@ func DetectMagic(input []byte) []MagicSuggestion {
 	}
 
 	// 4. Valid JSON
-	if (strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")) || (strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+	if (trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']') {
 		if json.Valid(trimmed) {
 			addIfOK("JSON Beautify", "high", []RecipeStep{
 				{ID: "m_json", OpID: "json_beautify"},
@@ -92,22 +205,22 @@ func DetectMagic(input []byte) []MagicSuggestion {
 	}
 
 	// 5. Base64 (including nested Gzip or JSON detection)
-	if !magicJWTRe.MatchString(s) && magicBase64Re.MatchString(s) {
+	if !isJWT && looksLikeMagicBase64(trimmed) {
 		if decoded, err := decodeBase64Flexible(trimmed, "auto"); err == nil && len(decoded) > 0 {
 			if len(decoded) >= 2 && decoded[0] == 0x1f && decoded[1] == 0x8b {
 				addIfOK("Base64 Decode -> Gzip Decompress", "high", []RecipeStep{
 					{ID: "m_b64", OpID: "from_base64"},
 					{ID: "m_gz", OpID: "gzip_decompress"},
 				})
-			} else if json.Valid(bytes.TrimSpace(decoded)) && (bytes.HasPrefix(bytes.TrimSpace(decoded), []byte("{")) || bytes.HasPrefix(bytes.TrimSpace(decoded), []byte("["))) {
+			} else if dTrim := bytes.TrimSpace(decoded); len(dTrim) >= 2 && (dTrim[0] == '{' || dTrim[0] == '[') && json.Valid(dTrim) {
 				addIfOK("Base64 Decode -> JSON Beautify", "high", []RecipeStep{
 					{ID: "m_b64", OpID: "from_base64"},
 					{ID: "m_json", OpID: "json_beautify"},
 				})
 			} else if utf8.Valid(decoded) && isMostlyPrintable(decoded) {
-				addIfOK("Base64 Decode", "medium", []RecipeStep{
+				addDecoded("Base64 Decode", "medium", []RecipeStep{
 					{ID: "m_b64", OpID: "from_base64"},
-				})
+				}, decoded)
 			}
 		}
 	}
@@ -121,12 +234,14 @@ func DetectMagic(input []byte) []MagicSuggestion {
 					{ID: "m_gz", OpID: "gzip_decompress"},
 				})
 			} else {
-				addIfOK("Hex / Hexdump Decode", "high", []RecipeStep{
+				addDecoded("Hex / Hexdump Decode", "high", []RecipeStep{
 					{ID: "m_hex", OpID: "from_hex"},
-				})
+				}, decoded)
 			}
 		}
-	} else if magicHexRe.MatchString(s) || (strings.Contains(s, "0x") && strings.ContainsAny(s, "{,")) || strings.Contains(s, `\x`) {
+	} else if looksLikeMagicHex(trimmed) ||
+		(bytes.Contains(trimmed, []byte("0x")) && bytes.ContainsAny(trimmed, "{,")) ||
+		bytes.Contains(trimmed, []byte(`\x`)) {
 		if decoded, err := DecodeHexMultiFormat(trimmed, "auto"); err == nil && len(decoded) > 0 {
 			if len(decoded) >= 2 && decoded[0] == 0x1f && decoded[1] == 0x8b {
 				addIfOK("Hex Decode -> Gzip Decompress", "high", []RecipeStep{
@@ -134,30 +249,30 @@ func DetectMagic(input []byte) []MagicSuggestion {
 					{ID: "m_gz", OpID: "gzip_decompress"},
 				})
 			} else if (utf8.Valid(decoded) && isMostlyPrintable(decoded)) || hasKnownBinaryMagic(decoded) {
-				addIfOK("Hex Decode", "medium", []RecipeStep{
+				addDecoded("Hex Decode", "medium", []RecipeStep{
 					{ID: "m_hex", OpID: "from_hex"},
-				})
+				}, decoded)
 			}
 		}
 	}
 
 	// 7. URL Encoding
-	if magicURLEncRe.MatchString(s) {
+	if hasPercentHexByte(trimmed) {
 		addIfOK("URL Decode", "medium", []RecipeStep{
 			{ID: "m_url", OpID: "url_decode"},
 		})
 	}
 
 	// 8. HTML Entities
-	if magicHTMLEntRe.MatchString(s) {
+	if bytes.IndexByte(trimmed, '&') >= 0 && bytes.IndexByte(trimmed, ';') > 0 && magicHTMLEntRe.Match(trimmed) {
 		addIfOK("HTML Decode", "medium", []RecipeStep{
 			{ID: "m_html", OpID: "html_decode"},
 		})
 	}
 
 	// 9. Unix Epoch Timestamp
-	if magicEpochNumRe.MatchString(s) {
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 946684800 {
+	if looksLikeMagicEpoch(trimmed) {
+		if n, err := strconv.ParseInt(string(trimmed), 10, 64); err == nil && n >= 946684800 {
 			addIfOK("Convert Unix Timestamp", "medium", []RecipeStep{
 				{ID: "m_ts", OpID: "timestamp_convert"},
 			})

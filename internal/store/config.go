@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // WebBang defines a quick web search prefix (e.g. "gh mygo" -> GitHub search).
@@ -120,12 +121,21 @@ func DefaultConfig() Config {
 	}
 }
 
+var defaultReadOnlySnapshot = DefaultConfig()
+
+// DefaultSnapshot returns a shared immutable pointer to out-of-the-box default settings.
+func DefaultSnapshot() *Config {
+	return &defaultReadOnlySnapshot
+}
+
 // ConfigStore manages thread-safe reading and coalesced background atomic persistence of Config.
 type ConfigStore struct {
 	mu        sync.RWMutex
 	writeMu   sync.Mutex
 	path      string
 	cfg       Config
+	snap      atomic.Pointer[Config]
+	gen       atomic.Uint64
 	dirty     bool
 	listeners []func(Config)
 	saveCh    chan struct{}
@@ -137,9 +147,6 @@ func NewConfigStore(filePath string) *ConfigStore {
 		path:   filePath,
 		cfg:    DefaultConfig(),
 		saveCh: make(chan struct{}, 1),
-	}
-	if filePath != "" {
-		go cs.writerLoop()
 	}
 	if filePath != "" {
 		if data, err := os.ReadFile(filePath); err == nil {
@@ -156,6 +163,12 @@ func NewConfigStore(filePath string) *ConfigStore {
 				}
 			}
 		}
+	}
+	initSnap := cloneConfig(cs.cfg)
+	cs.snap.Store(&initSnap)
+	cs.gen.Store(1)
+	if filePath != "" {
+		go cs.writerLoop()
 	}
 	return cs
 }
@@ -250,11 +263,37 @@ func normalizeConfig(c *Config) {
 	}
 }
 
-// Get returns a copy of the current Config.
+// Get returns an independent deep copy of the current Config.
 func (s *ConfigStore) Get() Config {
+	if s == nil {
+		return DefaultConfig()
+	}
+	if p := s.snap.Load(); p != nil {
+		return cloneConfig(*p)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneConfig(s.cfg)
+}
+
+// Snapshot returns an immutable read-only pointer to the active Config with zero locks
+// and zero heap allocations. Callers MUST NOT mutate fields or maps on the returned struct.
+func (s *ConfigStore) Snapshot() *Config {
+	if s == nil {
+		return &defaultReadOnlySnapshot
+	}
+	if p := s.snap.Load(); p != nil {
+		return p
+	}
+	return &defaultReadOnlySnapshot
+}
+
+// Generation returns a monotonic counter incremented on every Update.
+func (s *ConfigStore) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.gen.Load()
 }
 
 func (s *ConfigStore) writerLoop() {
@@ -306,6 +345,9 @@ func (s *ConfigStore) Update(fn func(*Config)) error {
 	fn(&next)
 	normalizeConfig(&next)
 	s.cfg = next
+	immut := cloneConfig(next)
+	s.snap.Store(&immut)
+	s.gen.Add(1)
 	if s.path != "" {
 		s.dirty = true
 	}

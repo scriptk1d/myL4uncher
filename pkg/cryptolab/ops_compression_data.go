@@ -4,7 +4,8 @@
 
 /**
  * @file ops_compression_data.go
- * @brief Compression (Gzip, Zlib, Deflate, Zstd with 32 MiB bomb protection) and Data/Network utilities.
+ * @brief Compression (Gzip, Zlib, Deflate, Zstd with 32 MiB bomb protection and pooled encoders/decoders)
+ *        and Data/Network utilities.
  */
 
 package cryptolab
@@ -25,9 +26,33 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+)
+
+var (
+	gzipWriterPool = sync.Pool{
+		New: func() any { return gzip.NewWriter(io.Discard) },
+	}
+	gzipReaderPool sync.Pool
+
+	zlibWriterPool = sync.Pool{
+		New: func() any { return zlib.NewWriter(io.Discard) },
+	}
+	flateWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
+			return w
+		},
+	}
+	zstdWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := zstd.NewWriter(nil)
+			return w
+		},
+	}
 )
 
 func init() {
@@ -43,13 +68,18 @@ func registerCompressionAndDataOps() {
 		ReversiblePairID: "gzip_decompress",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
 		var buf bytes.Buffer
-		w := gzip.NewWriter(&buf)
-		if _, err := w.Write(input); err != nil {
-			_ = w.Close()
-			return nil, err
+		buf.Grow(min(len(input)/2+64, 1<<20))
+		w := gzipWriterPool.Get().(*gzip.Writer)
+		w.Reset(&buf)
+		_, wErr := w.Write(input)
+		cErr := w.Close()
+		w.Reset(io.Discard)
+		gzipWriterPool.Put(w)
+		if wErr != nil {
+			return nil, wErr
 		}
-		if err := w.Close(); err != nil {
-			return nil, err
+		if cErr != nil {
+			return nil, cErr
 		}
 		return buf.Bytes(), nil
 	})
@@ -61,12 +91,24 @@ func registerCompressionAndDataOps() {
 		Summary:          "Decompress Gzip bytes (capped at 32 MiB to prevent decompression bombs).",
 		ReversiblePairID: "gzip_compress",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
-		r, err := gzip.NewReader(bytes.NewReader(input))
-		if err != nil {
-			return nil, err
+		br := bytes.NewReader(input)
+		var r *gzip.Reader
+		if pooled := gzipReaderPool.Get(); pooled != nil {
+			r = pooled.(*gzip.Reader)
+			if err := r.Reset(br); err != nil {
+				return nil, err
+			}
+		} else {
+			var err error
+			r, err = gzip.NewReader(br)
+			if err != nil {
+				return nil, err
+			}
 		}
-		defer r.Close()
-		return readLimited(r, MaxOutputBytes)
+		out, err := readLimitedHint(r, MaxOutputBytes, estimateGzipISize(input))
+		_ = r.Close()
+		gzipReaderPool.Put(r)
+		return out, err
 	})
 
 	Register(OpSpec{
@@ -77,13 +119,18 @@ func registerCompressionAndDataOps() {
 		ReversiblePairID: "zlib_decompress",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
 		var buf bytes.Buffer
-		w := zlib.NewWriter(&buf)
-		if _, err := w.Write(input); err != nil {
-			_ = w.Close()
-			return nil, err
+		buf.Grow(min(len(input)/2+64, 1<<20))
+		w := zlibWriterPool.Get().(*zlib.Writer)
+		w.Reset(&buf)
+		_, wErr := w.Write(input)
+		cErr := w.Close()
+		w.Reset(io.Discard)
+		zlibWriterPool.Put(w)
+		if wErr != nil {
+			return nil, wErr
 		}
-		if err := w.Close(); err != nil {
-			return nil, err
+		if cErr != nil {
+			return nil, cErr
 		}
 		return buf.Bytes(), nil
 	})
@@ -100,7 +147,7 @@ func registerCompressionAndDataOps() {
 			return nil, err
 		}
 		defer r.Close()
-		return readLimited(r, MaxOutputBytes)
+		return readLimitedHint(r, MaxOutputBytes, len(input)*4)
 	})
 
 	Register(OpSpec{
@@ -111,16 +158,26 @@ func registerCompressionAndDataOps() {
 		ReversiblePairID: "deflate_decompress",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
 		var buf bytes.Buffer
-		w, err := flate.NewWriter(&buf, flate.DefaultCompression)
-		if err != nil {
-			return nil, err
+		buf.Grow(min(len(input)/2+64, 1<<20))
+		w := flateWriterPool.Get().(*flate.Writer)
+		if w == nil {
+			var err error
+			w, err = flate.NewWriter(&buf, flate.DefaultCompression)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			w.Reset(&buf)
 		}
-		if _, err := w.Write(input); err != nil {
-			_ = w.Close()
-			return nil, err
+		_, wErr := w.Write(input)
+		cErr := w.Close()
+		w.Reset(io.Discard)
+		flateWriterPool.Put(w)
+		if wErr != nil {
+			return nil, wErr
 		}
-		if err := w.Close(); err != nil {
-			return nil, err
+		if cErr != nil {
+			return nil, cErr
 		}
 		return buf.Bytes(), nil
 	})
@@ -134,7 +191,7 @@ func registerCompressionAndDataOps() {
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
 		r := flate.NewReader(bytes.NewReader(input))
 		defer r.Close()
-		return readLimited(r, MaxOutputBytes)
+		return readLimitedHint(r, MaxOutputBytes, len(input)*4)
 	})
 
 	Register(OpSpec{
@@ -144,12 +201,17 @@ func registerCompressionAndDataOps() {
 		Summary:          "Compress bytes using Zstandard (zstd).",
 		ReversiblePairID: "zstd_decompress",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
-		enc, err := zstd.NewWriter(nil)
-		if err != nil {
-			return nil, err
+		enc := zstdWriterPool.Get().(*zstd.Encoder)
+		if enc == nil {
+			var err error
+			enc, err = zstd.NewWriter(nil)
+			if err != nil {
+				return nil, err
+			}
 		}
-		defer enc.Close()
-		return enc.EncodeAll(input, nil), nil
+		out := enc.EncodeAll(input, make([]byte, 0, min(len(input)/2+64, 1<<20)))
+		zstdWriterPool.Put(enc)
+		return out, nil
 	})
 
 	Register(OpSpec{
@@ -164,7 +226,7 @@ func registerCompressionAndDataOps() {
 			return nil, err
 		}
 		defer dec.Close()
-		return readLimited(dec, MaxOutputBytes)
+		return readLimitedHint(dec, MaxOutputBytes, len(input)*4)
 	})
 
 	// Data & Network utilities.
@@ -183,6 +245,7 @@ func registerCompressionAndDataOps() {
 			spaces = 2
 		}
 		var buf bytes.Buffer
+		buf.Grow(len(input) + len(input)/4 + 32)
 		if err := json.Indent(&buf, bytes.TrimSpace(input), "", strings.Repeat(" ", spaces)); err != nil {
 			return nil, err
 		}
@@ -197,6 +260,7 @@ func registerCompressionAndDataOps() {
 		ReversiblePairID: "json_beautify",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
 		var buf bytes.Buffer
+		buf.Grow(len(input))
 		if err := json.Compact(&buf, bytes.TrimSpace(input)); err != nil {
 			return nil, err
 		}
@@ -286,6 +350,7 @@ func registerCompressionAndDataOps() {
 			}
 		}
 		var b strings.Builder
+		b.Grow(224)
 		fmt.Fprintf(&b, "Detected:   %s\n", unit)
 		fmt.Fprintf(&b, "UTC:        %s\n", t.UTC().Format(time.RFC3339))
 		fmt.Fprintf(&b, "Local:      %s\n", t.Local().Format(time.RFC3339))
@@ -312,9 +377,14 @@ func registerCompressionAndDataOps() {
 		totalBits := addr.BitLen()
 		hostBits := totalBits - bits
 
+		ver := 6
+		if addr.Is4() {
+			ver = 4
+		}
 		var b strings.Builder
+		b.Grow(256)
 		fmt.Fprintf(&b, "CIDR:       %s\n", masked.String())
-		fmt.Fprintf(&b, "Version:    IPv%d\n", map[bool]int{true: 4, false: 6}[addr.Is4()])
+		fmt.Fprintf(&b, "Version:    IPv%d\n", ver)
 		fmt.Fprintf(&b, "Network:    %s\n", addr.String())
 
 		if addr.Is4() {
@@ -383,6 +453,7 @@ func registerCompressionAndDataOps() {
 			class = "Moderate (typical source code or natural language text)"
 		}
 		var b strings.Builder
+		b.Grow(160)
 		fmt.Fprintf(&b, "Length:         %d bytes\n", len(input))
 		fmt.Fprintf(&b, "Unique Bytes:   %d / 256\n", unique)
 		fmt.Fprintf(&b, "Entropy:        %.4f bits/byte\n", h)
@@ -483,32 +554,72 @@ func registerCompressionAndDataOps() {
 			}
 			return out, nil
 		case "upper":
-			return []byte(strings.ToUpper(string(input))), nil
+			return bytes.ToUpper(input), nil
 		case "lower":
-			return []byte(strings.ToLower(string(input))), nil
+			return bytes.ToLower(input), nil
 		case "trim":
 			return bytes.TrimSpace(input), nil
 		case "strip_ws":
-			s := strings.Map(func(r rune) rune {
-				if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-					return -1
+			out := make([]byte, 0, len(input))
+			for _, c := range input {
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					continue
 				}
-				return r
-			}, string(input))
-			return []byte(s), nil
+				out = append(out, c)
+			}
+			return out, nil
 		default:
 			return nil, fmt.Errorf("unsupported byte transform action %q", p["action"])
 		}
 	})
 }
 
+// estimateGzipISize reads the trailing 4-byte RFC 1952 ISIZE modulo-2^32 uncompressed size hint
+// bounded safely to [512, 4 MiB] so single-member Gzip streams decompress into one pre-sized buffer.
+func estimateGzipISize(gz []byte) int {
+	if len(gz) < 18 {
+		return 512
+	}
+	isize := int(binary.LittleEndian.Uint32(gz[len(gz)-4:]))
+	if isize <= 0 {
+		return len(gz) * 2
+	}
+	if isize > 4<<20 {
+		return 4 << 20
+	}
+	return isize
+}
+
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
+	return readLimitedHint(r, limit, 0)
+}
+
+func readLimitedHint(r io.Reader, limit int64, sizeHint int) ([]byte, error) {
+	initCap := 512
+	if sizeHint > initCap {
+		if int64(sizeHint) > limit {
+			initCap = int(min(limit, 4<<20))
+		} else {
+			initCap = sizeHint
+		}
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("decompressed output exceeds safety cap of %d bytes", limit)
+	// Allocate +1 extra byte so io.Read hits io.EOF cleanly without doubling the slice at exact sizeHint.
+	buf := make([]byte, 0, initCap+1)
+	lr := io.LimitReader(r, limit+1)
+	for {
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if int64(len(buf)) > limit {
+			return nil, fmt.Errorf("decompressed output exceeds safety cap of %d bytes", limit)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
 	}
-	return data, nil
 }

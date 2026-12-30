@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,11 +24,12 @@ type FrecencyEntry struct {
 // FrecencyTracker tracks exponentially time-decayed usage frequency so the
 // items a user launches most recently and frequently rank higher.
 type FrecencyTracker struct {
-	mu      sync.RWMutex
-	writeMu sync.Mutex
-	wg      sync.WaitGroup
-	path    string
-	entries map[string]FrecencyEntry
+	mu       sync.RWMutex
+	writeMu  sync.Mutex
+	wg       sync.WaitGroup
+	hasItems atomic.Bool
+	path     string
+	entries  map[string]FrecencyEntry
 }
 
 const halfLifeSeconds = 72 * 3600.0 // 3-day half-life
@@ -44,6 +46,7 @@ func NewFrecencyTracker(filePath string) *FrecencyTracker {
 			_ = json.Unmarshal(data, &ft.entries)
 		}
 	}
+	ft.hasItems.Store(len(ft.entries) > 0)
 	return ft
 }
 
@@ -61,6 +64,7 @@ func (f *FrecencyTracker) Record(id string) {
 		Score:    decayed,
 		LastUnix: now,
 	}
+	f.hasItems.Store(true)
 	path := f.path
 	f.mu.Unlock()
 
@@ -82,28 +86,35 @@ func (f *FrecencyTracker) Record(id string) {
 
 // Boost returns an additive score bonus in [0..140] for id at the current time.
 func (f *FrecencyTracker) Boost(id string) int {
-	if f == nil || id == "" {
+	if f == nil || id == "" || !f.hasItems.Load() {
 		return 0
 	}
-	now := time.Now().Unix()
+	return f.BoostAt(id, time.Now().Unix())
+}
+
+// BoostAt evaluates the additive score bonus in [0..140] for id at a caller-supplied Unix timestamp,
+// avoiding repeated time.Now() calls across hundreds of candidates in a single search pass.
+func (f *FrecencyTracker) BoostAt(id string, nowUnix int64) int {
+	if f == nil || id == "" || !f.hasItems.Load() {
+		return 0
+	}
 	f.mu.RLock()
 	entry, ok := f.entries[id]
 	f.mu.RUnlock()
 	if !ok {
 		return 0
 	}
-	s := decayedScore(entry, now)
+	s := decayedScore(entry, nowUnix)
 	if s <= 0 {
 		return 0
 	}
-	// Logarithmic compression prevents old heavy usage from permanently overriding prefix accuracy.
 	boost := int(math.Round(36.0 * math.Log1p(s)))
 	return min(140, max(0, boost))
 }
 
 // RecentIDs returns up to limit item IDs ordered by highest current decayed score.
 func (f *FrecencyTracker) RecentIDs(limit int) []string {
-	if f == nil || limit <= 0 {
+	if f == nil || limit <= 0 || !f.hasItems.Load() {
 		return nil
 	}
 	now := time.Now().Unix()
@@ -149,6 +160,7 @@ func (f *FrecencyTracker) Reset() error {
 	defer f.writeMu.Unlock()
 	f.mu.Lock()
 	f.entries = make(map[string]FrecencyEntry)
+	f.hasItems.Store(false)
 	path := f.path
 	f.mu.Unlock()
 	if path == "" {

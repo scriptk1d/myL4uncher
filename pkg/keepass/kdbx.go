@@ -335,40 +335,31 @@ func openKDBX4(r io.Reader, rh *rawHeader, compKey [32]byte) (*Database, error) 
 }
 
 func parseInnerHeader(payload []byte) (streamID uint32, streamKey []byte, bins []Attachment, xmlData []byte, err error) {
-	r := bytes.NewReader(payload)
+	pos := 0
+	n := len(payload)
 	for {
-		var fid [1]byte
-		if _, err = io.ReadFull(r, fid[:]); err != nil {
-			return 0, nil, nil, nil, fmt.Errorf("keepass: read inner header field ID: %w", err)
+		if pos+5 > n {
+			return 0, nil, nil, nil, fmt.Errorf("keepass: read inner header field header: %w", io.ErrUnexpectedEOF)
 		}
-		var flen uint32
-		if err = binary.Read(r, binary.LittleEndian, &flen); err != nil {
-			return 0, nil, nil, nil, fmt.Errorf("keepass: read inner header field length: %w", err)
-		}
+		fid := payload[pos]
+		flen := binary.LittleEndian.Uint32(payload[pos+1 : pos+5])
+		pos += 5
 		const maxInnerHeaderFieldBytes = 64 << 20
-		if flen > maxInnerHeaderFieldBytes || int64(flen) > int64(r.Len()) {
-			return 0, nil, nil, nil, fmt.Errorf("keepass: inner header field %d length %d out of bounds", fid[0], flen)
+		if flen > maxInnerHeaderFieldBytes || int(flen) > n-pos {
+			return 0, nil, nil, nil, fmt.Errorf("keepass: inner header field %d length %d out of bounds", fid, flen)
 		}
-		data := make([]byte, flen)
-		if flen > 0 {
-			if _, err = io.ReadFull(r, data); err != nil {
-				return 0, nil, nil, nil, fmt.Errorf("keepass: read inner header field %d data: %w", fid[0], err)
-			}
-		}
-		switch fid[0] {
+		data := payload[pos : pos+int(flen)]
+		pos += int(flen)
+		switch fid {
 		case innerHdrEnd:
-			rest, rErr := io.ReadAll(r)
-			if rErr != nil {
-				return 0, nil, nil, nil, rErr
-			}
-			return streamID, streamKey, bins, rest, nil
+			return streamID, streamKey, bins, payload[pos:], nil
 		case innerHdrStreamID:
 			if len(data) != 4 {
 				return 0, nil, nil, nil, errors.New("keepass: invalid inner stream ID length")
 			}
 			streamID = binary.LittleEndian.Uint32(data)
 		case innerHdrKey:
-			streamKey = data
+			streamKey = append([]byte(nil), data...)
 		case innerHdrBinary:
 			if len(data) < 1 {
 				return 0, nil, nil, nil, errors.New("keepass: empty inner binary record")

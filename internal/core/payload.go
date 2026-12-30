@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -64,39 +65,120 @@ func (p Payload) HasTag(k PayloadKind) bool {
 }
 
 var (
-	reUUID      = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-	reHexColor  = regexp.MustCompile(`(?i)^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$`)
 	reFuncColor = regexp.MustCompile(`(?i)^(rgb|rgba|hsl|hsla|oklch)\(\s*[\d.%\s,/deg]+\)$`)
-	reEpoch     = regexp.MustCompile(`^\d{10}(\d{3}|\d{6}|\d{9})?$`)
-	reDomainURL = regexp.MustCompile(`(?i)^(https?://|mailto:)[^\s]+$|^[a-z0-9-]+(\.[a-z0-9-]+)+(/[^\s]*)?$`)
-	reMathHint  = regexp.MustCompile(`(?i)^(=|0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+(\.\d+)?\s*(kb|mb|gb|tb|kib|mib|gib|tib|b|ms|s|min|h|km|m|cm|mm|mi|ft|in|kg|g|lb|c|f)\s+(to|in)\s+[a-z]+|[0-9+\-*/%^().,\s&|<>~]+|(sin|cos|tan|sqrt|cbrt|hypot|deg|rad|exp|log|log2|log10|ln|abs|pow|min|max|ceil|floor|round)\s*\()`)
+
+	commonTLDs = map[string]bool{
+		"com": true, "org": true, "net": true, "io": true, "dev": true, "run": true,
+		"app": true, "ai": true, "cn": true, "edu": true, "gov": true, "me": true, "co": true,
+		"gg": true, "sh": true, "rs": true, "to": true, "tv": true, "xyz": true, "tech": true,
+		"cloud": true, "uk": true, "de": true, "jp": true, "sg": true, "hk": true, "tw": true,
+		"cc": true, "info": true, "biz": true, "site": true, "so": true,
+	}
+
+	cachedHomeDir = sync.OnceValues(os.UserHomeDir)
 )
 
-// InspectText classifies raw text into a multi-tagged semantic Payload.
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isHexColorFast(s string) bool {
+	n := len(s)
+	if n != 4 && n != 5 && n != 7 && n != 9 {
+		return false
+	}
+	if s[0] != '#' {
+		return false
+	}
+	for i := 1; i < n; i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isFuncColorFast(s string) bool {
+	n := len(s)
+	if n < 8 || s[n-1] != ')' {
+		return false
+	}
+	c0 := s[0] | 0x20
+	if c0 != 'r' && c0 != 'h' && c0 != 'o' {
+		return false
+	}
+	return reFuncColor.MatchString(s)
+}
+
+func isUUIDFast(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	ver := s[14]
+	if ver < '1' || ver > '8' {
+		return false
+	}
+	varCh := s[19] | 0x20
+	if varCh != '8' && varCh != '9' && varCh != 'a' && varCh != 'b' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isEpochDigitsFast(s string) bool {
+	n := len(s)
+	if n != 10 && n != 13 && n != 16 && n != 19 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// InspectText classifies raw text into a multi-tagged semantic Payload with zero regex
+// overhead on ordinary search queries.
 func InspectText(raw string) Payload {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return Payload{}
 	}
+	tags := make([]PayloadKind, 1, 2)
+	tags[0] = PayloadText
 	p := Payload{
 		Primary:   PayloadText,
-		Tags:      []PayloadKind{PayloadText},
+		Tags:      tags,
 		Text:      raw,
 		CreatedAt: time.Now(),
 	}
 
 	addPrimary := func(k PayloadKind) {
 		if !slices.Contains(p.Tags, k) {
-			p.Tags = append([]PayloadKind{k}, p.Tags...)
+			p.Tags = append(p.Tags, k)
 		}
 		if p.Primary == PayloadText {
 			p.Primary = k
 		}
 	}
 
+	first := trimmed[0]
+	last := trimmed[len(trimmed)-1]
+
 	// 1. JSON check
-	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+	if (first == '{' && last == '}') || (first == '[' && last == ']') {
 		if json.Valid([]byte(trimmed)) {
 			addPrimary(PayloadJSON)
 		}
@@ -108,12 +190,12 @@ func InspectText(raw string) Payload {
 	}
 
 	// 3. Color check
-	if reHexColor.MatchString(trimmed) || reFuncColor.MatchString(trimmed) {
+	if isHexColorFast(trimmed) || isFuncColorFast(trimmed) {
 		addPrimary(PayloadColor)
 	}
 
 	// 4. UUID check
-	if reUUID.MatchString(trimmed) {
+	if isUUIDFast(trimmed) {
 		addPrimary(PayloadUUID)
 	}
 
@@ -122,9 +204,11 @@ func InspectText(raw string) Payload {
 		addPrimary(PayloadTimestamp)
 	}
 
-	// 6. Filesystem path check
-	if expanded := ExpandUserPath(trimmed); expanded != "" && looksLikePath(trimmed, expanded) {
-		addPrimary(PayloadPath)
+	// 6. Filesystem path check (fast prefix guard before ExpandUserPath/stat)
+	if hasPossiblePathPrefix(trimmed) {
+		if expanded := ExpandUserPath(trimmed); expanded != "" && looksLikePath(trimmed, expanded) {
+			addPrimary(PayloadPath)
+		}
 	}
 
 	// 7. URL check
@@ -133,7 +217,7 @@ func InspectText(raw string) Payload {
 	}
 
 	// 8. Base64 check (only single-line or clean multi-line base64 of length >= 12)
-	if p.Primary == PayloadText && looksLikeBase64(trimmed) {
+	if p.Primary == PayloadText && len(trimmed) >= 12 && looksLikeBase64(trimmed) {
 		addPrimary(PayloadBase64)
 	}
 
@@ -145,6 +229,11 @@ func InspectText(raw string) Payload {
 		if p.Primary == PayloadText {
 			p.Primary = PayloadMath
 		}
+	}
+
+	// Keep Primary as Tags[0] when a non-text tag was promoted.
+	if p.Primary != PayloadText && p.Tags[0] == PayloadText && len(p.Tags) == 2 {
+		p.Tags[0], p.Tags[1] = p.Tags[1], p.Tags[0]
 	}
 
 	p.Label = formatTextLabel(p.Primary, trimmed)
@@ -202,11 +291,30 @@ func InspectImage(imgBytes []byte) Payload {
 	}
 }
 
+func hasPossiblePathPrefix(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if c0 == '~' || c0 == '/' || c0 == '.' {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if c0 == '\\' {
+			return true
+		}
+		if len(s) >= 3 && ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+			return true
+		}
+	}
+	return false
+}
+
 // ExpandUserPath expands a leading "~" or "~/" to the current user's home directory.
 func ExpandUserPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || (runtime.GOOS == "windows" && strings.HasPrefix(trimmed, `~\`)) {
-		home, err := os.UserHomeDir()
+		home, err := cachedHomeDir()
 		if err != nil {
 			return ""
 		}
@@ -247,56 +355,140 @@ func looksLikePath(raw, expanded string) bool {
 	return false
 }
 
+func isDomainHostFast(host string) bool {
+	if len(host) < 4 || host[0] == '.' || host[len(host)-1] == '.' {
+		return false
+	}
+	dots := 0
+	segLen := 0
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c == '.' {
+			if segLen == 0 {
+				return false
+			}
+			dots++
+			segLen = 0
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			segLen++
+			continue
+		}
+		return false
+	}
+	return dots >= 1 && segLen > 0
+}
+
 func looksLikeURL(s string) bool {
-	if strings.ContainsAny(s, " \t\r\n") {
+	if len(s) < 4 {
 		return false
 	}
-	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "mailto:") {
+	hasColon := false
+	hasDot := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return false
+		}
+		if c == ':' {
+			hasColon = true
+		} else if c == '.' {
+			hasDot = true
+		}
+	}
+	if !hasDot && !hasColon {
+		return false
+	}
+	if hasColon && (hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://") || hasPrefixFold(s, "mailto:")) {
 		u, err := url.Parse(s)
-		return err == nil && (u.Host != "" || u.Scheme == "mailto")
+		return err == nil && (u.Host != "" || strings.EqualFold(u.Scheme, "mailto"))
 	}
-	if !reDomainURL.MatchString(s) {
+	if !hasDot {
 		return false
 	}
-	// Avoid classifying common filenames like "config.json" or "main.go" as web URLs.
 	host := s
 	if idx := strings.IndexByte(host, '/'); idx >= 0 {
 		host = host[:idx]
 	}
-	tld := host[strings.LastIndexByte(host, '.')+1:]
-	commonTLDs := map[string]bool{
-		"com": true, "org": true, "net": true, "io": true, "dev": true, "run": true,
-		"app": true, "ai": true, "cn": true, "edu": true, "gov": true, "me": true, "co": true,
-		"gg": true, "sh": true, "rs": true, "to": true, "tv": true, "xyz": true, "tech": true,
-		"cloud": true, "uk": true, "de": true, "jp": true, "sg": true, "hk": true, "tw": true,
-		"cc": true, "info": true, "biz": true, "site": true, "so": true,
+	if !isDomainHostFast(host) {
+		return false
 	}
-	return commonTLDs[strings.ToLower(tld)]
+	lastDot := strings.LastIndexByte(host, '.')
+	if lastDot < 0 || lastDot+1 >= len(host) {
+		return false
+	}
+	tld := host[lastDot+1:]
+	for i := 0; i < len(tld); i++ {
+		if tld[i] >= 'A' && tld[i] <= 'Z' {
+			return commonTLDs[strings.ToLower(tld)]
+		}
+	}
+	return commonTLDs[tld]
+}
+
+func hasPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func looksLikeJWT(s string) bool {
-	if strings.ContainsAny(s, " \t\r\n") {
+	if len(s) < 18 || s[0] != 'e' {
 		return false
 	}
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 || len(parts[0]) < 8 || len(parts[1]) < 8 {
+	dot1 := strings.IndexByte(s, '.')
+	if dot1 < 8 || dot1+1 >= len(s) {
 		return false
 	}
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
+	rest := s[dot1+1:]
+	dot2Rel := strings.IndexByte(rest, '.')
+	if dot2Rel < 8 {
 		return false
 	}
-	var hdr map[string]any
-	if json.Unmarshal(hdrBytes, &hdr) != nil {
+	if strings.IndexByte(rest[dot2Rel+1:], '.') >= 0 {
 		return false
 	}
-	_, hasAlg := hdr["alg"]
-	_, hasTyp := hdr["typ"]
-	return hasAlg || hasTyp
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return false
+		}
+	}
+	hdrPart := s[:dot1]
+	var hdrBuf [256]byte
+	var hdrBytes []byte
+	if base64.RawURLEncoding.DecodedLen(len(hdrPart)) <= len(hdrBuf) {
+		n, err := base64.RawURLEncoding.Decode(hdrBuf[:], []byte(hdrPart))
+		if err != nil {
+			return false
+		}
+		hdrBytes = hdrBuf[:n]
+	} else {
+		var err error
+		hdrBytes, err = base64.RawURLEncoding.DecodeString(hdrPart)
+		if err != nil {
+			return false
+		}
+	}
+	if !json.Valid(hdrBytes) {
+		return false
+	}
+	return bytes.Contains(hdrBytes, []byte(`"alg"`)) || bytes.Contains(hdrBytes, []byte(`"typ"`))
 }
 
 func looksLikeTimestamp(s string) bool {
-	if reEpoch.MatchString(s) {
+	if isEpochDigitsFast(s) {
 		v, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			return false
@@ -309,10 +501,9 @@ func looksLikeTimestamp(s string) bool {
 		case 19:
 			v /= 1_000_000_000
 		}
-		// Valid Unix seconds roughly between 1971-01-01 and 2150-01-01.
 		return v >= 31536000 && v <= 5680281600
 	}
-	if len(s) >= 19 && len(s) <= 35 && (s[4] == '-') {
+	if len(s) >= 19 && len(s) <= 35 && s[4] == '-' {
 		if _, err := time.Parse(time.RFC3339, s); err == nil {
 			return true
 		}
@@ -324,15 +515,14 @@ func looksLikeTimestamp(s string) bool {
 }
 
 func looksLikeBase64(s string) bool {
-	compact := strings.NewReplacer("\r", "", "\n", "").Replace(s)
-	if len(compact) < 12 || strings.ContainsAny(compact, " \t") {
-		return false
-	}
-	// Require either '=', '+', '/', '_', '-' or mixed case+digits so ordinary English words never match.
-	hasUpper, hasLower, hasDigit, hasPadOrSym := false, false, false, false
-	for i := 0; i < len(compact); i++ {
-		c := compact[i]
+	hasUpper, hasLower, hasDigit, hasPadOrSym, hasNewline := false, false, false, false, false
+	cleanLen := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		switch {
+		case c == '\r' || c == '\n':
+			hasNewline = true
+			continue
 		case c >= 'A' && c <= 'Z':
 			hasUpper = true
 		case c >= 'a' && c <= 'z':
@@ -344,27 +534,59 @@ func looksLikeBase64(s string) bool {
 		default:
 			return false
 		}
+		cleanLen++
+	}
+	if cleanLen < 12 {
+		return false
 	}
 	if !hasPadOrSym && !(hasUpper && hasLower && hasDigit) {
 		return false
 	}
+
+	compact := s
+	if hasNewline {
+		buf := make([]byte, 0, cleanLen)
+		for i := 0; i < len(s); i++ {
+			if s[i] != '\r' && s[i] != '\n' {
+				buf = append(buf, s[i])
+			}
+		}
+		compact = string(buf)
+	}
+
+	var stackDecoded [192]byte
+	decodeInto := func(enc *base64.Encoding, src string) ([]byte, error) {
+		maxLen := enc.DecodedLen(len(src))
+		if maxLen <= len(stackDecoded) {
+			n, err := enc.Decode(stackDecoded[:], []byte(src))
+			if err != nil {
+				return nil, err
+			}
+			return stackDecoded[:n], nil
+		}
+		return enc.DecodeString(src)
+	}
+
 	var decoded []byte
 	var err error
 	if len(compact)%4 == 0 {
-		decoded, err = base64.StdEncoding.DecodeString(compact)
+		decoded, err = decodeInto(base64.StdEncoding, compact)
 	}
 	if err != nil || len(decoded) == 0 {
-		decoded, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(compact, "="))
-	}
-	if err != nil || len(decoded) == 0 {
-		decoded, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(compact, "="))
+		trimmedEq := strings.TrimRight(compact, "=")
+		decoded, err = decodeInto(base64.RawStdEncoding, trimmedEq)
+		if err != nil || len(decoded) == 0 {
+			decoded, err = decodeInto(base64.RawURLEncoding, trimmedEq)
+		}
 	}
 	if err != nil || len(decoded) < 4 || !utf8.Valid(decoded) {
 		return false
 	}
 	printable := 0
 	total := 0
-	for _, r := range string(decoded) {
+	for i := 0; i < len(decoded); {
+		r, w := utf8.DecodeRune(decoded[i:])
+		i += w
 		total++
 		if r == '\n' || r == '\r' || r == '\t' || (r >= 0x20 && r != 0x7f) {
 			printable++
@@ -373,51 +595,148 @@ func looksLikeBase64(s string) bool {
 	return total > 0 && printable*10 >= total*9
 }
 
+var mathFuncNamesLower = [...]string{
+	"log10", "hypot", "floor", "round",
+	"sqrt", "cbrt", "log2", "ceil",
+	"sin", "cos", "tan", "deg", "rad", "exp", "log", "abs", "pow", "min", "max",
+	"ln",
+}
+
+func isMathLeadSymbolOrDigit(c byte) bool {
+	switch c {
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+		'+', '-', '*', '/', '%', '^', '(', ')', '.', ',',
+		' ', '\t', '&', '|', '<', '>', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+func startsWithMathFuncCall(s string) bool {
+	c0 := s[0] | 0x20
+	if c0 < 'a' || c0 > 'z' {
+		return false
+	}
+	for _, fn := range mathFuncNamesLower {
+		if len(s) > len(fn) && hasPrefixFold(s, fn) {
+			i := len(fn)
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			if i < len(s) && s[i] == '(' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func looksLikeMathHint(s string) bool {
-	if strings.ContainsAny(s, "\r\n") || len(s) > 160 {
+	if len(s) == 0 || len(s) > 160 {
 		return false
 	}
-	if strings.HasPrefix(s, "=") && len(strings.TrimSpace(s[1:])) > 0 {
-		return true
+	if s[0] == '=' {
+		return len(strings.TrimSpace(s[1:])) > 0 && !strings.ContainsAny(s, "\r\n")
 	}
-	// Avoid classifying plain numbers or timestamps without operators unless hex/bin/unit conversion.
-	if reEpoch.MatchString(s) {
+	if !isMathLeadSymbolOrDigit(s[0]) && !startsWithMathFuncCall(s) {
 		return false
 	}
-	if !reMathHint.MatchString(s) {
+	hasDigitOrOp := false
+	hasMathOp := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' {
+			return false
+		}
+		if c >= '0' && c <= '9' {
+			hasDigitOrOp = true
+		} else {
+			switch c {
+			case '+', '-', '*', '/', '%', '^', '(', ')', '&', '|', '<', '>', '~':
+				hasDigitOrOp = true
+				hasMathOp = true
+			}
+		}
+	}
+	if !hasDigitOrOp || isEpochDigitsFast(s) {
 		return false
 	}
-	if strings.HasPrefix(strings.ToLower(s), "0x") || strings.HasPrefix(strings.ToLower(s), "0b") || strings.HasPrefix(strings.ToLower(s), "0o") {
+	if hasPrefixFold(s, "0x") || hasPrefixFold(s, "0b") || hasPrefixFold(s, "0o") {
 		return true
 	}
-	if strings.Contains(strings.ToLower(s), " to ") || strings.Contains(strings.ToLower(s), " in ") {
+	if hasMathOp {
 		return true
 	}
-	return strings.ContainsAny(s, "+-*/%^()&|<>~")
+	return containsFoldASCII(s, " to ") || containsFoldASCII(s, " in ")
+}
+
+func containsFoldASCII(s, lowerNeedle string) bool {
+	nLen := len(lowerNeedle)
+	if len(s) < nLen {
+		return false
+	}
+	limit := len(s) - nLen
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < nLen; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 func formatTextLabel(kind PayloadKind, trimmed string) string {
+	if kind == PayloadUUID {
+		return "UUID"
+	}
+	if kind == PayloadJWT {
+		return "JWT Token"
+	}
+	if kind == PayloadJSON {
+		return "JSON · " + strconv.Itoa(len(trimmed)) + " B"
+	}
+	if kind == PayloadText || kind == PayloadEmpty {
+		return "Text · " + strconv.Itoa(utf8.RuneCountInString(trimmed)) + " chars"
+	}
+
 	short := trimmed
 	if idx := strings.IndexAny(short, "\r\n"); idx >= 0 {
 		short = short[:idx]
 	}
-	runes := []rune(short)
-	if len(runes) > 22 {
-		short = string(runes[:22]) + "…"
-	}
+	short = truncateUTF8Runes(short, 22)
+
 	switch kind {
-	case PayloadJSON:
-		return fmt.Sprintf("JSON · %d B", len(trimmed))
-	case PayloadJWT:
-		return "JWT Token"
 	case PayloadTimestamp:
 		return "Timestamp · " + short
 	case PayloadColor:
 		return "Color · " + short
 	case PayloadBase64:
 		return "Base64 · " + short
-	case PayloadUUID:
-		return "UUID"
 	case PayloadURL:
 		return "URL · " + short
 	case PayloadPath:
@@ -425,6 +744,6 @@ func formatTextLabel(kind PayloadKind, trimmed string) string {
 	case PayloadMath:
 		return "Expr · " + short
 	default:
-		return fmt.Sprintf("Text · %d chars", utf8.RuneCountInString(trimmed))
+		return "Text · " + strconv.Itoa(utf8.RuneCountInString(trimmed)) + " chars"
 	}
 }

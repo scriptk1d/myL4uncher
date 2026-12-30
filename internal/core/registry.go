@@ -7,43 +7,133 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 )
 
+var candidateScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]Candidate, 0, 256)
+		return &buf
+	},
+}
+
+// PreparedDynamicProvider is an optional fast-path interface implemented by ToolProviders
+// that accept a pre-parsed search.PreparedQuery so multi-item providers avoid re-tokenizing
+// the query string on every keystroke.
+type PreparedDynamicProvider interface {
+	AppendDynamicCandidates(dst []Candidate, query string, pq *search.PreparedQuery, payload Payload) []Candidate
+}
+
+type indexedFeature struct {
+	spec                  FeatureSpec
+	featID                string
+	baseAliases           []string
+	targetEN              search.Target
+	targetZH              search.Target
+	hasNonKeywordTriggers bool
+}
+
+type indexedProvider struct {
+	provider ToolProvider
+	prepProv PreparedDynamicProvider
+	manifest ToolManifest
+	badgeEN  string
+	badgeZH  string
+	features []indexedFeature
+}
+
+type customAliasTargetKey struct {
+	gen  uint64
+	code string
+	zh   bool
+}
+
 // Registry indexes all built-in ToolProviders, evaluates keyword/regex/file/image/context
 // triggers, and ranks candidates with Pinyin + Fuzzy + Frecency scoring.
 type Registry struct {
-	mu        sync.RWMutex
-	providers []ToolProvider
-	byID      map[string]ToolProvider
-	byFeature map[string]ToolProvider
-	features  map[string]FeatureSpec
-	manifests map[string]ToolManifest
-	cfgStore  *store.ConfigStore
-	frecency  *search.FrecencyTracker
+	mu           sync.RWMutex
+	providers    []ToolProvider
+	indexedProvs []indexedProvider
+	byID         map[string]ToolProvider
+	byFeature    map[string]ToolProvider
+	features     map[string]FeatureSpec
+	manifests    map[string]ToolManifest
+	cfgStore     *store.ConfigStore
+	frecency     *search.FrecencyTracker
+
+	aliasMu    sync.RWMutex
+	aliasGen   uint64
+	aliasCache map[customAliasTargetKey]search.Target
 }
 
 // NewRegistry creates a Registry backed by cfgStore and frecency.
 func NewRegistry(cfgStore *store.ConfigStore, frecency *search.FrecencyTracker) *Registry {
 	return &Registry{
-		byID:      map[string]ToolProvider{},
-		byFeature: map[string]ToolProvider{},
-		features:  map[string]FeatureSpec{},
-		manifests: map[string]ToolManifest{},
-		cfgStore:  cfgStore,
-		frecency:  frecency,
+		byID:       map[string]ToolProvider{},
+		byFeature:  map[string]ToolProvider{},
+		features:   map[string]FeatureSpec{},
+		manifests:  map[string]ToolManifest{},
+		cfgStore:   cfgStore,
+		frecency:   frecency,
+		aliasCache: map[customAliasTargetKey]search.Target{},
 	}
 }
 
-// Register mounts a built-in ToolProvider into the registry.
+func buildFeatureBaseAliases(feat FeatureSpec) ([]string, bool) {
+	var aliases []string
+	if feat.Title != "" {
+		aliases = append(aliases, feat.Title)
+	}
+	if feat.TitleZH != "" {
+		aliases = append(aliases, feat.TitleZH)
+	}
+	aliases = append(aliases, feat.Keywords...)
+	hasNonKeyword := false
+	for _, tr := range feat.Triggers {
+		if tr.Kind == TriggerKeyword {
+			if tr.Keyword != "" {
+				aliases = append(aliases, tr.Keyword)
+			}
+		} else {
+			hasNonKeyword = true
+		}
+	}
+	return aliases, hasNonKeyword
+}
+
+// Register mounts a built-in ToolProvider into the registry and pre-analyzes all static Pinyin/fuzzy targets.
 func (r *Registry) Register(p ToolProvider) {
 	m := p.Manifest()
+	ip := indexedProvider{
+		provider: p,
+		manifest: m,
+		badgeEN:  m.LocalizedName(false),
+		badgeZH:  m.LocalizedName(true),
+		features: make([]indexedFeature, len(m.Features)),
+	}
+	if pp, ok := p.(PreparedDynamicProvider); ok {
+		ip.prepProv = pp
+	}
+	for idx, feat := range m.Features {
+		baseAliases, hasNonKw := buildFeatureBaseAliases(feat)
+		ip.features[idx] = indexedFeature{
+			spec:                  feat,
+			featID:                "feat:" + feat.Code,
+			baseAliases:           baseAliases,
+			targetEN:              search.NewTarget(feat.Code, feat.LocalizedTitle(false), feat.LocalizedSubtitle(false), baseAliases, 0),
+			targetZH:              search.NewTarget(feat.Code, feat.LocalizedTitle(true), feat.LocalizedSubtitle(true), baseAliases, 0),
+			hasNonKeywordTriggers: hasNonKw,
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.providers = append(r.providers, p)
+	r.indexedProvs = append(r.indexedProvs, ip)
 	r.byID[m.ID] = p
 	r.manifests[m.ID] = m
 	for _, feat := range m.Features {
@@ -56,9 +146,9 @@ func (r *Registry) Register(p ToolProvider) {
 func (r *Registry) Manifests() []ToolManifest {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]ToolManifest, 0, len(r.providers))
-	for _, p := range r.providers {
-		out = append(out, r.manifests[p.Manifest().ID])
+	out := make([]ToolManifest, len(r.indexedProvs))
+	for i := range r.indexedProvs {
+		out[i] = r.indexedProvs[i].manifest
 	}
 	return out
 }
@@ -91,7 +181,13 @@ func (r *Registry) LookupFeature(code string) (FeatureSpec, ToolManifest, ToolPr
 		return FeatureSpec{}, ToolManifest{}, nil, false
 	}
 	feat := r.features[resolved]
-	man := r.manifests[p.Manifest().ID]
+	var man ToolManifest
+	for i := range r.indexedProvs {
+		if r.indexedProvs[i].provider == p {
+			man = r.indexedProvs[i].manifest
+			break
+		}
+	}
 	return feat, man, p, true
 }
 
@@ -100,6 +196,46 @@ func (r *Registry) RecordUse(id string) {
 	if r.frecency != nil {
 		r.frecency.Record(id)
 	}
+}
+
+func (r *Registry) resolveFeatureTarget(ifx *indexedFeature, cfg *store.Config, cfgGen uint64, zh bool) *search.Target {
+	custom := cfg.CustomAliases[ifx.spec.Code]
+	if len(custom) == 0 {
+		if zh {
+			return &ifx.targetZH
+		}
+		return &ifx.targetEN
+	}
+
+	key := customAliasTargetKey{gen: cfgGen, code: ifx.spec.Code, zh: zh}
+	r.aliasMu.RLock()
+	if r.aliasGen == cfgGen {
+		if cached, ok := r.aliasCache[key]; ok {
+			r.aliasMu.RUnlock()
+			return &cached
+		}
+	}
+	r.aliasMu.RUnlock()
+
+	combined := make([]string, 0, len(ifx.baseAliases)+len(custom))
+	combined = append(combined, ifx.baseAliases...)
+	combined = append(combined, custom...)
+	built := search.NewTarget(
+		ifx.spec.Code,
+		ifx.spec.LocalizedTitle(zh),
+		ifx.spec.LocalizedSubtitle(zh),
+		combined,
+		0,
+	)
+
+	r.aliasMu.Lock()
+	if r.aliasGen != cfgGen {
+		clear(r.aliasCache)
+		r.aliasGen = cfgGen
+	}
+	r.aliasCache[key] = built
+	r.aliasMu.Unlock()
+	return &built
 }
 
 // Search evaluates query and optional attached payload across all enabled built-ins.
@@ -115,9 +251,11 @@ func (r *Registry) Search(query string, attached Payload, limit int, unfoldEmpty
 		return nil
 	}
 
-	cfg := store.DefaultConfig()
+	cfg := store.DefaultSnapshot()
+	var cfgGen uint64
 	if r.cfgStore != nil {
-		cfg = r.cfgStore.Get()
+		cfg = r.cfgStore.Snapshot()
+		cfgGen = r.cfgStore.Generation()
 	}
 	zh := cfg.Language != "en-US"
 
@@ -126,44 +264,76 @@ func (r *Registry) Search(query string, attached Payload, limit int, unfoldEmpty
 		effectivePayload = InspectText(query)
 	}
 
+	pq := search.PrepareQuery(qTrimmed)
+	nowUnix := time.Now().Unix()
+
 	r.mu.RLock()
-	providers := slices.Clone(r.providers)
+	provs := r.indexedProvs
 	r.mu.RUnlock()
 
-	var candidates []Candidate
-	seenFeature := map[string]bool{}
+	scratchPtr := candidateScratchPool.Get().(*[]Candidate)
+	candidates := (*scratchPtr)[:0]
+	var seenBuf [16]string
+	seenCodes := seenBuf[:0]
+	hasDisabled := len(cfg.DisabledFeatures) > 0
 
 	// 1. Collect dynamic candidates (instant calculator results, path completions, installed apps, bangs)
-	for _, p := range providers {
-		dyn := p.DynamicCandidates(query, effectivePayload)
-		for _, c := range dyn {
-			if c.FeatureCode != "" && cfg.DisabledFeatures[c.FeatureCode] {
+	for i := range provs {
+		ip := &provs[i]
+		if ip.prepProv != nil {
+			startIdx := len(candidates)
+			candidates = ip.prepProv.AppendDynamicCandidates(candidates, query, &pq, effectivePayload)
+			wIdx := startIdx
+			for j := startIdx; j < len(candidates); j++ {
+				if hasDisabled && candidates[j].FeatureCode != "" && cfg.DisabledFeatures[candidates[j].FeatureCode] {
+					continue
+				}
+				candidates[j].Score += r.frecencyBoostAt(candidates[j].ID, nowUnix)
+				candidates[wIdx] = candidates[j]
+				wIdx++
+			}
+			candidates = candidates[:wIdx]
+			continue
+		}
+		dyn := ip.provider.DynamicCandidates(query, effectivePayload)
+		for j := range dyn {
+			c := dyn[j]
+			if hasDisabled && c.FeatureCode != "" && cfg.DisabledFeatures[c.FeatureCode] {
 				continue
 			}
-			c.Score += r.frecencyBoost(c.ID)
+			c.Score += r.frecencyBoostAt(c.ID, nowUnix)
 			candidates = append(candidates, c)
 		}
 	}
 
 	// 2. Match declared FeatureSpec triggers (keywords, custom aliases, regex, files, image, universal text)
-	for _, p := range providers {
-		man := p.Manifest()
-		for _, feat := range man.Features {
-			if cfg.DisabledFeatures[feat.Code] || seenFeature[feat.Code] {
+	for i := range provs {
+		ip := &provs[i]
+		manBadge := ip.badgeEN
+		if zh {
+			manBadge = ip.badgeZH
+		}
+		for j := range ip.features {
+			ifx := &ip.features[j]
+			code := ifx.spec.Code
+			if (hasDisabled && cfg.DisabledFeatures[code]) || slices.Contains(seenCodes, code) {
 				continue
 			}
-			score, badge, matched, payloadTriggered := r.matchFeature(feat, man, qTrimmed, attached, effectivePayload, cfg, zh, showEmpty)
+			score, badge, matched, payloadTriggered := r.matchIndexedFeature(
+				ifx, manBadge, qTrimmed, &pq, attached, effectivePayload, cfg, cfgGen, zh, showEmpty, nowUnix,
+			)
 			if !matched {
 				continue
 			}
-			seenFeature[feat.Code] = true
+			seenCodes = append(seenCodes, code)
 			candPayload := attached
-			if candPayload.IsEmpty() && payloadTriggered {
-				candPayload = effectivePayload
-			} else if candPayload.IsEmpty() && feat.Mode != ModeWindow {
+			if candPayload.IsEmpty() && (payloadTriggered || ifx.spec.Mode != ModeWindow) {
 				candPayload = effectivePayload
 			}
-			cand := r.featureToCandidate(p, man, feat, query, candPayload, score+r.frecencyBoost("feat:"+feat.Code), badge, zh)
+			cand := r.featureToCandidate(
+				ip.provider, ip.manifest, ifx.spec, ifx.featID, query, candPayload,
+				score+r.frecencyBoostAt(ifx.featID, nowUnix), badge, zh,
+			)
 			candidates = append(candidates, cand)
 		}
 	}
@@ -175,10 +345,19 @@ func (r *Registry) Search(query string, attached Payload, limit int, unfoldEmpty
 		return cmp.Compare(a.Title, b.Title)
 	})
 
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	n := len(candidates)
+	if n > limit {
+		n = limit
 	}
-	return candidates
+	var out []Candidate
+	if n > 0 {
+		out = make([]Candidate, n)
+		copy(out, candidates[:n])
+	}
+	clear(candidates)
+	*scratchPtr = candidates[:0]
+	candidateScratchPool.Put(scratchPtr)
+	return out
 }
 
 // SuperPanelCandidates returns context-matched and user-pinned features for a cursor Super Panel summon.
@@ -186,25 +365,29 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 	if limit <= 0 {
 		limit = 16
 	}
-	cfg := store.DefaultConfig()
+	cfg := store.DefaultSnapshot()
 	if r.cfgStore != nil {
-		cfg = r.cfgStore.Get()
+		cfg = r.cfgStore.Snapshot()
 	}
 	zh := cfg.Language != "en-US"
+	nowUnix := time.Now().Unix()
 
 	r.mu.RLock()
-	providers := slices.Clone(r.providers)
+	provs := r.indexedProvs
 	r.mu.RUnlock()
 
-	var candidates []Candidate
+	scratchPtr := candidateScratchPool.Get().(*[]Candidate)
+	candidates := (*scratchPtr)[:0]
+	hasDisabled := len(cfg.DisabledFeatures) > 0
 
 	if !payload.IsEmpty() && payload.Text != "" && len(payload.Files) == 0 && len(payload.ImagePNG) == 0 {
-		for _, p := range providers {
-			if p.Manifest().ID == "apps" {
+		for i := range provs {
+			ip := &provs[i]
+			if ip.manifest.ID == "apps" {
 				continue
 			}
-			for _, c := range p.DynamicCandidates(payload.Text, payload) {
-				if c.FeatureCode != "" && cfg.DisabledFeatures[c.FeatureCode] {
+			for _, c := range ip.provider.DynamicCandidates(payload.Text, payload) {
+				if hasDisabled && c.FeatureCode != "" && cfg.DisabledFeatures[c.FeatureCode] {
 					continue
 				}
 				if c.Score >= 950 {
@@ -221,16 +404,19 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 		matchedLabel = "智能匹配"
 	}
 
-	for _, p := range providers {
-		man := p.Manifest()
-		for _, feat := range man.Features {
-			if cfg.DisabledFeatures[feat.Code] {
+	payloadEmpty := payload.IsEmpty()
+	for i := range provs {
+		ip := &provs[i]
+		for j := range ip.features {
+			ifx := &ip.features[j]
+			feat := ifx.spec
+			if hasDisabled && cfg.DisabledFeatures[feat.Code] {
 				continue
 			}
 			bestScore := -1
 			badge := pinnedLabel
 
-			if !payload.IsEmpty() {
+			if !payloadEmpty && ifx.hasNonKeywordTriggers {
 				for _, tr := range feat.Triggers {
 					if s, ok := evalPayloadTrigger(tr, payload); ok && s > bestScore {
 						bestScore = s
@@ -239,13 +425,13 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 				}
 			}
 
-			if bestScore < 0 && (cfg.PinnedSuperPanel[feat.Code] || (payload.IsEmpty() && feat.SuperPanel)) {
-				bestScore = 400 + r.frecencyBoost("feat:"+feat.Code)
+			if bestScore < 0 && (cfg.PinnedSuperPanel[feat.Code] || (payloadEmpty && feat.SuperPanel)) {
+				bestScore = 400 + r.frecencyBoostAt(ifx.featID, nowUnix)
 			}
 			if bestScore < 0 {
 				continue
 			}
-			cand := r.featureToCandidate(p, man, feat, payload.Text, payload, bestScore, badge, zh)
+			cand := r.featureToCandidate(ip.provider, ip.manifest, feat, ifx.featID, payload.Text, payload, bestScore, badge, zh)
 			candidates = append(candidates, cand)
 		}
 	}
@@ -256,92 +442,99 @@ func (r *Registry) SuperPanelCandidates(payload Payload, limit int) []Candidate 
 		}
 		return cmp.Compare(a.Title, b.Title)
 	})
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	n := len(candidates)
+	if n > limit {
+		n = limit
 	}
-	return candidates
+	var out []Candidate
+	if n > 0 {
+		out = make([]Candidate, n)
+		copy(out, candidates[:n])
+	}
+	clear(candidates)
+	*scratchPtr = candidates[:0]
+	candidateScratchPool.Put(scratchPtr)
+	return out
 }
 
-func (r *Registry) matchFeature(
-	feat FeatureSpec,
-	man ToolManifest,
+func (r *Registry) matchIndexedFeature(
+	ifx *indexedFeature,
+	manBadge string,
 	qTrimmed string,
+	pq *search.PreparedQuery,
 	attached Payload,
 	effective Payload,
-	cfg store.Config,
+	cfg *store.Config,
+	cfgGen uint64,
 	zh bool,
 	showEmpty bool,
+	nowUnix int64,
 ) (int, string, bool, bool) {
-	bestScore := -1
-	badge := man.LocalizedName(zh)
-	payloadTriggered := false
-
-	var aliases []string
-	if feat.Title != "" {
-		aliases = append(aliases, feat.Title)
-	}
-	if feat.TitleZH != "" {
-		aliases = append(aliases, feat.TitleZH)
-	}
-	aliases = append(aliases, feat.Keywords...)
-	aliases = append(aliases, cfg.CustomAliases[feat.Code]...)
-	for _, tr := range feat.Triggers {
-		if tr.Kind == TriggerKeyword && tr.Keyword != "" {
-			aliases = append(aliases, tr.Keyword)
-		}
-	}
-
-	if qTrimmed == "" && attached.IsEmpty() {
+	feat := ifx.spec
+	attachedEmpty := attached.IsEmpty()
+	if qTrimmed == "" && attachedEmpty {
 		if !showEmpty {
 			return 0, "", false, false
 		}
-		boost := r.frecencyBoost("feat:" + feat.Code)
+		boost := r.frecencyBoostAt(ifx.featID, nowUnix)
 		if boost > 0 || feat.SuperPanel || cfg.PinnedSuperPanel[feat.Code] {
-			return 220 + boost, badge, true, false
+			return 220 + boost, manBadge, true, false
 		}
 		return 0, "", false, false
 	}
 
-	displayTitle := feat.LocalizedTitle(zh)
-	displaySub := feat.LocalizedSubtitle(zh)
+	bestScore := -1
+	badge := manBadge
+	payloadTriggered := false
+
+	var targetPtr *search.Target
+	queryScore := 0
+	queryMatched := false
+	queryEvaluated := false
 
 	if qTrimmed != "" {
-		target := search.NewTarget(feat.Code, displayTitle, displaySub, aliases, 0)
-		if s, ok := search.Score(target, qTrimmed); ok {
-			bestScore = s
+		targetPtr = r.resolveFeatureTarget(ifx, cfg, cfgGen, zh)
+		queryScore, queryMatched = search.ScorePrepared(targetPtr, pq)
+		queryEvaluated = true
+		if queryMatched {
+			bestScore = queryScore
 		}
 	}
 
-	checkPayload := attached
-	isExplicitAttach := !attached.IsEmpty()
-	if !isExplicitAttach {
-		checkPayload = effective
-	}
-
-	if !checkPayload.IsEmpty() {
-		for _, tr := range feat.Triggers {
-			if tr.Kind == TriggerKeyword {
-				continue
-			}
-			if tr.Kind == TriggerOver && !isExplicitAttach {
-				continue
-			}
-			if s, ok := evalPayloadTrigger(tr, checkPayload); ok {
-				if isExplicitAttach && qTrimmed != "" {
-					target := search.NewTarget(feat.Code, displayTitle, displaySub, aliases, 0)
-					qs, qok := search.Score(target, qTrimmed)
-					if !qok {
-						continue
-					}
-					s = (s + qs) / 2
+	if ifx.hasNonKeywordTriggers {
+		isExplicitAttach := !attachedEmpty
+		checkPayload := attached
+		if !isExplicitAttach {
+			checkPayload = effective
+		}
+		if !checkPayload.IsEmpty() {
+			for _, tr := range feat.Triggers {
+				if tr.Kind == TriggerKeyword {
+					continue
 				}
-				if s > bestScore {
-					bestScore = s
-					payloadTriggered = true
-					if zh {
-						badge = "智能识别"
-					} else {
-						badge = "Auto Match"
+				if tr.Kind == TriggerOver && !isExplicitAttach {
+					continue
+				}
+				if s, ok := evalPayloadTrigger(tr, checkPayload); ok {
+					if isExplicitAttach && qTrimmed != "" {
+						if !queryEvaluated {
+							targetPtr = r.resolveFeatureTarget(ifx, cfg, cfgGen, zh)
+							queryScore, queryMatched = search.ScorePrepared(targetPtr, pq)
+							queryEvaluated = true
+						}
+						if !queryMatched {
+							continue
+						}
+						s = (s + queryScore) / 2
+					}
+					if s > bestScore {
+						bestScore = s
+						payloadTriggered = true
+						if zh {
+							badge = "智能识别"
+						} else {
+							badge = "Auto Match"
+						}
 					}
 				}
 			}
@@ -397,18 +590,25 @@ func evalPayloadTrigger(tr TriggerRule, p Payload) (int, bool) {
 		if p.Text == "" {
 			return 0, false
 		}
-		if tr.Semantic != "" && p.HasTag(tr.Semantic) {
-			return base + 30, true
+		if tr.Semantic != "" {
+			if p.HasTag(tr.Semantic) {
+				return base + 30, true
+			}
+			if tr.Compiled == nil {
+				return 0, false
+			}
 		}
-		trimmed := strings.TrimSpace(p.Text)
-		if tr.MinLen > 0 && len(trimmed) < tr.MinLen {
-			return 0, false
-		}
-		if tr.MaxLen > 0 && len(trimmed) > tr.MaxLen {
-			return 0, false
-		}
-		if tr.Compiled != nil && tr.Compiled.MatchString(trimmed) {
-			return base + 20, true
+		if tr.Compiled != nil {
+			trimmed := strings.TrimSpace(p.Text)
+			if tr.MinLen > 0 && len(trimmed) < tr.MinLen {
+				return 0, false
+			}
+			if tr.MaxLen > 0 && len(trimmed) > tr.MaxLen {
+				return 0, false
+			}
+			if tr.Compiled.MatchString(trimmed) {
+				return base + 20, true
+			}
 		}
 	case TriggerOver:
 		if strings.TrimSpace(p.Text) != "" && !p.HasTag(PayloadImage) {
@@ -422,13 +622,13 @@ func (r *Registry) featureToCandidate(
 	p ToolProvider,
 	man ToolManifest,
 	feat FeatureSpec,
+	id string,
 	query string,
 	payload Payload,
 	score int,
 	badge string,
 	zh bool,
 ) Candidate {
-	id := "feat:" + feat.Code
 	title := feat.LocalizedTitle(zh)
 	sub := feat.LocalizedSubtitle(zh)
 	return Candidate{
@@ -526,7 +726,7 @@ func (r *Registry) featureToCandidate(
 				})
 			}
 			if r.cfgStore != nil {
-				isPinned := r.cfgStore.Get().PinnedSuperPanel[feat.Code]
+				isPinned := r.cfgStore.Snapshot().PinnedSuperPanel[feat.Code]
 				pinTitle := "Pin to Super Panel"
 				pinDetail := "Always show in Super Panel quick launcher"
 				if i18n.PeekZH() {
@@ -574,9 +774,9 @@ func (r *Registry) featureToCandidate(
 	}
 }
 
-func (r *Registry) frecencyBoost(id string) int {
+func (r *Registry) frecencyBoostAt(id string, nowUnix int64) int {
 	if r.frecency == nil {
 		return 0
 	}
-	return r.frecency.Boost(id)
+	return r.frecency.BoostAt(id, nowUnix)
 }

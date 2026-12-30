@@ -1,6 +1,7 @@
 /**
  * @file argon2.go
- * @brief Pure-Go RFC 9106 Argon2 (Argon2d, Argon2i, Argon2id) key derivation with x/crypto SIMD fast path.
+ * @brief Pure-Go RFC 9106 Argon2 (Argon2d, Argon2i, Argon2id) key derivation with x/crypto SIMD fast path
+ *        and register-unrolled BlaMka G/P block compression.
  * @license MIT NO Anthropic License
  */
 package keepass
@@ -8,6 +9,7 @@ package keepass
 import (
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 
 	"golang.org/x/crypto/argon2"
@@ -128,9 +130,6 @@ func deriveArgon2KeyPureGo(
 	laneLen := segLen * argon2SyncPoints
 	memBlocks = laneLen * lanes
 
-	// RFC 9106 Section 3.2: H0 commits to the requested memory_cost (memoryKiB),
-	// whereas block allocation and lane sizing use memBlocks rounded down to a
-	// multiple of 4*lanes (at least 8*lanes).
 	h0 := argon2InitHash(password, salt, secret, aad, timeCost, memoryKiB, lanes, keyLen, mode, version)
 	blocks := make([]argon2Block, memBlocks)
 	defer clear(blocks)
@@ -183,23 +182,28 @@ func argon2InitBlocks(h0 *[blake2b.Size + 8]byte, blocks []argon2Block, lanes, l
 
 		binary.LittleEndian.PutUint32(h0[blake2b.Size:], 0)
 		blake2bHashVar(buf[:], h0[:])
-		for i := range blocks[lane*laneLen] {
-			blocks[lane*laneLen][i] = binary.LittleEndian.Uint64(buf[i*8:])
+		b0 := &blocks[lane*laneLen]
+		for i := range b0 {
+			b0[i] = binary.LittleEndian.Uint64(buf[i*8:])
 		}
 
 		binary.LittleEndian.PutUint32(h0[blake2b.Size:], 1)
 		blake2bHashVar(buf[:], h0[:])
-		for i := range blocks[lane*laneLen+1] {
-			blocks[lane*laneLen+1][i] = binary.LittleEndian.Uint64(buf[i*8:])
+		b1 := &blocks[lane*laneLen+1]
+		for i := range b1 {
+			b1[i] = binary.LittleEndian.Uint64(buf[i*8:])
 		}
 	}
 }
 
+var zeroArgon2Block argon2Block
+
 func argon2ProcessSliceLane(
 	blocks []argon2Block,
 	pass, slice, lane, timeCost, lanes, laneLen, segLen, mode, version uint32,
+	scratch *argon2Block,
 ) {
-	var addresses, inBlock, zeroBlock argon2Block
+	var addresses, inBlock argon2Block
 	dataIndependent := mode == argon2i || (mode == argon2id && pass == 0 && slice < argon2SyncPoints/2)
 	if dataIndependent {
 		inBlock[0] = uint64(pass)
@@ -215,25 +219,26 @@ func argon2ProcessSliceLane(
 		index = 2
 		if dataIndependent {
 			inBlock[6]++
-			argon2Compress(&addresses, &inBlock, &zeroBlock, false)
-			argon2Compress(&addresses, &addresses, &zeroBlock, false)
+			argon2Compress(&addresses, &inBlock, &zeroArgon2Block, false, scratch)
+			argon2Compress(&addresses, &addresses, &zeroArgon2Block, false, scratch)
 		}
 	}
 
 	xorOut := pass > 0 && version == argon2Version13
-	offset := lane*laneLen + slice*segLen + index
+	laneBase := lane * laneLen
+	offset := laneBase + slice*segLen + index
 	for index < segLen {
 		prevOffset := offset - 1
 		if index == 0 && slice == 0 {
-			prevOffset = lane*laneLen + laneLen - 1
+			prevOffset = laneBase + laneLen - 1
 		}
 
 		var random uint64
 		if dataIndependent {
 			if index%argon2BlockWords == 0 {
 				inBlock[6]++
-				argon2Compress(&addresses, &inBlock, &zeroBlock, false)
-				argon2Compress(&addresses, &addresses, &zeroBlock, false)
+				argon2Compress(&addresses, &inBlock, &zeroArgon2Block, false, scratch)
+				argon2Compress(&addresses, &addresses, &zeroArgon2Block, false, scratch)
 			}
 			random = addresses[index%argon2BlockWords]
 		} else {
@@ -247,11 +252,16 @@ func argon2ProcessSliceLane(
 		refIndex := argon2IndexAlpha(uint32(random), lanes, laneLen, segLen, pass, slice, index, refLane == lane)
 		refOffset := refLane*laneLen + refIndex
 
-		argon2Compress(&blocks[offset], &blocks[prevOffset], &blocks[refOffset], xorOut)
+		argon2Compress(&blocks[offset], &blocks[prevOffset], &blocks[refOffset], xorOut, scratch)
 
 		index++
 		offset++
 	}
+}
+
+type argon2SliceJob struct {
+	pass  uint32
+	slice uint32
 }
 
 func argon2ProcessBlocks(
@@ -260,56 +270,81 @@ func argon2ProcessBlocks(
 	mode, version uint32,
 ) {
 	if lanes == 1 {
+		var scratch argon2Block
 		for pass := uint32(0); pass < timeCost; pass++ {
 			for slice := uint32(0); slice < argon2SyncPoints; slice++ {
-				argon2ProcessSliceLane(blocks, pass, slice, 0, timeCost, 1, laneLen, segLen, mode, version)
+				argon2ProcessSliceLane(blocks, pass, slice, 0, timeCost, 1, laneLen, segLen, mode, version, &scratch)
 			}
 		}
+		clear(scratch[:])
 		return
 	}
 
-	var wg sync.WaitGroup
+	// Reuse persistent lane worker goroutines across all passes * 4 sync points.
+	workerCount := int(lanes - 1)
+	jobChs := make([]chan argon2SliceJob, workerCount)
+	var doneWG sync.WaitGroup
+	var exitWG sync.WaitGroup
+	exitWG.Add(workerCount)
+
+	for w := 0; w < workerCount; w++ {
+		ch := make(chan argon2SliceJob, 1)
+		jobChs[w] = ch
+		workerLane := uint32(w + 1)
+		go func(laneID uint32, jobs <-chan argon2SliceJob) {
+			defer exitWG.Done()
+			var scratch argon2Block
+			defer clear(scratch[:])
+			for job := range jobs {
+				argon2ProcessSliceLane(blocks, job.pass, job.slice, laneID, timeCost, lanes, laneLen, segLen, mode, version, &scratch)
+				doneWG.Done()
+			}
+		}(workerLane, ch)
+	}
+
+	var mainScratch argon2Block
 	for pass := uint32(0); pass < timeCost; pass++ {
 		for slice := uint32(0); slice < argon2SyncPoints; slice++ {
-			wg.Add(int(lanes))
-			for lane := uint32(0); lane < lanes; lane++ {
-				go func(p, sl, l uint32) {
-					defer wg.Done()
-					argon2ProcessSliceLane(blocks, p, sl, l, timeCost, lanes, laneLen, segLen, mode, version)
-				}(pass, slice, lane)
+			doneWG.Add(workerCount)
+			job := argon2SliceJob{pass: pass, slice: slice}
+			for w := 0; w < workerCount; w++ {
+				jobChs[w] <- job
 			}
-			wg.Wait()
+			argon2ProcessSliceLane(blocks, pass, slice, 0, timeCost, lanes, laneLen, segLen, mode, version, &mainScratch)
+			doneWG.Wait()
 		}
 	}
+	clear(mainScratch[:])
+
+	for w := 0; w < workerCount; w++ {
+		close(jobChs[w])
+	}
+	exitWG.Wait()
 }
 
 func argon2IndexAlpha(
 	rand32 uint32,
-	lanes, laneLen, segLen, pass, slice, index uint32,
+	_, laneLen, segLen, pass, slice, index uint32,
 	sameLane bool,
 ) uint32 {
 	var refAreaSize uint32
 	if pass == 0 {
 		if slice == 0 {
 			refAreaSize = index - 1
+		} else if sameLane {
+			refAreaSize = slice*segLen + index - 1
 		} else {
-			if sameLane {
-				refAreaSize = slice*segLen + index - 1
-			} else {
-				refAreaSize = slice * segLen
-				if index == 0 {
-					refAreaSize--
-				}
-			}
-		}
-	} else {
-		if sameLane {
-			refAreaSize = laneLen - segLen + index - 1
-		} else {
-			refAreaSize = laneLen - segLen
+			refAreaSize = slice * segLen
 			if index == 0 {
 				refAreaSize--
 			}
+		}
+	} else if sameLane {
+		refAreaSize = laneLen - segLen + index - 1
+	} else {
+		refAreaSize = laneLen - segLen
+		if index == 0 {
+			refAreaSize--
 		}
 	}
 
@@ -321,7 +356,11 @@ func argon2IndexAlpha(
 	if pass != 0 && slice != argon2SyncPoints-1 {
 		startPos = (slice + 1) * segLen
 	}
-	return (startPos + uint32(relPos)) % laneLen
+	res := startPos + uint32(relPos)
+	if res >= laneLen {
+		res -= laneLen
+	}
+	return res
 }
 
 func argon2ExtractHash(blocks []argon2Block, lanes, laneLen, keyLen uint32) []byte {
@@ -378,70 +417,86 @@ func fBlaMka(x, y uint64) uint64 {
 	return x + y + 2*(uint64(uint32(x))*uint64(uint32(y)))
 }
 
-func rotr64(x uint64, n uint) uint64 {
-	return (x >> n) | (x << (64 - n))
+func blamkaG4(a, b, c, d uint64) (uint64, uint64, uint64, uint64) {
+	a = fBlaMka(a, b)
+	d = bits.RotateLeft64(d^a, -32)
+	c = fBlaMka(c, d)
+	b = bits.RotateLeft64(b^c, -24)
+	a = fBlaMka(a, b)
+	d = bits.RotateLeft64(d^a, -16)
+	c = fBlaMka(c, d)
+	b = bits.RotateLeft64(b^c, -63)
+	return a, b, c, d
 }
 
-func blamkaG(v *[16]uint64, a, b, c, d int) {
-	v[a] = fBlaMka(v[a], v[b])
-	v[d] = rotr64(v[d]^v[a], 32)
-	v[c] = fBlaMka(v[c], v[d])
-	v[b] = rotr64(v[b]^v[c], 24)
-	v[a] = fBlaMka(v[a], v[b])
-	v[d] = rotr64(v[d]^v[a], 16)
-	v[c] = fBlaMka(v[c], v[d])
-	v[b] = rotr64(v[b]^v[c], 63)
-}
+func argon2Compress(dst, prev, ref *argon2Block, xorOut bool, z *argon2Block) {
+	// Row-wise permutation P on 8 groups of 16 uint64 words using 4-register inlined blamkaG4
+	// (fitting within amd64/arm64 integer ABI registers with zero call overhead or stack spills).
+	for i := 0; i < 128; i += 16 {
+		row := (*[16]uint64)(z[i : i+16])
+		pRow := (*[16]uint64)(prev[i : i+16])
+		rRow := (*[16]uint64)(ref[i : i+16])
+		v0, v1, v2, v3 := pRow[0]^rRow[0], pRow[1]^rRow[1], pRow[2]^rRow[2], pRow[3]^rRow[3]
+		v4, v5, v6, v7 := pRow[4]^rRow[4], pRow[5]^rRow[5], pRow[6]^rRow[6], pRow[7]^rRow[7]
+		v8, v9, v10, v11 := pRow[8]^rRow[8], pRow[9]^rRow[9], pRow[10]^rRow[10], pRow[11]^rRow[11]
+		v12, v13, v14, v15 := pRow[12]^rRow[12], pRow[13]^rRow[13], pRow[14]^rRow[14], pRow[15]^rRow[15]
 
-func blamkaP(s *[16]uint64) {
-	blamkaG(s, 0, 4, 8, 12)
-	blamkaG(s, 1, 5, 9, 13)
-	blamkaG(s, 2, 6, 10, 14)
-	blamkaG(s, 3, 7, 11, 15)
+		v0, v4, v8, v12 = blamkaG4(v0, v4, v8, v12)
+		v1, v5, v9, v13 = blamkaG4(v1, v5, v9, v13)
+		v2, v6, v10, v14 = blamkaG4(v2, v6, v10, v14)
+		v3, v7, v11, v15 = blamkaG4(v3, v7, v11, v15)
 
-	blamkaG(s, 0, 5, 10, 15)
-	blamkaG(s, 1, 6, 11, 12)
-	blamkaG(s, 2, 7, 8, 13)
-	blamkaG(s, 3, 4, 9, 14)
-}
+		v0, v5, v10, v15 = blamkaG4(v0, v5, v10, v15)
+		v1, v6, v11, v12 = blamkaG4(v1, v6, v11, v12)
+		v2, v7, v8, v13 = blamkaG4(v2, v7, v8, v13)
+		v3, v4, v9, v14 = blamkaG4(v3, v4, v9, v14)
 
-func argon2Compress(dst, prev, ref *argon2Block, xorOut bool) {
-	var r, z argon2Block
-	for i := range r {
-		v := prev[i] ^ ref[i]
-		r[i] = v
-		z[i] = v
+		row[0], row[1], row[2], row[3] = v0, v1, v2, v3
+		row[4], row[5], row[6], row[7] = v4, v5, v6, v7
+		row[8], row[9], row[10], row[11] = v8, v9, v10, v11
+		row[12], row[13], row[14], row[15] = v12, v13, v14, v15
 	}
 
-	// Apply permutation P row-wise directly in-place on 8 groups of 16 uint64 words.
-	for i := 0; i < 8; i++ {
-		blamkaP((*[16]uint64)(z[i*16 : i*16+16]))
+	// Column-wise permutation P on 8 groups of 8x2 uint64 words directly in local variables.
+	for col := 0; col < 16; col += 2 {
+		v0, v1 := z[0+col], z[1+col]
+		v2, v3 := z[16+col], z[17+col]
+		v4, v5 := z[32+col], z[33+col]
+		v6, v7 := z[48+col], z[49+col]
+		v8, v9 := z[64+col], z[65+col]
+		v10, v11 := z[80+col], z[81+col]
+		v12, v13 := z[96+col], z[97+col]
+		v14, v15 := z[112+col], z[113+col]
+
+		v0, v4, v8, v12 = blamkaG4(v0, v4, v8, v12)
+		v1, v5, v9, v13 = blamkaG4(v1, v5, v9, v13)
+		v2, v6, v10, v14 = blamkaG4(v2, v6, v10, v14)
+		v3, v7, v11, v15 = blamkaG4(v3, v7, v11, v15)
+
+		v0, v5, v10, v15 = blamkaG4(v0, v5, v10, v15)
+		v1, v6, v11, v12 = blamkaG4(v1, v6, v11, v12)
+		v2, v7, v8, v13 = blamkaG4(v2, v7, v8, v13)
+		v3, v4, v9, v14 = blamkaG4(v3, v4, v9, v14)
+
+		z[0+col], z[1+col] = v0, v1
+		z[16+col], z[17+col] = v2, v3
+		z[32+col], z[33+col] = v4, v5
+		z[48+col], z[49+col] = v6, v7
+		z[64+col], z[65+col] = v8, v9
+		z[80+col], z[81+col] = v10, v11
+		z[96+col], z[97+col] = v12, v13
+		z[112+col], z[113+col] = v14, v15
 	}
 
-	var s [16]uint64
-	// Apply permutation P column-wise (8 groups of 8x2 uint64 words).
-	for i := 0; i < 8; i++ {
-		col := 2 * i
-		for j := 0; j < 8; j++ {
-			idx := 16*j + col
-			s[2*j] = z[idx]
-			s[2*j+1] = z[idx+1]
-		}
-		blamkaP(&s)
-		for j := 0; j < 8; j++ {
-			idx := 16*j + col
-			z[idx] = s[2*j]
-			z[idx+1] = s[2*j+1]
-		}
-	}
-
+	// Note carefully: dst may alias prev or ref (e.g. `argon2Compress(&addresses, &addresses, ...)`),
+	// so compute `prev[i] ^ ref[i] ^ z[i]` cleanly per word before writing `dst[i]`.
 	if xorOut {
-		for i := range dst {
-			dst[i] ^= r[i] ^ z[i]
+		for i := 0; i < 128; i++ {
+			dst[i] ^= prev[i] ^ ref[i] ^ z[i]
 		}
 	} else {
-		for i := range dst {
-			dst[i] = r[i] ^ z[i]
+		for i := 0; i < 128; i++ {
+			dst[i] = prev[i] ^ ref[i] ^ z[i]
 		}
 	}
 }

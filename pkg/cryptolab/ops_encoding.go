@@ -33,6 +33,12 @@ func init() {
 	registerEncodingOps()
 }
 
+func encodeBase64Bytes(enc *base64.Encoding, input []byte) []byte {
+	dst := make([]byte, enc.EncodedLen(len(input)))
+	enc.Encode(dst, input)
+	return dst
+}
+
 func registerEncodingOps() {
 	base64Variants := []ParamOption{
 		{Value: "std", Label: "Standard (RFC 4648)"},
@@ -53,13 +59,13 @@ func registerEncodingOps() {
 	}, func(_ context.Context, input []byte, p map[string]string) ([]byte, error) {
 		switch p["variant"] {
 		case "url":
-			return []byte(base64.URLEncoding.EncodeToString(input)), nil
+			return encodeBase64Bytes(base64.URLEncoding, input), nil
 		case "raw_std":
-			return []byte(base64.RawStdEncoding.EncodeToString(input)), nil
+			return encodeBase64Bytes(base64.RawStdEncoding, input), nil
 		case "raw_url":
-			return []byte(base64.RawURLEncoding.EncodeToString(input)), nil
+			return encodeBase64Bytes(base64.RawURLEncoding, input), nil
 		default:
-			return []byte(base64.StdEncoding.EncodeToString(input)), nil
+			return encodeBase64Bytes(base64.StdEncoding, input), nil
 		}
 	})
 
@@ -94,7 +100,9 @@ func registerEncodingOps() {
 		},
 	}, func(_ context.Context, input []byte, p map[string]string) ([]byte, error) {
 		enc := base32EncodingFor(p["variant"])
-		return []byte(enc.EncodeToString(input)), nil
+		dst := make([]byte, enc.EncodedLen(len(input)))
+		enc.Encode(dst, input)
+		return dst, nil
 	})
 
 	Register(OpSpec{
@@ -107,14 +115,23 @@ func registerEncodingOps() {
 			{Key: "variant", Label: "Variant", Kind: ParamSelect, Default: "std", Options: base32Variants},
 		},
 	}, func(_ context.Context, input []byte, p map[string]string) ([]byte, error) {
-		cleaned := strings.ToUpper(strings.Map(func(r rune) rune {
-			if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-				return -1
+		cleaned := make([]byte, 0, len(input))
+		for _, c := range input {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
 			}
-			return r
-		}, string(input)))
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			cleaned = append(cleaned, c)
+		}
 		enc := base32EncodingFor(p["variant"])
-		return enc.DecodeString(cleaned)
+		dst := make([]byte, enc.DecodedLen(len(cleaned)))
+		n, err := enc.Decode(dst, cleaned)
+		if err != nil {
+			return nil, err
+		}
+		return dst[:n], nil
 	})
 
 	Register(OpSpec{
@@ -225,18 +242,30 @@ func registerEncodingOps() {
 			}},
 		},
 	}, func(_ context.Context, input []byte, p map[string]string) ([]byte, error) {
-		sep := " "
-		if p["delimiter"] == "none" {
-			sep = ""
+		if len(input) == 0 {
+			return []byte{}, nil
 		}
-		var b strings.Builder
+		withSpace := p["delimiter"] != "none"
+		stride := 8
+		outLen := len(input) * 8
+		if withSpace {
+			stride = 9
+			outLen = len(input)*9 - 1
+		}
+		out := make([]byte, outLen)
+		pos := 0
 		for i, c := range input {
-			if i > 0 && sep != "" {
-				b.WriteString(sep)
+			if i > 0 && withSpace {
+				out[pos] = ' '
+				pos++
 			}
-			fmt.Fprintf(&b, "%08b", c)
+			for bit := 7; bit >= 0; bit-- {
+				out[pos] = '0' + ((c >> uint(bit)) & 1)
+				pos++
+			}
+			_ = stride
 		}
-		return []byte(b.String()), nil
+		return out, nil
 	})
 
 	Register(OpSpec{
@@ -246,12 +275,13 @@ func registerEncodingOps() {
 		Summary:          "Decode 8-bit binary strings into bytes.",
 		ReversiblePairID: "to_binary",
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
-		cleaned := strings.Map(func(r rune) rune {
-			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '_' {
-				return -1
+		cleaned := make([]byte, 0, len(input))
+		for _, c := range input {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '_' {
+				continue
 			}
-			return r
-		}, string(input))
+			cleaned = append(cleaned, c)
+		}
 		if len(cleaned) == 0 {
 			return []byte{}, nil
 		}
@@ -260,11 +290,15 @@ func registerEncodingOps() {
 		}
 		out := make([]byte, len(cleaned)/8)
 		for i := 0; i < len(out); i++ {
-			v, err := strconv.ParseUint(cleaned[i*8:(i+1)*8], 2, 8)
-			if err != nil {
-				return nil, fmt.Errorf("invalid binary octet at index %d: %w", i, err)
+			var v byte
+			for j := 0; j < 8; j++ {
+				b := cleaned[i*8+j]
+				if b != '0' && b != '1' {
+					return nil, fmt.Errorf("invalid binary octet at index %d: %q", i, b)
+				}
+				v = (v << 1) | (b - '0')
 			}
-			out[i] = byte(v)
+			out[i] = v
 		}
 		return out, nil
 	})
@@ -287,11 +321,14 @@ func registerEncodingOps() {
 		case "path":
 			return []byte(url.PathEscape(string(input))), nil
 		case "all":
-			var b strings.Builder
-			for _, c := range input {
-				fmt.Fprintf(&b, "%%%02X", c)
+			const hexUp = "0123456789ABCDEF"
+			out := make([]byte, len(input)*3)
+			for i, c := range input {
+				out[i*3] = '%'
+				out[i*3+1] = hexUp[c>>4]
+				out[i*3+2] = hexUp[c&0x0f]
 			}
-			return []byte(b.String()), nil
+			return out, nil
 		default:
 			return []byte(url.QueryEscape(string(input))), nil
 		}
@@ -350,6 +387,7 @@ func registerEncodingOps() {
 	}, func(_ context.Context, input []byte, p map[string]string) ([]byte, error) {
 		escapeAll := paramBool(p, "all_chars", false)
 		var b strings.Builder
+		b.Grow(len(input))
 		for _, r := range string(input) {
 			if !escapeAll && r >= 0x20 && r <= 0x7e && r != '\\' {
 				b.WriteRune(r)
@@ -373,6 +411,7 @@ func registerEncodingOps() {
 	}, func(_ context.Context, input []byte, _ map[string]string) ([]byte, error) {
 		s := string(input)
 		var out bytes.Buffer
+		out.Grow(len(s))
 		for i := 0; i < len(s); {
 			if s[i] == '\\' && i+1 < len(s) {
 				if s[i+1] == 'u' && i+6 <= len(s) {

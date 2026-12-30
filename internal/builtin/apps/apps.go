@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
@@ -23,6 +24,8 @@ type indexedApp struct {
 	nameZH string
 	where  string
 	target search.Target
+	candEN core.Candidate
+	candZH core.Candidate
 }
 
 // Provider indexes installed desktop applications and exposes system quick commands.
@@ -34,8 +37,10 @@ type Provider struct {
 	apps    []indexedApp
 	loading bool
 
-	iconMu sync.Mutex
-	icons  map[string]*ui.Bitmap
+	iconMu     sync.RWMutex
+	icons      map[string]*ui.Bitmap
+	shellIcons atomic.Bool
+	iconScale  atomic.Uint64
 
 	onUpdated func()
 }
@@ -47,6 +52,14 @@ func NewProvider(cfgStore *store.ConfigStore, dataDir string, onUpdated func()) 
 		dataDir:   dataDir,
 		icons:     map[string]*ui.Bitmap{},
 		onUpdated: onUpdated,
+	}
+}
+
+// SetShellIconsEnabled marks the native OS shell loop as active so file icons may be queried safely.
+func (p *Provider) SetShellIconsEnabled(enabled bool, scaleFactor float64) {
+	p.shellIcons.Store(enabled)
+	if scaleFactor >= 1.0 {
+		p.iconScale.Store(uint64(scaleFactor * 100))
 	}
 }
 
@@ -69,10 +82,21 @@ func (p *Provider) RefreshAsync() {
 
 	go func() {
 		installed, _ := desktop.Shell.InstalledApps()
+		p.indexInstalledAndExtra(installed)
+	}()
+}
+
+// RefreshExtraDirsSync indexes user-configured ExtraAppDirs synchronously without querying OS GUI shell APIs.
+func (p *Provider) RefreshExtraDirsSync() {
+	p.indexInstalledAndExtra(nil)
+}
+
+func (p *Provider) indexInstalledAndExtra(installed []desktop.InstalledApp) {
+	{
 		extra := p.scanExtraDirs()
 		var excluded []string
 		if p.cfgStore != nil {
-			excluded = p.cfgStore.Get().ExcludedAppPatterns
+			excluded = p.cfgStore.Snapshot().ExcludedAppPatterns
 		}
 
 		seen := map[string]bool{}
@@ -111,12 +135,16 @@ func (p *Provider) RefreshAsync() {
 				aliases = append(aliases, a.Name, nameZH)
 			}
 
+			tgt := search.NewTarget("app:"+key, a.Name, loc, aliases, 15)
+			cEN, cZH := p.buildIndexedAppCandidates(a, meta, nameZH, loc, tgt.ID)
 			list = append(list, indexedApp{
 				app:    a,
 				meta:   meta,
 				nameZH: nameZH,
 				where:  loc,
-				target: search.NewTarget("app:"+key, a.Name, loc, aliases, 15),
+				target: tgt,
+				candEN: cEN,
+				candZH: cZH,
 			})
 		}
 
@@ -128,7 +156,7 @@ func (p *Provider) RefreshAsync() {
 		if p.onUpdated != nil {
 			p.onUpdated()
 		}
-	}()
+	}
 }
 
 func matchesExcludedPattern(a desktop.InstalledApp, nameZH string, patterns []string) bool {
@@ -171,7 +199,7 @@ func (p *Provider) scanExtraDirs() []desktop.InstalledApp {
 	if p.cfgStore == nil {
 		return nil
 	}
-	dirs := p.cfgStore.Get().ExtraAppDirs
+	dirs := p.cfgStore.Snapshot().ExtraAppDirs
 	var out []desktop.InstalledApp
 	for _, dir := range dirs {
 		expanded := core.ExpandUserPath(dir)
@@ -300,122 +328,143 @@ func (p *Provider) Manifest() core.ToolManifest {
 	}
 }
 
+func (p *Provider) buildIndexedAppCandidates(
+	appCopy desktop.InstalledApp,
+	metaCopy DesktopEntryMeta,
+	nameZH, whereCopy, id string,
+) (core.Candidate, core.Candidate) {
+	bmpFn := func() *ui.Bitmap { return p.iconBitmap(appCopy) }
+	actFn := func(host core.HostContext) {
+		if host.HideLauncher != nil {
+			host.HideLauncher()
+		}
+		go func() {
+			_ = ActivateOrLaunchAppWithMeta(appCopy, metaCopy)
+		}()
+	}
+	secFn := func(host core.HostContext) []core.ActionItem {
+		openLbl, newInstLbl, revLbl, cpLbl := "Switch to or Open Application", "Open New Instance", "Reveal in File Manager", "Copy Application Path"
+		if i18n.PeekZH() {
+			openLbl, newInstLbl, revLbl, cpLbl = "切换或启动应用程序", "启动新实例", "在文件管理器中显示", "复制应用路径"
+		}
+		actions := []core.ActionItem{
+			{
+				ID:    "launch",
+				Title: openLbl,
+				Run: func() {
+					if host.HideLauncher != nil {
+						host.HideLauncher()
+					}
+					go func() {
+						_ = ActivateOrLaunchAppWithMeta(appCopy, metaCopy)
+					}()
+				},
+			},
+			{
+				ID:    "launch-new",
+				Title: newInstLbl,
+				Run: func() {
+					if host.HideLauncher != nil {
+						host.HideLauncher()
+					}
+					go func() {
+						_ = LaunchNewAppInstance(appCopy)
+					}()
+				},
+			},
+		}
+		if appCopy.Path != "" && !strings.HasPrefix(appCopy.Path, "shell:") {
+			actions = append(actions,
+				core.ActionItem{
+					ID:     "reveal",
+					Title:  revLbl,
+					Detail: appCopy.Path,
+					Run: func() {
+						if host.HideLauncher != nil {
+							host.HideLauncher()
+						}
+						_ = desktop.Shell.RevealItem(appCopy.Path)
+					},
+				},
+				core.ActionItem{
+					ID:     "copy-path",
+					Title:  cpLbl,
+					Detail: appCopy.Path,
+					Run: func() {
+						if host.CopyText != nil {
+							host.CopyText(appCopy.Path)
+						}
+						if host.Toast != nil {
+							host.Toast(i18n.T("已复制应用路径", "Copied application path"))
+						}
+					},
+				},
+			)
+		}
+		return actions
+	}
+
+	cEN := core.Candidate{
+		ID:               id,
+		ToolID:           "apps",
+		Title:            appCopy.Name,
+		Subtitle:         whereCopy,
+		Badge:            "Application",
+		Icon:             uikit.IconApps,
+		Bitmap:           bmpFn,
+		Mode:             core.ModeInstantAction,
+		Activate:         actFn,
+		SecondaryActions: secFn,
+	}
+	cZH := cEN
+	cZH.Badge = "应用程序"
+	if nameZH != "" {
+		cZH.Title = nameZH
+	}
+	return cEN, cZH
+}
+
 // DynamicCandidates matches installed applications against query.
 func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.Candidate {
 	q := strings.TrimSpace(query)
-	if q == "" && !payload.IsEmpty() {
-		return nil
-	}
 	if q == "" {
 		return nil
 	}
+	pq := search.PrepareQuery(q)
+	return p.AppendDynamicCandidates(nil, query, &pq, payload)
+}
 
-	zh := i18n.PeekZH()
-	badgeLabel := "Application"
-	if zh {
-		badgeLabel = "应用程序"
+// AppendDynamicCandidates appends matched applications directly into dst using a pre-tokenized
+// PreparedQuery with zero intermediate slice or closure allocations.
+func (p *Provider) AppendDynamicCandidates(dst []core.Candidate, _ string, pq *search.PreparedQuery, _ core.Payload) []core.Candidate {
+	if pq == nil || pq.RawLower == "" {
+		return dst
 	}
+	zh := i18n.PeekZH()
 
 	p.mu.RLock()
 	snapshot := p.apps
 	p.mu.RUnlock()
+	if len(snapshot) == 0 {
+		return dst
+	}
 
-	var out []core.Candidate
-	for _, item := range snapshot {
-		score, ok := search.Score(item.target, q)
+	for i := range snapshot {
+		item := &snapshot[i]
+		score, ok := search.ScorePrepared(&item.target, pq)
 		if !ok {
 			continue
 		}
-		appCopy := item.app
-		metaCopy := item.meta
-		displayTitle := appCopy.Name
-		if zh && item.nameZH != "" {
-			displayTitle = item.nameZH
+		var c core.Candidate
+		if zh {
+			c = item.candZH
+		} else {
+			c = item.candEN
 		}
-		whereCopy := item.where
-		id := item.target.ID
-		out = append(out, core.Candidate{
-			ID:       id,
-			ToolID:   "apps",
-			Title:    displayTitle,
-			Subtitle: whereCopy,
-			Badge:    badgeLabel,
-			Score:    score,
-			Icon:     uikit.IconApps,
-			Bitmap:   func() *ui.Bitmap { return p.iconBitmap(appCopy) },
-			Mode:     core.ModeInstantAction,
-			Activate: func(host core.HostContext) {
-				if host.HideLauncher != nil {
-					host.HideLauncher()
-				}
-				go func() {
-					_ = ActivateOrLaunchAppWithMeta(appCopy, metaCopy)
-				}()
-			},
-			SecondaryActions: func(host core.HostContext) []core.ActionItem {
-				openLbl, newInstLbl, revLbl, cpLbl := "Switch to or Open Application", "Open New Instance", "Reveal in File Manager", "Copy Application Path"
-				if i18n.PeekZH() {
-					openLbl, newInstLbl, revLbl, cpLbl = "切换或启动应用程序", "启动新实例", "在文件管理器中显示", "复制应用路径"
-				}
-				actions := []core.ActionItem{
-					{
-						ID:    "launch",
-						Title: openLbl,
-						Run: func() {
-							if host.HideLauncher != nil {
-								host.HideLauncher()
-							}
-							go func() {
-								_ = ActivateOrLaunchAppWithMeta(appCopy, metaCopy)
-							}()
-						},
-					},
-					{
-						ID:    "launch-new",
-						Title: newInstLbl,
-						Run: func() {
-							if host.HideLauncher != nil {
-								host.HideLauncher()
-							}
-							go func() {
-								_ = LaunchNewAppInstance(appCopy)
-							}()
-						},
-					},
-				}
-				if appCopy.Path != "" && !strings.HasPrefix(appCopy.Path, "shell:") {
-					actions = append(actions,
-						core.ActionItem{
-							ID:     "reveal",
-							Title:  revLbl,
-							Detail: appCopy.Path,
-							Run: func() {
-								if host.HideLauncher != nil {
-									host.HideLauncher()
-								}
-								_ = desktop.Shell.RevealItem(appCopy.Path)
-							},
-						},
-						core.ActionItem{
-							ID:     "copy-path",
-							Title:  cpLbl,
-							Detail: appCopy.Path,
-							Run: func() {
-								if host.CopyText != nil {
-									host.CopyText(appCopy.Path)
-								}
-								if host.Toast != nil {
-									host.Toast(i18n.T("已复制应用路径", "Copied application path"))
-								}
-							},
-						},
-					)
-				}
-				return actions
-			},
-		})
+		c.Score = score
+		dst = append(dst, c)
 	}
-	return out
+	return dst
 }
 
 // OpenSession is unused for apps since all app features are instant or window actions.
@@ -553,21 +602,25 @@ func sleepSystem() error {
 }
 
 func (p *Provider) iconBitmap(app desktop.InstalledApp) *ui.Bitmap {
-	if app.Path == "" {
+	if app.Path == "" || !p.shellIcons.Load() {
 		return nil
 	}
-	p.iconMu.Lock()
-	if bmp, exists := p.icons[app.Path]; exists {
-		p.iconMu.Unlock()
+	p.iconMu.RLock()
+	bmp, exists := p.icons[app.Path]
+	p.iconMu.RUnlock()
+	if exists {
 		return bmp
 	}
-	p.iconMu.Unlock()
 
 	scale := 1.0
-	for _, d := range desktop.Screen.Displays() {
-		scale = max(scale, d.ScaleFactor)
+	if cached := p.iconScale.Load(); cached >= 100 {
+		scale = float64(cached) / 100.0
+	} else {
+		for _, d := range desktop.Screen.Displays() {
+			scale = max(scale, d.ScaleFactor)
+		}
+		p.iconScale.Store(uint64(scale * 100))
 	}
-	var bmp *ui.Bitmap
 	if data, err := desktop.Shell.FileIcon(app.Path, int(28*scale)); err == nil {
 		bmp, _ = ui.DecodeBitmap(data)
 	}

@@ -40,21 +40,27 @@ func Evaluate(expr string) (EvalResult, bool) {
 	if trimmed == "" {
 		return EvalResult{}, false
 	}
-	if res, ok := evaluateUnitConversion(trimmed); ok {
-		return res, true
-	}
-	if m := rePercentOf.FindStringSubmatch(trimmed); len(m) == 3 {
-		pct, e1 := strconv.ParseFloat(m[1], 64)
-		base, e2 := strconv.ParseFloat(m[2], 64)
-		if e1 == nil && e2 == nil {
-			val := (pct / 100.0) * base
-			pStr := formatFloat(val)
-			return EvalResult{
-				ID:        trimmed + "=" + pStr,
-				Input:     trimmed,
-				Primary:   pStr,
-				Secondary: fmt.Sprintf("%s%% × %s = %s", m[1], m[2], pStr),
-			}, true
+	c0 := trimmed[0]
+	startsNumericOrEq := (c0 >= '0' && c0 <= '9') || c0 == '=' || c0 == '+' || c0 == '-'
+	if startsNumericOrEq {
+		if res, ok := evaluateUnitConversion(trimmed); ok {
+			return res, true
+		}
+		if strings.IndexByte(trimmed, '%') >= 0 {
+			if m := rePercentOf.FindStringSubmatch(trimmed); len(m) == 3 {
+				pct, e1 := strconv.ParseFloat(m[1], 64)
+				base, e2 := strconv.ParseFloat(m[2], 64)
+				if e1 == nil && e2 == nil {
+					val := (pct / 100.0) * base
+					pStr := formatFloat(val)
+					return EvalResult{
+						ID:        trimmed + "=" + pStr,
+						Input:     trimmed,
+						Primary:   pStr,
+						Secondary: fmt.Sprintf("%s%% × %s = %s", m[1], m[2], pStr),
+					}, true
+				}
+			}
 		}
 	}
 
@@ -111,6 +117,9 @@ func Evaluate(expr string) (EvalResult, bool) {
 }
 
 func normalizeBitwiseKeywords(s string) string {
+	if strings.IndexByte(s, 'x') < 0 && strings.IndexByte(s, 'X') < 0 {
+		return s
+	}
 	return reXorWord.ReplaceAllString(s, "⊕")
 }
 
@@ -120,7 +129,7 @@ func hasBasePrefix(s string) bool {
 }
 
 func hasMathOperatorOrCall(s string) bool {
-	if reXorWord.MatchString(s) {
+	if (strings.IndexByte(s, 'x') >= 0 || strings.IndexByte(s, 'X') >= 0) && reXorWord.MatchString(s) {
 		return true
 	}
 	if strings.ContainsAny(s, "+-*/%^()&|<>~") {

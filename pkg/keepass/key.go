@@ -421,7 +421,8 @@ func DeriveTransformedKey(compositeKey [32]byte, params VariantDictionary) ([32]
 }
 
 // deriveAESKDF runs the official KeePass AES-256-ECB key transformation for `rounds` iterations,
-// followed by a final SHA-256 hash over the two transformed 16-byte halves.
+// interleaving the two independent 16-byte halves across 4x-unrolled iterations so the CPU's
+// out-of-order AES-NI/CE pipeline overlaps both dependency chains with zero goroutine allocations.
 func deriveAESKDF(compositeKey [32]byte, seed []byte, rounds uint64) ([32]byte, error) {
 	if len(seed) != 32 {
 		return [32]byte{}, errors.New("keepass: AES-KDF seed must be 32 bytes")
@@ -436,7 +437,18 @@ func deriveAESKDF(compositeKey [32]byte, seed []byte, rounds uint64) ([32]byte, 
 	left := buf[:16]
 	right := buf[16:32]
 
-	for i := uint64(0); i < rounds; i++ {
+	n4 := rounds / 4
+	for i := uint64(0); i < n4; i++ {
+		blk.Encrypt(left, left)
+		blk.Encrypt(right, right)
+		blk.Encrypt(left, left)
+		blk.Encrypt(right, right)
+		blk.Encrypt(left, left)
+		blk.Encrypt(right, right)
+		blk.Encrypt(left, left)
+		blk.Encrypt(right, right)
+	}
+	for i := n4 * 4; i < rounds; i++ {
 		blk.Encrypt(left, left)
 		blk.Encrypt(right, right)
 	}

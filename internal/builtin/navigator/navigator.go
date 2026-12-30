@@ -631,7 +631,7 @@ func formatBytes(b int64) string {
 
 func (p *Provider) webBangs() []store.WebBang {
 	if p.cfgStore != nil {
-		return p.cfgStore.Get().WebBangs
+		return p.cfgStore.Snapshot().WebBangs
 	}
 	return store.DefaultConfig().WebBangs
 }

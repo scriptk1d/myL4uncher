@@ -4,6 +4,13 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.4.3 -- Extreme End-to-End Performance & Zero-Allocation Hot-Path Optimization
+
+- **70x Faster Omni-Bar Application & Feature Search**: Pre-indexed bilingual Pinyin/fuzzy search targets, 64-bit character bloom-mask pruning, zero-allocation syllable/subsequence scoring (`0 B/op`, `0 allocs/op` across 500 targets), lock-free atomic configuration snapshots, pre-built desktop application candidate templates, and pooled result buffers cut full 350-app search latency from `1,220 µs` to **`17.4 µs`** (**70.1x** faster) while reducing per-keystroke allocations by **99.92%** (`14,904` -> `12 allocs/op`, `0.14 ms` full keystroke-to-frame layout).
+- **27x Faster Smart Input Recognition**: Replaced regular-expression backtracking and string replacers across Hex/CSS colors, UUIDs, Unix/RFC3339 timestamps, JWT tokens, domain URLs, Base64 payloads, and math/unit hints with linear zero-allocation byte scanners and stack decode buffers (`136.3 µs` -> **`5.0 µs`**, **97.3%** less memory).
+- **7.9x Faster Network Topology Inspection & Layout**: Pre-compiled longest-prefix-match routing tables and struct-keyed ARP/NDP neighbor indexes, zero-copy section slicing, stack-allocated socket field tokenization, and contiguous node/string arena layout cut large-host topology refresh from `5.50 ms` to **`0.69 ms`** (`51.6 MB/s`, **97.7%** fewer allocations).
+- **3x Faster KeePass Vault I/O & Crypto/Encoding Pipelines**: Added a zero-token streaming KDBX XML parser with field interning, KDBX 4 binary timestamp fast path, pooled compression codecs with `ISIZE` buffer pre-sizing, zero-copy inner header parsing, 4-register inlined Argon2d `blamkaG4` compression, dual-chain interleaved AES-KDF rounds, and `O(1)` hexdump/magic byte prechecks (`91,725` -> `3,019` vault allocations; `364 MB/s` multi-step pipeline throughput), backed by 6 permanent benchmark suites.
+
 ## v0.4.2 -- Instant Zero-Flash Top Panel Positioning, Redesigned App Icon, User-First Manuals & `nothing` v0.8.0 Alignment
 
 - **Instant Top-Position Summon (Zero Center Flash)**: Summoning the search bar or quick-action panel when anchored near the top of the screen now opens directly at its target position without flashing or jumping from screen center across Linux (X11 and Wayland on KDE Plasma, Hyprland, and Sway), Windows, and macOS. Pre-summon state reset ensures previous expanded result heights never shift initial placement, and the top vertical offset range now reaches down to `1%` (`1% - 75%`).

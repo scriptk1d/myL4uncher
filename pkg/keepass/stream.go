@@ -77,39 +77,55 @@ func computeBlockHMAC(baseKey [64]byte, index uint64, blockData []byte) [32]byte
 }
 
 func readHMACBlockStream(r io.Reader, baseKey [64]byte) ([]byte, error) {
+	var firstBlock []byte
 	var out bytes.Buffer
+	multiBlock := false
 	var blockIndex uint64
-	var gotMAC [32]byte
-	var sizeBuf [4]byte
+	var hdrBuf [36]byte
 
 	for {
-		if _, err := io.ReadFull(r, gotMAC[:]); err != nil {
-			return nil, fmt.Errorf("keepass: read HMAC block %d digest: %w", blockIndex, err)
+		if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
+			return nil, fmt.Errorf("keepass: read HMAC block %d header: %w", blockIndex, err)
 		}
-		if _, err := io.ReadFull(r, sizeBuf[:]); err != nil {
-			return nil, fmt.Errorf("keepass: read HMAC block %d size: %w", blockIndex, err)
-		}
-		blockSize := int32(binary.LittleEndian.Uint32(sizeBuf[:]))
+		gotMAC := hdrBuf[:32]
+		blockSize := int32(binary.LittleEndian.Uint32(hdrBuf[32:36]))
 		if blockSize < 0 || int(blockSize) > maxBlockSize {
 			return nil, fmt.Errorf("keepass: invalid HMAC block %d size %d", blockIndex, blockSize)
 		}
-		blockData := make([]byte, blockSize)
+		var blockData []byte
 		if blockSize > 0 {
+			blockData = make([]byte, blockSize)
 			if _, err := io.ReadFull(r, blockData); err != nil {
 				return nil, fmt.Errorf("keepass: read HMAC block %d data: %w", blockIndex, err)
 			}
 		}
 		wantMAC := computeBlockHMAC(baseKey, blockIndex, blockData)
-		if !hmac.Equal(gotMAC[:], wantMAC[:]) {
+		if !hmac.Equal(gotMAC, wantMAC[:]) {
 			return nil, fmt.Errorf("keepass: HMAC verification failed for block %d", blockIndex)
 		}
 		if blockSize == 0 {
 			break
 		}
-		out.Write(blockData)
+		if blockIndex == 0 {
+			firstBlock = blockData
+		} else {
+			if !multiBlock {
+				multiBlock = true
+				out.Grow(len(firstBlock) + len(blockData))
+				out.Write(firstBlock)
+				firstBlock = nil
+			}
+			out.Write(blockData)
+		}
 		blockIndex++
 	}
-	return out.Bytes(), nil
+	if multiBlock {
+		return out.Bytes(), nil
+	}
+	if firstBlock == nil {
+		return []byte{}, nil
+	}
+	return firstBlock, nil
 }
 
 func writeHMACBlockStream(w io.Writer, baseKey [64]byte, payload []byte) error {

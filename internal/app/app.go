@@ -233,6 +233,11 @@ func (a *Application) HandleCommandArgs(args []string) {
 // Ready is invoked inside desktop.App.WhenReady on the main thread.
 func (a *Application) Ready() {
 	appicon.BootstrapAppIcon()
+	maxScale := 1.0
+	for _, d := range desktop.Screen.Displays() {
+		maxScale = max(maxScale, d.ScaleFactor)
+	}
+	a.appsProv.SetShellIconsEnabled(true, maxScale)
 	cfg := a.cfgStore.Get()
 
 	uikit.SystemDarkSignal.Set(desktop.Theme.IsDark())

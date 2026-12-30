@@ -32,6 +32,13 @@ var (
 	reCArray0xToken   = regexp.MustCompile(`0[xX]([0-9a-fA-F]{1,16})`)
 	rePureBackslashX  = regexp.MustCompile(`^(?:\\x[0-9a-fA-F]{2}|\s)+$`)
 	rePurePercentHex  = regexp.MustCompile(`^(?:%[0-9a-fA-F]{2}|\s)+$`)
+
+	hexDelimiterReplacer = strings.NewReplacer(
+		"0x", "", "0X", "",
+		`\x`, "", `\X`, "",
+		":", "", "-", "", ",", "", ";", "", "_", "",
+		" ", "", "\t", "", "\n", "", "\r", "",
+	)
 )
 
 type parsedHexdumpLine struct {
@@ -41,9 +48,52 @@ type parsedHexdumpLine struct {
 	rest      string
 }
 
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// mayStartWithHexdumpOffset performs a zero-allocation O(1) leading-token precheck before line
+// splitting or regex matching: the first non-empty line of any supported hexdump must either be "*"
+// or start with an optional 0x/0X prefix followed by 2..16 hex digits and ':', ' ', '\t', or EOL.
+func mayStartWithHexdumpOffset(b []byte) bool {
+	i := 0
+	n := len(b)
+	for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+		i++
+	}
+	if i >= n {
+		return false
+	}
+	if b[i] == '*' {
+		return i+1 == n || b[i+1] == ' ' || b[i+1] == '\t' || b[i+1] == '\r' || b[i+1] == '\n'
+	}
+	if i+2 < n && b[i] == '0' && (b[i+1] == 'x' || b[i+1] == 'X') {
+		i += 2
+	}
+	digits := 0
+	for i < n && isHexByte(b[i]) {
+		digits++
+		if digits > 16 {
+			return false
+		}
+		i++
+	}
+	if digits < 2 {
+		return false
+	}
+	if i >= n {
+		return digits >= 4
+	}
+	c := b[i]
+	return c == ':' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
 // LooksLikeHexdump reports whether input matches a structured multi-column hexdump listing
 // (such as xxd, hexdump -C, Wireshark/tcpdump -X, od -tx1, or GDB x/bx output).
 func LooksLikeHexdump(input []byte) bool {
+	if !mayStartWithHexdumpOffset(input) {
+		return false
+	}
 	trimmed := strings.TrimSpace(string(input))
 	if trimmed == "" {
 		return false
@@ -66,6 +116,9 @@ func LooksLikeHexdump(input []byte) bool {
 }
 
 func classifyHexdumpLines(s string) ([]parsedHexdumpLine, bool) {
+	if len(s) == 0 || !mayStartWithHexdumpOffset([]byte(s[:min(len(s), 48)])) {
+		return nil, false
+	}
 	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 	parsed := make([]parsedHexdumpLine, 0, len(rawLines))
 	dataLines := 0
@@ -150,8 +203,7 @@ func isAllHexDigits(s string) bool {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if !isHexByte(s[i]) {
 			return false
 		}
 	}
@@ -213,7 +265,6 @@ func scanHexdumpRowBytes(rest string, lineByteLimit int) ([]byte, error) {
 		bytesOnLine += len(tok) / 2
 
 		// Measure horizontal whitespace gap following this hex group.
-		wsStart := i
 		spaceEquiv := 0
 		sawTab := false
 		for i < n && (rest[i] == ' ' || rest[i] == '\t') {
@@ -225,7 +276,6 @@ func scanHexdumpRowBytes(rest string, lineByteLimit int) ([]byte, error) {
 			}
 			i++
 		}
-		_ = wsStart
 
 		if i >= n {
 			break
@@ -237,7 +287,6 @@ func scanHexdumpRowBytes(rest string, lineByteLimit int) ([]byte, error) {
 		if spaceEquiv >= 2 {
 			// Canonical hexdump -C / Wireshark has a single 2-space divider after byte 8 of 16.
 			if firstGroupHexLen == 2 && bytesOnLine == 8 && spaceEquiv == 2 && (lineByteLimit == 0 || lineByteLimit > 8) {
-				// Peek next token: must be a valid 2-hex-char byte to continue across the 8-byte divider.
 				nextEnd := i
 				for nextEnd < n && rest[nextEnd] != ' ' && rest[nextEnd] != '\t' {
 					nextEnd++
@@ -328,19 +377,34 @@ func decodeHexdumpLines(lines []parsedHexdumpLine) ([]byte, error) {
 
 // DecodeHexMultiFormat decodes hexadecimal data across raw, delimited, escaped, C/Go array, and
 // multi-column hexdump formats (xxd, hexdump -C, Wireshark, GDB, od -tx1).
-//
-// Supported format hints:
-//   - "" or "auto": automatically detects hexdump, C/Go 0x array, \x or %HH escapes, or raw/delimited hex
-//   - "hexdump": requires structured hexdump lines
-//   - "escaped": decodes \xHH, %HH, b"...", or { 0xHH, ... } array literals
-//   - "raw": decodes continuous or delimiter-separated hex strings
 func DecodeHexMultiFormat(input []byte, format string) ([]byte, error) {
-	trimmed := strings.TrimSpace(string(input))
-	if trimmed == "" {
+	bTrim := bytes.TrimSpace(input)
+	if len(bTrim) == 0 {
 		return []byte{}, nil
 	}
-	mode := strings.ToLower(strings.TrimSpace(format))
+	mode := format
+	if mode != "" && mode != "auto" && mode != "hexdump" && mode != "escaped" && mode != "raw" {
+		mode = strings.ToLower(strings.TrimSpace(format))
+	}
 
+	// Fast path for pure continuous even-length hexadecimal strings (zero Replacer/Regex overhead).
+	if (mode == "" || mode == "auto" || mode == "raw") && len(bTrim)%2 == 0 {
+		pureHex := true
+		for _, c := range bTrim {
+			if !isHexByte(c) {
+				pureHex = false
+				break
+			}
+		}
+		if pureHex {
+			dst := make([]byte, len(bTrim)/2)
+			if _, err := hex.Decode(dst, bTrim); err == nil {
+				return dst, nil
+			}
+		}
+	}
+
+	trimmed := string(bTrim)
 	if mode == "hexdump" {
 		if lines, ok := classifyHexdumpLines(trimmed); ok {
 			return decodeHexdumpLines(lines)
@@ -350,9 +414,11 @@ func DecodeHexMultiFormat(input []byte, format string) ([]byte, error) {
 
 	if mode == "" || mode == "auto" {
 		// 1. Structured multi-column hexdump (xxd, hexdump -C, Wireshark, GDB, od -tx1)
-		if lines, ok := classifyHexdumpLines(trimmed); ok {
-			if decoded, err := decodeHexdumpLines(lines); err == nil {
-				return decoded, nil
+		if mayStartWithHexdumpOffset(bTrim) {
+			if lines, ok := classifyHexdumpLines(trimmed); ok {
+				if decoded, err := decodeHexdumpLines(lines); err == nil {
+					return decoded, nil
+				}
 			}
 		}
 		// 2. C / Go / Rust / xxd -i array initializer containing { 0x.., 0x.. }
@@ -360,8 +426,10 @@ func DecodeHexMultiFormat(input []byte, format string) ([]byte, error) {
 			return out, err
 		}
 		// 3. Python / C quoted or unquoted \xHH escape sequences or %HH sequences
-		if out, ok, err := tryDecodeEscapedHex(trimmed, false); ok {
-			return out, err
+		if bytes.IndexByte(bTrim, '\\') >= 0 || bytes.IndexByte(bTrim, '%') >= 0 {
+			if out, ok, err := tryDecodeEscapedHex(trimmed, false); ok {
+				return out, err
+			}
 		}
 	}
 
@@ -380,8 +448,11 @@ func DecodeHexMultiFormat(input []byte, format string) ([]byte, error) {
 
 func tryDecodeBraceHexArray(s string) ([]byte, bool, error) {
 	openIdx := strings.IndexAny(s, "{[")
+	if openIdx < 0 {
+		return nil, false, nil
+	}
 	closeIdx := strings.LastIndexAny(s, "}]")
-	if openIdx < 0 || closeIdx <= openIdx {
+	if closeIdx <= openIdx {
 		return nil, false, nil
 	}
 	body := s[openIdx+1 : closeIdx]
@@ -393,6 +464,7 @@ func tryDecodeBraceHexArray(s string) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	var hexBuf strings.Builder
+	hexBuf.Grow(len(matches) * 2)
 	for _, m := range matches {
 		tok := m[1]
 		if len(tok)%2 != 0 {
@@ -420,8 +492,9 @@ func tryDecodeEscapedHex(s string, allowMixedLiterals bool) ([]byte, bool, error
 	}
 
 	normX := strings.ReplaceAll(unquoted, `\X`, `\x`)
-	if rePureBackslashX.MatchString(normX) {
+	if strings.Contains(normX, `\x`) && rePureBackslashX.MatchString(normX) {
 		var hexBuf strings.Builder
+		hexBuf.Grow(len(normX) / 2)
 		for i := 0; i < len(normX); i++ {
 			if normX[i] == '\\' && i+3 < len(normX) && normX[i+1] == 'x' {
 				hexBuf.WriteString(normX[i+2 : i+4])
@@ -432,8 +505,9 @@ func tryDecodeEscapedHex(s string, allowMixedLiterals bool) ([]byte, bool, error
 		return out, true, err
 	}
 
-	if rePurePercentHex.MatchString(unquoted) {
+	if strings.IndexByte(unquoted, '%') >= 0 && rePurePercentHex.MatchString(unquoted) {
 		var hexBuf strings.Builder
+		hexBuf.Grow(len(unquoted) * 2 / 3)
 		for i := 0; i < len(unquoted); i++ {
 			if unquoted[i] == '%' && i+2 < len(unquoted) {
 				hexBuf.WriteString(unquoted[i+1 : i+3])
@@ -445,7 +519,7 @@ func tryDecodeEscapedHex(s string, allowMixedLiterals bool) ([]byte, bool, error
 	}
 
 	if (isPythonBytes || allowMixedLiterals) && (strings.Contains(unquoted, `\x`) || strings.Contains(unquoted, `\X`)) {
-		var out []byte
+		out := make([]byte, 0, len(unquoted))
 		for i := 0; i < len(unquoted); i++ {
 			if unquoted[i] == '\\' && i+1 < len(unquoted) {
 				switch unquoted[i+1] {
@@ -506,6 +580,7 @@ func decodeDelimitedOrRawHex(s string) ([]byte, error) {
 		})
 		if len(tokens) > 0 {
 			var hexBuf strings.Builder
+			hexBuf.Grow(len(tokens) * 2)
 			allValid := true
 			for _, tok := range tokens {
 				tok = strings.ReplaceAll(tok, "_", "")
@@ -527,19 +602,13 @@ func decodeDelimitedOrRawHex(s string) ([]byte, error) {
 		}
 	}
 
-	replacer := strings.NewReplacer(
-		"0x", "", "0X", "",
-		`\x`, "", `\X`, "",
-		":", "", "-", "", ",", "", ";", "", "_", "",
-		" ", "", "\t", "", "\n", "", "\r", "",
-	)
-	cleaned := replacer.Replace(s)
+	cleaned := hexDelimiterReplacer.Replace(s)
 	if cleaned == "" {
 		return []byte{}, nil
 	}
 	for i := 0; i < len(cleaned); i++ {
 		c := cleaned[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if !isHexByte(c) {
 			return nil, fmt.Errorf("invalid hex character %q (U+%04X) at offset %d; supported inputs include raw/spaced/colon hex, 0x/\\x bytes, C arrays, and xxd/hexdump -C listings", rune(c), rune(c), i)
 		}
 	}
@@ -579,6 +648,7 @@ func EncodeHexMultiFormat(input []byte, format string, upper bool) []byte {
 	}
 
 	var b strings.Builder
+	b.Grow(len(raw) * 2)
 	switch mode {
 	case "word2":
 		for i := 0; i < len(raw); i += 4 {
@@ -647,6 +717,7 @@ func FormatHexdump(input []byte, style string, upper bool) []byte {
 	mode := strings.ToLower(strings.TrimSpace(style))
 	if mode == "c_include" {
 		var b strings.Builder
+		b.Grow(len(input)*6 + 80)
 		b.WriteString("unsigned char payload[] = {")
 		hexFmt := "0x%02x"
 		if upper {
@@ -682,6 +753,7 @@ func FormatHexdump(input []byte, style string, upper bool) []byte {
 	}
 
 	var b strings.Builder
+	b.Grow(((len(input) + 15) / 16) * 80)
 	switch mode {
 	case "xxd":
 		for off := 0; off < len(input); off += 16 {

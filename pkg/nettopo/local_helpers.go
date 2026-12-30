@@ -46,7 +46,7 @@ func ResolveListenerBinding(bindIP string, nics []NICInfo) (string, ExposureScop
 }
 
 // ResolveSnapshotRoutes computes throughput deltas against prev and resolves outbound NICs, next-hop gateways,
-// ARP MACs, and L7 protocol hints for every connection and listener in snap.
+// ARP MACs, and L7 protocol hints for every connection and listener in snap using a pre-indexed route table.
 func ResolveSnapshotRoutes(snap *HostTopologySnapshot, prev *HostTopologySnapshot) {
 	if snap == nil {
 		return
@@ -78,9 +78,10 @@ func ResolveSnapshotRoutes(snap *HostTopologySnapshot, prev *HostTopologySnapsho
 			}
 		}
 	}
+	routeIdx := newSnapshotRouteIndex(snap.NICs, snap.Routes, snap.Neighbors)
 	for i := range snap.Listeners {
 		if snap.Listeners[i].NIC == "" {
-			nicName, exp := resolveListenerNICAndExposure(snap.Listeners[i].BindIP, snap.NICs)
+			nicName, exp := routeIdx.resolveListenerBinding(snap.Listeners[i].BindIP)
 			snap.Listeners[i].NIC = nicName
 			snap.Listeners[i].Exposure = exp
 		}
@@ -96,6 +97,6 @@ func ResolveSnapshotRoutes(snap *HostTopologySnapshot, prev *HostTopologySnapsho
 		if snap.Connections[i].L7Proto == "" {
 			snap.Connections[i].L7Proto = InferL7Protocol(snap.Connections[i].Proto, svcPort, snap.Connections[i].Process)
 		}
-		resolveConnectionRoute(&snap.Connections[i], snap.NICs, snap.Routes, snap.Neighbors)
+		routeIdx.resolveConn(&snap.Connections[i])
 	}
 }
