@@ -14,7 +14,9 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/dialog"
 	"github.com/scriptk1d/nothing/explorer"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
@@ -81,7 +83,7 @@ func (p *Provider) DynamicCandidates(query string, payload core.Payload) []core.
 	zh := i18n.PeekZH()
 	var out []core.Candidate
 
-	// 1. Web Search Bangs (e.g. "gh mygo", "g golang")
+	// 1. Web Search Bangs (e.g. "gh linux", "g weather")
 	if idx := strings.IndexByte(trimmed, ' '); idx > 0 {
 		prefix := strings.ToLower(trimmed[:idx])
 		searchTerm := strings.TrimSpace(trimmed[idx+1:])
@@ -291,7 +293,7 @@ func fileActionItems(path string, host core.HostContext) []core.ActionItem {
 					host.Toast(i18n.T("已移入回收站", "Moved to Trash"))
 				}
 			} else if host.Toast != nil {
-				host.Toast("Trash failed: " + err.Error())
+				host.Toast(i18n.T("移入回收站失败: ", "Trash failed: ") + err.Error())
 			}
 		},
 	})
@@ -345,13 +347,14 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		ctx.SubPlaceholder.Set(i18n.T("输入目录路径直接跳转，或输入关键字过滤当前目录文件…", "Enter directory path to jump or keyword to filter files…"))
 	}
 	return &fileSession{
-		ctx:        ctx,
-		files:      files,
-		dir:        ui.NewSignal(startDir),
-		showHidden: ui.NewSignal(false),
-		rev:        ui.NewSignal(0),
-		entriesSig: ui.NewSignalFunc([]navDirEntry(nil), nil),
-		readErrSig: ui.NewSignal(""),
+		ctx:         ctx,
+		confirmCtrl: uikit.NewConfirmController(),
+		files:       files,
+		dir:         ui.NewSignal(startDir),
+		showHidden:  ui.NewSignal(false),
+		rev:         ui.NewSignal(0),
+		entriesSig:  ui.NewSignalFunc([]navDirEntry(nil), nil),
+		readErrSig:  ui.NewSignal(""),
 	}
 }
 
@@ -363,14 +366,15 @@ type navDirEntry struct {
 }
 
 type fileSession struct {
-	ctx        core.SessionContext
-	files      []string
-	dir        *ui.Signal[string]
-	showHidden *ui.Signal[bool]
-	rev        *ui.Signal[int]
-	entriesSig *ui.Signal[[]navDirEntry]
-	readErrSig *ui.Signal[string]
-	loadGen    atomic.Uint64
+	ctx         core.SessionContext
+	confirmCtrl *uikit.ConfirmController
+	files       []string
+	dir         *ui.Signal[string]
+	showHidden  *ui.Signal[bool]
+	rev         *ui.Signal[int]
+	entriesSig  *ui.Signal[[]navDirEntry]
+	readErrSig  *ui.Signal[string]
+	loadGen     atomic.Uint64
 }
 
 func (fs *fileSession) reloadDirAsync(c *ui.Context, targetDir string) {
@@ -386,7 +390,7 @@ func (fs *fileSession) reloadDirAsync(c *ui.Context, targetDir string) {
 					return
 				}
 				fs.entriesSig.Set(nil)
-				fs.readErrSig.Set("Unable to read directory: " + err.Error())
+				fs.readErrSig.Set(i18n.T("无法读取该目录: ", "Unable to read directory: ") + err.Error())
 			}
 			if c != nil {
 				c.Post(post)
@@ -432,11 +436,39 @@ func (fs *fileSession) PreferredHeight() int { return 520 }
 func (fs *fileSession) Close()               {}
 
 func (fs *fileSession) goParent() {
-	parent := filepath.Dir(fs.dir.Peek())
+	cur := fs.dir.Peek()
+	parent := filepath.Dir(cur)
+	if parent == cur {
+		return
+	}
 	fs.dir.Set(parent)
 	if fs.ctx.SubInput != nil {
 		fs.ctx.SubInput.Set("")
 	}
+}
+
+func (fs *fileSession) requestTrashPath(name, fullPath string, isDir bool) {
+	kindZH, kindEN := "文件", "file"
+	if isDir {
+		kindZH, kindEN = "文件夹", "folder"
+	}
+	fs.confirmCtrl.Ask(uikit.ConfirmRequest{
+		Title:        fmt.Sprintf(i18n.T("将%s“%s”移入系统回收站？", "Move %s %q to Trash?"), kindZH, name, kindEN, name),
+		Message:      i18n.T("该条目将从当前位置移至操作系统回收站。", "This item will be moved from its current folder to the system Trash."),
+		Impact:       fullPath,
+		Severity:     dialog.SeverityDanger,
+		ConfirmLabel: i18n.T("移入回收站", "Move to Trash"),
+		OnConfirm: func() {
+			if err := desktop.Shell.TrashItem(fullPath); err == nil {
+				fs.rev.Set(fs.rev.Peek() + 1)
+				if fs.ctx.Toast != nil {
+					fs.ctx.Toast(i18n.T("已移入回收站: ", "Moved to Trash: ") + name)
+				}
+			} else {
+				fs.ctx.NotifyError(i18n.T("移入回收站失败: ", "Trash failed: ") + err.Error())
+			}
+		},
+	})
 }
 
 func (fs *fileSession) Actions() []core.ActionItem {
@@ -477,6 +509,9 @@ func (fs *fileSession) Actions() []core.ActionItem {
 
 func (fs *fileSession) Render() {
 	c := ui.Current()
+	if fs.confirmCtrl != nil {
+		fs.confirmCtrl.Mount()
+	}
 	ui.Shortcut(ui.Alt, ui.KeyUp, fs.goParent)
 
 	if len(fs.files) == 0 {
@@ -500,6 +535,7 @@ func (fs *fileSession) Render() {
 
 	ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(8)).Children(func() {
 		ui.Dynamic(func() {
+			_ = i18n.LangSignal.Get()
 			if len(fs.files) > 0 {
 				_ = fs.rev.Get()
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -539,28 +575,62 @@ func (fs *fileSession) Render() {
 					filterTerm = strings.ToLower(rawSub)
 				}
 			}
+			atRoot := filepath.Dir(curDir) == curDir
 
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 				ui.Text(curDir).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
 				uikit.ToggleSwitch(fs.showHidden, "Show Hidden Files", i18n.T("隐藏文件", "Hidden"), nil)
-				uikit.SecondaryButtonSM(i18n.T("上级 ↑", "Up ↑"), fs.goParent)
+				uikit.Button(button.Options{
+					Label:          i18n.T("上级 ↑", "Up ↑"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       atRoot,
+					DisabledReason: i18n.T("当前已处于文件系统根目录", "Already at filesystem root directory"),
+					OnClick:        fs.goParent,
+				})
 				uikit.SecondaryButtonSM(i18n.T("在管理器打开", "Open Dir"), func() {
 					_ = desktop.Shell.OpenPath(curDir)
 				})
 			})
 
 			if readErr != "" {
-				ui.Text(readErr).Style(s.TextColor(s.Palette.Danger))
+				uikit.InlineAlert(readErr, true)
 				return
 			}
-			shown := 0
+
+			var visible []navDirEntry
+			hiddenDots := 0
 			for _, ent := range entries {
 				if !showDots && strings.HasPrefix(ent.name, ".") {
+					hiddenDots++
 					continue
 				}
 				if filterTerm != "" && !strings.Contains(strings.ToLower(ent.name), filterTerm) {
 					continue
 				}
+				visible = append(visible, ent)
+			}
+
+			if filterTerm != "" {
+				dotInfo := ""
+				if hiddenDots > 0 {
+					dotInfo = fmt.Sprintf(i18n.T("已隐藏 %d 个点文件", "%d dotfiles hidden"), hiddenDots)
+				}
+				uikit.FilterSummaryBar(len(visible), len(entries), hiddenDots, dotInfo, func() {
+					if fs.ctx.SubInput != nil {
+						fs.ctx.SubInput.Set("")
+					}
+				})
+			}
+
+			if len(visible) == 0 {
+				ui.Text(i18n.T("当前目录或筛选条件下没有可见文件", "No visible files in this folder or filter")).
+					Style(s.Padding(10, 4), s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+				return
+			}
+
+			shown := 0
+			for _, ent := range visible {
 				fs.renderFileRow(ent.name, ent.full, ent.meta, ent.isDir)
 				shown++
 				if shown >= 100 {
@@ -572,57 +642,92 @@ func (fs *fileSession) Render() {
 }
 
 func (fs *fileSession) renderFileRow(name, fullPath, meta string, isDir bool) {
-	ui.Row().Style(uikit.CardRow).Children(func() {
-		ic := uikit.IconFile
-		if isDir {
-			ic = uikit.IconFolder
+	primaryAction := func() {
+		if isDir && len(fs.files) == 0 {
+			fs.dir.Set(fullPath)
+			if fs.ctx.SubInput != nil {
+				fs.ctx.SubInput.Set("")
+			}
+			return
 		}
-		ui.Icon(ic).Style(s.Width(15), s.Height(15), s.NoShrink(true))
-		ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-			ui.Text(name).Style(s.SingleLine(true), s.FontSize(13), s.FontWeight(s.Bold))
-			ui.Text(meta).Style(s.SingleLine(true), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-		})
-		if isDir {
-			uikit.SecondaryButtonSM(i18n.T("进入", "Browse"), func() {
-				fs.dir.Set(fullPath)
-				if fs.ctx.SubInput != nil {
-					fs.ctx.SubInput.Set("")
+		if fs.ctx.RequestHide != nil {
+			fs.ctx.RequestHide()
+		}
+		_ = desktop.Shell.OpenPath(fullPath)
+	}
+
+	ui.Row().
+		ContextMenu(func(m *ui.Menu) {
+			uikit.StyleMenu(m)
+			if isDir && len(fs.files) == 0 {
+				m.Item(i18n.T("进入此目录", "Browse Folder")).OnClick(primaryAction)
+			}
+			m.Item(i18n.T("打开", "Open")).OnClick(func() {
+				if fs.ctx.RequestHide != nil {
+					fs.ctx.RequestHide()
 				}
+				_ = desktop.Shell.OpenPath(fullPath)
 			})
-		}
-		if runtime.GOOS == "darwin" {
-			uikit.SecondaryButtonSM("Quick Look", func() {
-				_ = desktop.Shell.PreviewItem(fullPath)
+			m.Item(i18n.T("在文件管理器中定位", "Reveal in File Manager")).OnClick(func() {
+				_ = desktop.Shell.RevealItem(fullPath)
 			})
-		}
-		uikit.SecondaryButtonSM(i18n.T("复制路径", "Copy Path"), func() {
-			if fs.ctx.CopyText != nil {
-				fs.ctx.CopyText(fullPath)
-			}
-			if fs.ctx.Toast != nil {
-				fs.ctx.Toast(i18n.T("已复制路径", "Copied path"))
-			}
-		})
-		uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() {
-			_ = desktop.Shell.RevealItem(fullPath)
-		})
-		uikit.DangerButtonSM(i18n.T("回收站", "Trash"), func() {
-			if err := desktop.Shell.TrashItem(fullPath); err == nil {
-				fs.rev.Set(fs.rev.Peek() + 1)
+			m.Item(i18n.T("复制完整路径", "Copy Full Path")).OnClick(func() {
+				if fs.ctx.CopyText != nil {
+					fs.ctx.CopyText(fullPath)
+				}
 				if fs.ctx.Toast != nil {
-					fs.ctx.Toast(i18n.T("已移入回收站", "Moved to Trash"))
+					fs.ctx.Toast(i18n.T("已复制路径", "Copied path"))
 				}
-			} else if fs.ctx.Toast != nil {
-				fs.ctx.Toast("Trash failed: " + err.Error())
+			})
+			m.Separator()
+			m.Item(i18n.T("移入回收站…", "Move to Trash…")).Danger().OnClick(func() {
+				fs.requestTrashPath(name, fullPath, isDir)
+			})
+		}).
+		Style(uikit.CardRow).
+		Children(func() {
+			ic := uikit.IconFile
+			if isDir {
+				ic = uikit.IconFolder
+			}
+			ui.ButtonBase().
+				Focusable().
+				Label(name).
+				OnClick(primaryAction).
+				Style(uikit.SquareControl, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(0), s.Cursor(s.CursorPointer)).
+				Children(func() {
+					ui.Icon(ic).Style(s.Width(15), s.Height(15), s.NoShrink(true), s.TextColor(s.Palette.Accent))
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						ui.Text(name).Style(s.SingleLine(true), s.FontSize(13), s.FontWeight(s.Bold))
+						ui.Text(meta).Style(s.SingleLine(true), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+					})
+				})
+
+			if runtime.GOOS == "darwin" {
+				uikit.SecondaryButtonSM("Quick Look", func() {
+					_ = desktop.Shell.PreviewItem(fullPath)
+				})
+			}
+			uikit.SecondaryButtonSM(i18n.T("复制路径", "Copy Path"), func() {
+				if fs.ctx.CopyText != nil {
+					fs.ctx.CopyText(fullPath)
+				}
+				if fs.ctx.Toast != nil {
+					fs.ctx.Toast(i18n.T("已复制路径", "Copied path"))
+				}
+			})
+			uikit.SecondaryButtonSM(i18n.T("定位", "Reveal"), func() {
+				_ = desktop.Shell.RevealItem(fullPath)
+			})
+			uikit.DangerButtonSM(i18n.T("回收站", "Trash"), func() {
+				fs.requestTrashPath(name, fullPath, isDir)
+			})
+			if isDir && len(fs.files) == 0 {
+				uikit.PrimaryButtonSM(i18n.T("进入", "Browse"), primaryAction)
+			} else {
+				uikit.PrimaryButtonSM(i18n.T("打开", "Open"), primaryAction)
 			}
 		})
-		uikit.PrimaryButtonSM(i18n.T("打开", "Open"), func() {
-			if fs.ctx.RequestHide != nil {
-				fs.ctx.RequestHide()
-			}
-			_ = desktop.Shell.OpenPath(fullPath)
-		})
-	})
 }
 
 func formatBytes(b int64) string {

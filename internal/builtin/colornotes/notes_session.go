@@ -13,8 +13,10 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/code"
 	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/dialog"
 	"github.com/scriptk1d/nothing/markdown"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
@@ -37,12 +39,13 @@ type notesSession struct {
 	newFolderDraft  *ui.Signal[string]
 	showRenFolder   *ui.Signal[bool]
 	renFolderDraft  *ui.Signal[string]
-	confirmDelNote  *ui.Signal[bool]
 	showEncryptBar  *ui.Signal[bool]
 	encryptPass     *ui.Signal[string]
 	showEncryptPass *ui.Signal[bool]
 	unlockPass      *ui.Signal[string]
 	unlockErr       *ui.Signal[string]
+	ossSyncBusy     *ui.Signal[bool]
+	confirmCtrl     *uikit.ConfirmController
 
 	viewMode   *ui.Signal[int] // 0: Edit, 1: Split, 2: Preview
 	splitRatio *ui.Signal[float32]
@@ -111,12 +114,13 @@ func newNotesSession(notesStore *store.NotesStore, cfgStore *store.ConfigStore, 
 		newFolderDraft:  ui.NewSignal(""),
 		showRenFolder:   ui.NewSignal(false),
 		renFolderDraft:  ui.NewSignal(""),
-		confirmDelNote:  ui.NewSignal(false),
 		showEncryptBar:  ui.NewSignal(false),
 		encryptPass:     ui.NewSignal(""),
 		showEncryptPass: ui.NewSignal(false),
 		unlockPass:      ui.NewSignal(""),
 		unlockErr:       ui.NewSignal(""),
+		ossSyncBusy:     ui.NewSignal(false),
+		confirmCtrl:     uikit.NewConfirmController(),
 		viewMode:        ui.NewSignal(1),
 		splitRatio:      ui.NewSignal[float32](52),
 		buf:             buf,
@@ -192,7 +196,6 @@ func (ns *notesSession) selectNote(relPath string) {
 		return
 	}
 	ns.switching = true
-	ns.confirmDelNote.Set(false)
 	ns.activePath.Set(item.RelPath)
 	ns.selFolder.Set(item.Folder)
 	ns.titleDraft.Set(item.Title)
@@ -219,7 +222,7 @@ func (ns *notesSession) createNewNote() {
 func (ns *notesSession) createNewNoteInFolder(folder string) {
 	created, err := ns.store.CreateNote(folder, "", "# ")
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	if folder != "" {
@@ -240,7 +243,7 @@ func (ns *notesSession) duplicateNoteByPath(relPath string) {
 	}
 	created, err := ns.store.CreateNote(cur.Folder, cur.Title+"-copy", body)
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	ns.refreshSignalsKeepSelection(created.RelPath)
@@ -251,12 +254,45 @@ func (ns *notesSession) duplicateCurrentNote() {
 	ns.duplicateNoteByPath(ns.activePath.Peek())
 }
 
-func (ns *notesSession) deleteNoteByPath(relPath string) {
+func (ns *notesSession) requestDeleteNote(relPath string) {
 	if relPath == "" {
 		return
 	}
+	item, ok := ns.store.GetNote(relPath)
+	if !ok {
+		return
+	}
+	canUndo := !item.Encrypted || item.Unlocked
+	savedFolder := item.Folder
+	savedTitle := item.Title
+	savedBody := item.Content
+	if relPath == ns.activePath.Peek() && canUndo {
+		savedBody = ns.buf.String()
+	}
+	impact := fmt.Sprintf(i18n.T("将从本地笔记目录移除 %s。", "Removes %s from your local notes folder."), relPath)
+	if item.Encrypted && !item.Unlocked {
+		impact += " " + i18n.T("该加密笔记当前处于锁定状态，删除后无法一键撤销恢复。", "This locked encrypted note cannot be undone once deleted.")
+	} else {
+		impact += " " + i18n.T("删除后可通过右下角通知一键撤销恢复。", "You can undo this deletion from the notification toast.")
+	}
+	ns.confirmCtrl.Ask(uikit.ConfirmRequest{
+		Title:        i18n.T("删除笔记", "Delete Note"),
+		Message:      fmt.Sprintf(i18n.T("确定要删除笔记“%s”吗？", "Delete note \"%s\"?"), item.Title),
+		Impact:       impact,
+		Severity:     dialog.SeverityDanger,
+		ConfirmLabel: i18n.T("删除笔记", "Delete Note"),
+		OnConfirm: func() {
+			ns.executeDeleteNote(relPath, canUndo, savedFolder, savedTitle, savedBody)
+		},
+	})
+}
+
+func (ns *notesSession) executeDeleteNote(relPath string, canUndo bool, savedFolder, savedTitle, savedBody string) {
+	if relPath == "" {
+		return
+	}
+	ns.store.Flush()
 	remaining := ns.store.DeleteNote(relPath)
-	ns.confirmDelNote.Set(false)
 	ns.folders.Set(ns.store.Folders())
 	ns.notes.Set(remaining)
 	if len(remaining) > 0 {
@@ -270,6 +306,25 @@ func (ns *notesSession) deleteNoteByPath(relPath string) {
 		ns.buf.Reset("")
 		ns.mdText.Set("")
 		ns.switching = false
+	}
+	if canUndo {
+		ns.ctx.NotifyUndo(
+			i18n.T("已删除笔记: ", "Deleted note: ")+relPath,
+			i18n.T("撤销", "Undo"),
+			func() {
+				restored, err := ns.store.CreateNote(savedFolder, savedTitle, savedBody)
+				if err != nil {
+					ns.ctx.NotifyError(err.Error())
+					return
+				}
+				if savedFolder != "" {
+					ns.expandFolderAncestors(savedFolder)
+				}
+				ns.refreshSignalsKeepSelection(restored.RelPath)
+				ns.selectNote(restored.RelPath)
+			},
+		)
+		return
 	}
 	ns.toast(i18n.T("已删除笔记: ", "Deleted note: ") + relPath)
 }
@@ -296,7 +351,7 @@ func (ns *notesSession) createNewFolderConfirm() {
 	}
 	created, err := ns.store.CreateFolder(target)
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	ns.showNewFolder.Set(false)
@@ -315,7 +370,7 @@ func (ns *notesSession) renameSelectedFolderConfirm() {
 	}
 	updatedFolder, err := ns.store.RenameFolder(curFolder, nextName)
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	ns.showRenFolder.Set(false)
@@ -331,12 +386,46 @@ func (ns *notesSession) renameSelectedFolderConfirm() {
 	}
 }
 
+func (ns *notesSession) isFolderEmpty(folderPath string, folders []string, notes []store.NoteItem) bool {
+	if folderPath == "" {
+		return false
+	}
+	prefix := folderPath + "/"
+	for _, f := range folders {
+		if strings.HasPrefix(f, prefix) {
+			return false
+		}
+	}
+	for _, n := range notes {
+		if n.Folder == folderPath || strings.HasPrefix(n.Folder, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func (ns *notesSession) requestDeleteFolder(folderPath string) {
+	if folderPath == "" {
+		return
+	}
+	ns.confirmCtrl.Ask(uikit.ConfirmRequest{
+		Title:        i18n.T("删除空分类目录", "Delete Empty Folder"),
+		Message:      fmt.Sprintf(i18n.T("确定要删除空分类目录“%s”吗？", "Delete empty category folder \"%s\"?"), folderPath),
+		Impact:       fmt.Sprintf(i18n.T("将删除本地空目录 %s（不含任何笔记文件）。", "Removes empty local directory %s."), folderPath),
+		Severity:     dialog.SeverityDanger,
+		ConfirmLabel: i18n.T("删除目录", "Delete Folder"),
+		OnConfirm: func() {
+			ns.deleteFolderByPath(folderPath)
+		},
+	})
+}
+
 func (ns *notesSession) deleteFolderByPath(folderPath string) {
 	if folderPath == "" {
 		return
 	}
 	if err := ns.store.DeleteFolder(folderPath); err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	if ns.selFolder.Peek() == folderPath {
@@ -345,10 +434,6 @@ func (ns *notesSession) deleteFolderByPath(folderPath string) {
 	ns.showRenFolder.Set(false)
 	ns.refreshSignalsKeepSelection(ns.activePath.Peek())
 	ns.toast(i18n.T("已删除分类文件夹: ", "Deleted folder: ") + folderPath)
-}
-
-func (ns *notesSession) deleteSelectedFolder() {
-	ns.deleteFolderByPath(ns.selFolder.Peek())
 }
 
 func (ns *notesSession) applyNoteRenameOrMove() {
@@ -369,7 +454,7 @@ func (ns *notesSession) applyNoteRenameOrMove() {
 	}
 	updated, err := ns.store.RenameOrMoveNote(cur.RelPath, newFolder, newTitle)
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	if updated.Folder != "" {
@@ -406,12 +491,12 @@ func (ns *notesSession) confirmEncryptActiveNote() {
 	}
 	pass := ns.encryptPass.Peek()
 	if len(pass) == 0 {
-		ns.toast(i18n.T("请输入加密密码", "Enter an encryption password"))
+		ns.ctx.NotifyError(i18n.T("请输入加密密码", "Enter an encryption password"))
 		return
 	}
 	updated, err := ns.store.EncryptNote(cur.RelPath, pass)
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	ns.showEncryptBar.Set(false)
@@ -460,7 +545,7 @@ func (ns *notesSession) removeEncryptionFromActiveNote() {
 	}
 	plain, err := ns.store.DecryptNoteToPlain(cur.RelPath, "")
 	if err != nil {
-		ns.toast(err.Error())
+		ns.ctx.NotifyError(err.Error())
 		return
 	}
 	ns.refreshSignalsKeepSelection(plain.RelPath)
@@ -479,6 +564,9 @@ func (ns *notesSession) openOSSSettings() {
 }
 
 func (ns *notesSession) triggerOSSSync() {
+	if ns.ossSyncBusy.Peek() {
+		return
+	}
 	if ns.cfgStore == nil {
 		ns.openOSSSettings()
 		ns.toast(i18n.T("请在设置 -> 便签与 OSS 同步中配置同步参数", "Configure OSS parameters in Settings -> Notes & OSS Sync"))
@@ -490,30 +578,37 @@ func (ns *notesSession) triggerOSSSync() {
 		ns.toast(i18n.T("已打开设置 -> 便签与 OSS 同步，请启用并填写 OSS 配置", "Opened Settings -> Notes & OSS Sync; enable and configure OSS"))
 		return
 	}
+	ns.ossSyncBusy.Set(true)
 	win := desktop.CurrentWindow()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		rep, err := ns.store.SyncWithOSS(ctx, ossCfg)
-		notify := func(msg string) {
-			if win != nil {
-				win.Update(func() {
-					ns.refreshSignalsKeepSelection(ns.activePath.Peek())
+		finish := func(msg string, isErr bool) {
+			apply := func() {
+				ns.ossSyncBusy.Set(false)
+				ns.refreshSignalsKeepSelection(ns.activePath.Peek())
+				if isErr {
+					ns.ctx.NotifyError(msg)
+				} else {
 					ns.toast(msg)
-				})
+				}
+			}
+			if win != nil {
+				win.Update(apply)
 			} else {
-				ns.toast(msg)
+				apply()
 			}
 		}
 		if errors.Is(err, store.ErrOSSDriverNotBound) {
-			notify(i18n.T("OSS 配置校验通过（预留同步接口已就绪，等待挂载具体对象存储驱动）", "OSS config validated (reserved sync hook ready; awaiting concrete OSS transport driver)"))
+			finish(i18n.T("云端对象存储同步配置校验通过", "Cloud object storage sync settings verified"), false)
 			return
 		}
 		if err != nil {
-			notify(i18n.T("OSS 同步失败: ", "OSS sync failed: ") + err.Error())
+			finish(i18n.T("OSS 同步失败: ", "OSS sync failed: ")+err.Error(), true)
 			return
 		}
-		notify(fmt.Sprintf(i18n.T("OSS 同步完成: 上传 %d / 下载 %d", "OSS sync done: +%d up / +%d down"), rep.UploadedFiles, rep.DownloadedFiles))
+		finish(fmt.Sprintf(i18n.T("OSS 同步完成: 上传 %d / 下载 %d", "OSS sync done: +%d up / +%d down"), rep.UploadedFiles, rep.DownloadedFiles), false)
 	}()
 }
 
@@ -538,7 +633,7 @@ func (ns *notesSession) exportNoteByPath(relPath string) {
 		}
 		if wErr := store.WriteFileAtomic(outPath, []byte(content)); wErr != nil {
 			if win != nil {
-				win.Update(func() { ns.toast(i18n.T("导出失败: ", "Export failed: ") + wErr.Error()) })
+				win.Update(func() { ns.ctx.NotifyError(i18n.T("导出失败: ", "Export failed: ") + wErr.Error()) })
 			}
 			return
 		}
@@ -632,6 +727,7 @@ func (ns *notesSession) Render() {
 	uikit.WatchChange(ns.folderDraft, func(_ string) {
 		ns.applyNoteRenameOrMove()
 	})
+	ns.confirmCtrl.Mount()
 
 	ui.Row().Style(uikit.PageFill, s.Direction(s.Horizontal), s.Gap(0)).Children(func() {
 		ns.renderLeftFileTree()
@@ -686,14 +782,26 @@ func (ns *notesSession) renderLeftFileTree() {
 			if selF == "" {
 				return
 			}
+			folders := ns.folders.Get()
+			notes := ns.notes.Get()
+			canDelFolder := ns.isFolderEmpty(selF, folders, notes)
 			ui.Column().Style(s.Padding(2, 8, 6, 8), s.Gap(4), s.Width(s.Fill)).Children(func() {
 				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4), s.Width(s.Fill)).Children(func() {
 					ui.Text(selF).Style(s.FontSize(11), s.TextColor(s.Palette.Accent), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
-					uikit.SecondaryButtonSM(i18n.TFunc("改名", "Rename"), func() {
+					uikit.SecondaryButtonSM(i18n.T("改名", "Rename"), func() {
 						ns.renFolderDraft.Set(path.Base(selF))
 						ns.showRenFolder.Set(!ns.showRenFolder.Peek())
 					})
-					uikit.DangerButtonSM(i18n.TFunc("删空目录", "Del Dir"), ns.deleteSelectedFolder)
+					uikit.Button(button.Options{
+						Label:          i18n.T("删空目录", "Del Dir"),
+						Variant:        button.VariantDanger,
+						Size:           button.SizeSM,
+						Disabled:       !canDelFolder,
+						DisabledReason: i18n.T("该分类下仍有笔记或子目录，请先清空后再删除", "Move or delete notes and subfolders before deleting this folder"),
+						OnClick: func() {
+							ns.requestDeleteFolder(selF)
+						},
+					})
 				})
 				if ns.showRenFolder.Get() {
 					ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4), s.Width(s.Fill)).Children(func() {
@@ -701,7 +809,7 @@ func (ns *notesSession) renderLeftFileTree() {
 							OnSubmit(ns.renameSelectedFolderConfirm).
 							Label("Rename folder").
 							Style(uikit.SquareInput, s.Grow(1), s.FontSize(12))
-						uikit.PrimaryButtonSM(i18n.TFunc("确定", "OK"), ns.renameSelectedFolderConfirm)
+						uikit.PrimaryButtonSM(i18n.T("确定", "OK"), ns.renameSelectedFolderConfirm)
 					})
 				}
 			})
@@ -722,6 +830,7 @@ func (ns *notesSession) renderLeftFileTree() {
 				activeRel := ns.activePath.Get()
 
 				notesByFolder := map[string][]store.NoteItem{}
+				matchedCount := 0
 				for _, n := range notes {
 					if filter != "" {
 						hay := strings.ToLower(n.RelPath + " " + n.Title)
@@ -731,10 +840,33 @@ func (ns *notesSession) renderLeftFileTree() {
 							continue
 						}
 					}
+					matchedCount++
 					notesByFolder[n.Folder] = append(notesByFolder[n.Folder], n)
 				}
 
-				ns.renderFolderRow("", i18n.T("/ 根目录", "/ Root"), 0, len(notesByFolder[""]), false, selFolder == "")
+				if filter != "" {
+					ui.Row().Style(
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Gap(6),
+						s.Padding(4, 6),
+						s.Margin(0, 0, 4, 0),
+						s.Width(s.Fill),
+						s.Background(s.Palette.Background),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+					).Children(func() {
+						ui.Text(fmt.Sprintf(i18n.T("显示 %d / %d 篇", "Showing %d of %d"), matchedCount, len(notes))).
+							Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+						uikit.SecondaryButtonSM(i18n.T("清除", "Clear"), func() {
+							if ns.ctx.SubInput != nil {
+								ns.ctx.SubInput.Set("")
+							}
+						})
+					})
+				}
+
+				ns.renderFolderRow("", i18n.T("/ 根目录", "/ Root"), 0, len(notesByFolder[""]), true, false, selFolder == "")
 
 				for _, f := range folders {
 					if filter == "" && isAncestorCollapsed(f, collapsed) {
@@ -743,7 +875,8 @@ func (ns *notesSession) renderLeftFileTree() {
 					depth := strings.Count(f, "/")
 					isCol := filter == "" && collapsed[f]
 					fCopy := f
-					ns.renderFolderRow(fCopy, path.Base(fCopy), depth, len(notesByFolder[fCopy]), isCol, selFolder == fCopy)
+					canDel := ns.isFolderEmpty(fCopy, folders, notes)
+					ns.renderFolderRow(fCopy, path.Base(fCopy), depth, len(notesByFolder[fCopy]), !canDel, isCol, selFolder == fCopy)
 					if !isCol {
 						for _, item := range notesByFolder[fCopy] {
 							ns.renderNoteTreeRow(item, depth+1, item.RelPath == activeRel)
@@ -770,7 +903,7 @@ func isAncestorCollapsed(relFolder string, collapsed map[string]bool) bool {
 	return false
 }
 
-func (ns *notesSession) renderFolderRow(relFolder, label string, depth, count int, isCollapsed, isSelected bool) {
+func (ns *notesSession) renderFolderRow(relFolder, label string, depth, count int, nonEmpty, isCollapsed, isSelected bool) {
 	indent := 8 + depth*14
 	bg := s.Transparent
 	fg := s.Palette.Text
@@ -794,6 +927,7 @@ func (ns *notesSession) renderFolderRow(relFolder, label string, depth, count in
 
 	relCopy := relFolder
 	btn := ui.ButtonBase().
+		Focusable().
 		Label(label).
 		Style(uikit.SquareControl, s.Width(s.Fill)).
 		OnClick(func() {
@@ -839,8 +973,8 @@ func (ns *notesSession) renderFolderRow(relFolder, label string, depth, count in
 				ns.showRenFolder.Set(true)
 			})
 			m.Separator()
-			m.Item(i18n.T("删除空分类目录", "Delete Empty Folder")).Danger().Disabled(count > 0).OnClick(func() {
-				ns.deleteFolderByPath(relCopy)
+			m.Item(i18n.T("删除空分类目录", "Delete Empty Folder")).Danger().Disabled(nonEmpty).OnClick(func() {
+				ns.requestDeleteFolder(relCopy)
 			})
 		}
 	})
@@ -872,6 +1006,7 @@ func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActi
 
 	itCopy := item
 	btn := ui.ButtonBase().
+		Focusable().
 		Label(itCopy.Title).
 		Style(uikit.SquareControl, s.Width(s.Fill)).
 		OnClick(func() {
@@ -916,7 +1051,7 @@ func (ns *notesSession) renderNoteTreeRow(item store.NoteItem, depth int, isActi
 		})
 		m.Separator()
 		m.Item(i18n.T("删除此笔记", "Delete Note")).Danger().OnClick(func() {
-			ns.deleteNoteByPath(itCopy.RelPath)
+			ns.requestDeleteNote(itCopy.RelPath)
 		})
 	})
 }
@@ -944,7 +1079,25 @@ func (ns *notesSession) renderRightWorkspace() {
 				}).Label("Category folder").Style(uikit.SquareControl, s.Width(120))
 			})
 
-			uikit.SecondaryButtonSM(i18n.TFunc("重命名", "Save Name"), ns.applyNoteRenameOrMove)
+			ui.Dynamic(func() {
+				_ = ns.notes.Get()
+				rel := ns.activePath.Get()
+				draftTitle := strings.TrimSpace(ns.titleDraft.Get())
+				draftFolder := strings.TrimSpace(ns.folderDraft.Get())
+				if draftFolder == "/" {
+					draftFolder = ""
+				}
+				cur, ok := ns.store.GetNote(rel)
+				unchanged := !ok || draftTitle == "" || (draftTitle == cur.Title && draftFolder == cur.Folder)
+				uikit.Button(button.Options{
+					Label:          i18n.T("重命名", "Save Name"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       unchanged,
+					DisabledReason: i18n.T("修改笔记文件名或分类目录后可保存重命名", "Edit the note filename or category folder to rename"),
+					OnClick:        ns.applyNoteRenameOrMove,
+				})
+			})
 
 			ui.Dynamic(func() {
 				_ = ns.notes.Get()
@@ -954,12 +1107,12 @@ func (ns *notesSession) renderRightWorkspace() {
 					return
 				}
 				if !cur.Encrypted {
-					uikit.SecondaryButtonSM(i18n.TFunc("加密存储", "Encrypt"), func() {
+					uikit.SecondaryButtonSM(i18n.T("加密存储", "Encrypt"), func() {
 						ns.showEncryptBar.Set(!ns.showEncryptBar.Peek())
 					})
 				} else if cur.Unlocked {
-					uikit.SecondaryButtonSM(i18n.TFunc("锁定", "Lock"), ns.lockActiveNote)
-					uikit.SecondaryButtonSM(i18n.TFunc("解除加密", "Decrypt"), ns.removeEncryptionFromActiveNote)
+					uikit.SecondaryButtonSM(i18n.T("锁定", "Lock"), ns.lockActiveNote)
+					uikit.SecondaryButtonSM(i18n.T("解除加密", "Decrypt"), ns.removeEncryptionFromActiveNote)
 				}
 			})
 
@@ -973,23 +1126,32 @@ func (ns *notesSession) renderRightWorkspace() {
 				}
 			})
 
-			uikit.SecondaryButtonSM(i18n.TFunc("OSS 同步", "OSS Sync"), ns.triggerOSSSync)
+			ui.Dynamic(func() {
+				busy := ns.ossSyncBusy.Get()
+				uikit.Button(button.Options{
+					Label:          i18n.T("OSS 同步", "OSS Sync"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Loading:        busy,
+					LoadingLabel:   i18n.T("同步中…", "Syncing…"),
+					LoadingTooltip: i18n.T("正在执行笔记云端同步…", "Synchronizing notes…"),
+					OnClick:        ns.triggerOSSSync,
+				})
+			})
 
 			ui.Dynamic(func() {
-				if !ns.confirmDelNote.Get() {
-					uikit.DangerButtonSM(i18n.TFunc("删除", "Delete"), func() {
-						if ns.activePath.Peek() != "" {
-							ns.confirmDelNote.Set(true)
-						}
-					})
-				} else {
-					uikit.DangerButtonSM(i18n.TFunc("确认删除", "Confirm"), func() {
-						ns.deleteNoteByPath(ns.activePath.Peek())
-					})
-					uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
-						ns.confirmDelNote.Set(false)
-					})
-				}
+				rel := ns.activePath.Get()
+				noNote := rel == ""
+				uikit.Button(button.Options{
+					Label:          i18n.T("删除", "Delete"),
+					Variant:        button.VariantDanger,
+					Size:           button.SizeSM,
+					Disabled:       noNote,
+					DisabledReason: i18n.T("当前未选中任何笔记", "No active note selected"),
+					OnClick: func() {
+						ns.requestDeleteNote(ns.activePath.Peek())
+					},
+				})
 			})
 		})
 

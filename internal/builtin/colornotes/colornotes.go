@@ -19,6 +19,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/desktop"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
@@ -232,66 +233,63 @@ func (cs *colorSession) Render() {
 			ui.ColorPicker(cs.color)
 		})
 		ui.ScrollView().Style(s.Grow(1), s.Height(s.Fill), s.Padding(0, 0, 8, 0)).Children(func() {
-			// Reactive Dynamic block follows cs.color.Get() at 60fps as user drags picker!
+			// Reactive Dynamic block follows cs.color.Get() at 60fps as user drags picker.
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			ui.Dynamic(func() {
-				cpLbl := i18n.T("复制", "Copy")
-				col := cs.color.Get()
-				r8, g8, b8, a8 := colorRGBA8(col)
-				hexStr := fmt.Sprintf("#%02X%02X%02X", r8, g8, b8)
-				hex8Str := fmt.Sprintf("#%02X%02X%02X%02X", r8, g8, b8, a8)
-				rgbStr := fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8)
-				rgbaStr := fmt.Sprintf("rgba(%d, %d, %d, %.2f)", r8, g8, b8, float64(a8)/255.0)
-				h, sat, l := rgbToHSL(r8, g8, b8)
-				hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
-				oklchStr := formatOKLCH(r8, g8, b8)
-				cssVar := fmt.Sprintf("--accent-color: %s;", hexStr)
+				ui.Dynamic(func() {
+					cpLbl := i18n.T("复制", "Copy")
+					col := cs.color.Get()
+					r8, g8, b8, a8 := colorRGBA8(col)
+					hexStr := fmt.Sprintf("#%02X%02X%02X", r8, g8, b8)
+					hex8Str := fmt.Sprintf("#%02X%02X%02X%02X", r8, g8, b8, a8)
+					rgbStr := fmt.Sprintf("rgb(%d, %d, %d)", r8, g8, b8)
+					rgbaStr := fmt.Sprintf("rgba(%d, %d, %d, %.2f)", r8, g8, b8, float64(a8)/255.0)
+					h, sat, l := rgbToHSL(r8, g8, b8)
+					hslStr := fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, sat, l)
+					oklchStr := formatOKLCH(r8, g8, b8)
+					cssVar := fmt.Sprintf("--accent-color: %s;", hexStr)
 
-				lum := relativeLuminance(r8, g8, b8)
-				fg := s.RGB(255, 255, 255)
-				if lum > 0.35 {
-					fg = s.RGB(18, 18, 22)
-				}
+					lum := uikit.RelativeLuminance(col)
+					fg := uikit.ContrastTextFor(col)
 
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Height(40),
-					s.Radius(0),
-					s.BorderWidth(1),
-					s.BorderColor(s.Palette.Border),
-					s.Background(col),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).Children(func() {
-					ui.Text(hexStr+"   ·   "+rgbStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(14))
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Height(40),
+						s.Radius(0),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.Background(col),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						ui.Text(hexStr+"   ·   "+rgbStr).Style(s.TextColor(fg), s.FontWeight(s.Bold), s.FontSize(14))
+					})
+
+					uikit.RenderKVCard("HEX", hexStr, cpLbl, cs.copyColorValue)
+					uikit.RenderKVCard("HEX8 (Alpha)", hex8Str, cpLbl, cs.copyColorValue)
+					uikit.RenderKVCard("RGB", rgbStr, cpLbl, cs.copyColorValue)
+					uikit.RenderKVCard("RGBA", rgbaStr, cpLbl, cs.copyColorValue)
+					uikit.RenderKVCard("HSL", hslStr, cpLbl, cs.copyColorValue)
+					uikit.RenderKVCard("OKLCH", oklchStr, cpLbl, cs.copyColorValue)
+					uikit.RenderKVCard("CSS Variable", cssVar, cpLbl, cs.copyColorValue)
+
+					whiteContrast := (1.0 + 0.05) / (lum + 0.05)
+					blackContrast := (lum + 0.05) / (0.0 + 0.05)
+					wcagTag := func(ratio float64) string {
+						if ratio >= 7.0 {
+							return "AAA"
+						}
+						if ratio >= 4.5 {
+							return "AA"
+						}
+						return "Low"
+					}
+					uikit.RenderKVCard(
+						"WCAG Contrast",
+						fmt.Sprintf("W %.2f (%s) · B %.2f (%s)", whiteContrast, wcagTag(whiteContrast), blackContrast, wcagTag(blackContrast)),
+						cpLbl,
+						cs.copyColorValue,
+					)
 				})
-
-				uikit.RenderKVCard("HEX", hexStr, cpLbl, cs.copyColorValue)
-				uikit.RenderKVCard("HEX8 (Alpha)", hex8Str, cpLbl, cs.copyColorValue)
-				uikit.RenderKVCard("RGB", rgbStr, cpLbl, cs.copyColorValue)
-				uikit.RenderKVCard("RGBA", rgbaStr, cpLbl, cs.copyColorValue)
-				uikit.RenderKVCard("HSL", hslStr, cpLbl, cs.copyColorValue)
-				uikit.RenderKVCard("OKLCH", oklchStr, cpLbl, cs.copyColorValue)
-				uikit.RenderKVCard("CSS Variable", cssVar, cpLbl, cs.copyColorValue)
-
-				whiteContrast := (1.0 + 0.05) / (lum + 0.05)
-				blackContrast := (lum + 0.05) / (0.0 + 0.05)
-				wcagTag := func(ratio float64) string {
-					if ratio >= 7.0 {
-						return "AAA"
-					}
-					if ratio >= 4.5 {
-						return "AA"
-					}
-					return "Low"
-				}
-				uikit.RenderKVCard(
-					"WCAG Contrast",
-					fmt.Sprintf("W %.2f (%s) · B %.2f (%s)", whiteContrast, wcagTag(whiteContrast), blackContrast, wcagTag(blackContrast)),
-					cpLbl,
-					cs.copyColorValue,
-				)
-			})
 			})
 		})
 	})
@@ -565,17 +563,6 @@ func formatOKLCH(r8, g8, b8 uint8) string {
 	return fmt.Sprintf("oklch(%.1f%% %.3f %.1f)", L*100.0, C, H)
 }
 
-func relativeLuminance(r8, g8, b8 uint8) float64 {
-	lin := func(v uint8) float64 {
-		c := float64(v) / 255.0
-		if c <= 0.03928 {
-			return c / 12.92
-		}
-		return math.Pow((c+0.055)/1.055, 2.4)
-	}
-	return 0.2126*lin(r8) + 0.7152*lin(g8) + 0.0722*lin(b8)
-}
-
 func clampInt(v, lo, hi int) int { return max(lo, min(v, hi)) }
 
 // --- 2. Image Inspector & Dominant Palette Extractor ---
@@ -815,8 +802,8 @@ func (is *imageInfoSession) savePNG() {
 			return
 		}
 		if wErr := store.WriteFileAtomic(path, data); wErr != nil {
-			if win != nil && is.ctx.Toast != nil {
-				win.Update(func() { is.ctx.Toast(i18n.T("保存 PNG 失败: ", "Failed to save PNG: ") + wErr.Error()) })
+			if win != nil {
+				win.Update(func() { is.ctx.NotifyError(i18n.T("保存 PNG 失败: ", "Failed to save PNG: ") + wErr.Error()) })
 			}
 			return
 		}
@@ -824,6 +811,15 @@ func (is *imageInfoSession) savePNG() {
 			win.Update(func() { is.ctx.Toast(i18n.T("已保存 PNG 至 ", "Saved PNG to ") + path) })
 		}
 	}()
+}
+
+func (is *imageInfoSession) copyHexToast(hex string) {
+	if is.ctx.CopyText != nil {
+		is.ctx.CopyText(hex)
+	}
+	if is.ctx.Toast != nil {
+		is.ctx.Toast(i18n.T("已复制 ", "Copied ") + hex)
+	}
 }
 
 func (is *imageInfoSession) Actions() []core.ActionItem {
@@ -857,7 +853,18 @@ func (is *imageInfoSession) Render() {
 			uikit.PrimaryButtonSM(i18n.TFunc("选择图片…", "Pick Image…"), is.pickImageFile)
 			uikit.SecondaryButtonSM(i18n.TFunc("从剪贴板读取", "Paste Clipboard"), is.pasteFromClipboard)
 			ui.Spacer()
-			uikit.SecondaryButtonSM(i18n.TFunc("保存 PNG…", "Save PNG…"), is.savePNG)
+			ui.Dynamic(func() {
+				cur := is.info.Get()
+				noPNG := len(cur.PNGData) == 0
+				uikit.Button(button.Options{
+					Label:          i18n.T("保存 PNG…", "Save PNG…"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       noPNG,
+					DisabledReason: i18n.T("请先加载或粘贴图片后再导出 PNG", "Load or paste an image first to export PNG"),
+					OnClick:        is.savePNG,
+				})
+			})
 		})
 		ui.Divider()
 		ui.ScrollView().Style(s.Grow(1), s.Padding(14, 16), s.Gap(12)).Children(func() {
@@ -865,7 +872,7 @@ func (is *imageInfoSession) Render() {
 				zh := i18n.IsZH()
 				cur := is.info.Get()
 				if cur.Err != "" {
-					ui.Text("Image decode error: " + cur.Err).Style(s.TextColor(s.Palette.Danger))
+					uikit.InlineAlert(i18n.T("图片解析失败: ", "Image decode error: ")+cur.Err, true)
 					return
 				}
 				if cur.Width == 0 || cur.Height == 0 {
@@ -891,26 +898,35 @@ func (is *imageInfoSession) Render() {
 				if len(cur.Palette) > 0 {
 					palHdr, cpLbl, openLbl := "Dominant Color Palette", "Copy", "Inspect"
 					if zh {
-						palHdr, cpLbl, openLbl = "主色板提取 (点击复制或进入取色器)", "复制", "取色器"
+						palHdr, cpLbl, openLbl = "主色板提取 (点击色块或按钮复制，也可进入取色器)", "复制", "取色器"
 					}
 					ui.Text(palHdr).Style(uikit.SectionHeading)
 					for _, sw := range cur.Palette {
 						swCopy := sw
 						col := s.RGB(swCopy.R, swCopy.G, swCopy.B)
 						ui.Row().Style(uikit.CardRow).Children(func() {
-							ui.Box().Style(s.Width(28), s.Height(28), s.Radius(0), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Background(col), s.NoShrink(true))
+							ui.ButtonBase().
+								Focusable().
+								Label("Swatch " + swCopy.Hex).
+								Tooltip(i18n.T("点击或按回车复制色值 ", "Click or press Enter to copy ") + swCopy.Hex).
+								OnClick(func() { is.copyHexToast(swCopy.Hex) }).
+								Style(
+									s.Width(28),
+									s.Height(28),
+									s.Radius(0),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.BorderStrong),
+									s.Background(col),
+									s.Cursor(s.CursorPointer),
+									s.NoShrink(true),
+								)
 							ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
 								ui.Text(swCopy.Hex).Style(s.Font("monospace"), s.FontSize(13), s.FontWeight(s.Bold))
 								ui.Text(fmt.Sprintf("rgb(%d, %d, %d)  ·  %s  ·  %.1f%%", swCopy.R, swCopy.G, swCopy.B, formatOKLCH(swCopy.R, swCopy.G, swCopy.B), swCopy.Share*100)).
 									Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 							})
 							uikit.SecondaryButtonSM(cpLbl, func() {
-								if is.ctx.CopyText != nil {
-									is.ctx.CopyText(swCopy.Hex)
-								}
-								if is.ctx.Toast != nil {
-									is.ctx.Toast(i18n.T("已复制 ", "Copied ") + swCopy.Hex)
-								}
+								is.copyHexToast(swCopy.Hex)
 							})
 							if is.ctx.SwitchFeature != nil {
 								uikit.SecondaryButtonSM(openLbl, func() {

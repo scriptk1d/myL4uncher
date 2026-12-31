@@ -12,8 +12,10 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/code"
 	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/dialog"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
 )
@@ -68,14 +70,15 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 		ctx.SubPlaceholder.Set(i18n.T("搜索剪贴板历史（支持文本、文件名、拼音）…", "Filter clipboard history (text, file names, Pinyin)…"))
 	}
 	sess := &clipSession{
-		clipStore:  p.clipStore,
-		ctx:        ctx,
-		entries:    ui.NewSignalFunc(p.clipStore.List(), nil),
-		filterMode: ui.NewSignal(0),
-		chosenID:   ui.NewSignal(""),
-		splitWidth: ui.NewSignal[float32](300),
-		previewBuf: code.NewBuffer(""),
-		bitmaps:    map[string]*ui.Bitmap{},
+		clipStore:   p.clipStore,
+		ctx:         ctx,
+		confirmCtrl: uikit.NewConfirmController(),
+		entries:     ui.NewSignalFunc(p.clipStore.List(), nil),
+		filterMode:  ui.NewSignal(0),
+		chosenID:    ui.NewSignal(""),
+		splitWidth:  ui.NewSignal[float32](300),
+		previewBuf:  code.NewBuffer(""),
+		bitmaps:     map[string]*ui.Bitmap{},
 	}
 	sess.previewState = &code.State{
 		Buffer:   sess.previewBuf,
@@ -91,6 +94,7 @@ func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
 type clipSession struct {
 	clipStore    *store.ClipboardStore
 	ctx          core.SessionContext
+	confirmCtrl  *uikit.ConfirmController
 	entries      *ui.Signal[[]store.ClipEntry]
 	filtered     *ui.Memo[[]store.ClipEntry]
 	filterMode   *ui.Signal[int]
@@ -124,7 +128,6 @@ func (cs *clipSession) refreshSignal() {
 	}
 	(*post)(func() {
 		cs.entries.Set(list)
-		// Evict cached bitmaps for entries removed from history.
 		if len(cs.bitmaps) > 0 {
 			keep := make(map[string]bool, len(list))
 			for _, e := range list {
@@ -152,6 +155,59 @@ func (cs *clipSession) selectedEntry() (store.ClipEntry, bool) {
 		return store.ClipEntry{}, false
 	}
 	return items[idx], true
+}
+
+func (cs *clipSession) deleteWithUndo(entry store.ClipEntry) {
+	if entry.ID == "" {
+		return
+	}
+	entrySnap := entry
+	entrySnap.Files = slices.Clone(entry.Files)
+	var blobSnap []byte
+	if entrySnap.Kind == store.ClipImage {
+		if raw, err := cs.clipStore.ReadBlob(entrySnap); err == nil {
+			blobSnap = slices.Clone(raw)
+		}
+	}
+	cs.clipStore.Delete(entrySnap.ID)
+	cs.ctx.NotifyUndo(
+		i18n.T("已删除记录: ", "Deleted entry: ")+entrySnap.Summary,
+		i18n.T("撤销", "Undo"),
+		func() {
+			restored := cs.clipStore.RestoreEntry(entrySnap, blobSnap)
+			if restored.ID != "" {
+				cs.chosenID.Set(restored.ID)
+			}
+		},
+	)
+}
+
+func (cs *clipSession) requestClearUnpinned() {
+	unpinned := 0
+	pinned := 0
+	for _, it := range cs.entries.Peek() {
+		if it.Pinned {
+			pinned++
+		} else {
+			unpinned++
+		}
+	}
+	if unpinned == 0 {
+		return
+	}
+	cs.confirmCtrl.Ask(uikit.ConfirmRequest{
+		Title:        i18n.T("清空所有未固定的剪贴板记录？", "Clear Unpinned Clipboard Entries?"),
+		Message:      i18n.T("将永久移除当前历史中全部未固定的复制内容。", "All unpinned clipboard history items will be removed."),
+		Impact:       fmt.Sprintf(i18n.T("即将清空 %d 条未固定记录；%d 条已固定收藏记录会完整保留。", "Will remove %d unpinned entries; %d pinned favorites will be kept."), unpinned, pinned),
+		Severity:     dialog.SeverityDanger,
+		ConfirmLabel: i18n.T("清空未固定", "Clear Unpinned"),
+		OnConfirm: func() {
+			cs.clipStore.ClearUnpinned()
+			if cs.ctx.Toast != nil {
+				cs.ctx.Toast(i18n.T("已清空未固定剪贴板记录", "Cleared unpinned clipboard entries"))
+			}
+		},
+	})
 }
 
 func (cs *clipSession) restoreSelected() {
@@ -207,12 +263,10 @@ func (cs *clipSession) Actions() []core.ActionItem {
 		{ID: "to-image", Title: i18n.T("发送到图片信息与主色提取", "Inspect Image & Palette"), Run: func() { cs.pipeSelectedTo("color.image_info") }},
 		{ID: "delete", Title: i18n.T("删除当前记录", "Delete Selected Entry"), Destructive: true, Run: func() {
 			if e, ok := cs.selectedEntry(); ok {
-				cs.clipStore.Delete(e.ID)
+				cs.deleteWithUndo(e)
 			}
 		}},
-		{ID: "clear", Title: i18n.T("清空所有未收藏记录", "Clear All Unpinned Entries"), Destructive: true, Run: func() {
-			cs.clipStore.ClearUnpinned()
-		}},
+		{ID: "clear", Title: i18n.T("清空所有未收藏记录", "Clear All Unpinned Entries"), Destructive: true, Run: cs.requestClearUnpinned},
 	}
 }
 
@@ -220,6 +274,9 @@ func (cs *clipSession) Render() {
 	c := ui.Current()
 	post := c.Post
 	cs.postMain.Store(&post)
+	if cs.confirmCtrl != nil {
+		cs.confirmCtrl.Mount()
+	}
 
 	cs.filtered = ui.NewMemoFunc(func() []store.ClipEntry {
 		all := cs.entries.Get()
@@ -296,12 +353,64 @@ func (cs *clipSession) Render() {
 					ui.Segmented(cs.filterMode, "全部", "文本", "图片", "文件", "已固定").Label("Clipboard filter").Style(uikit.SquareControl)
 				}
 			})
+
 			ui.Spacer()
-			uikit.SecondaryButtonSM(i18n.TFunc("清空未固定", "Clear Unpinned"), func() {
-				cs.clipStore.ClearUnpinned()
+
+			ui.Dynamic(func() {
+				_ = i18n.LangSignal.Get()
+				unpinned := 0
+				for _, it := range cs.entries.Get() {
+					if !it.Pinned {
+						unpinned++
+					}
+				}
+				uikit.Button(button.Options{
+					Label:          i18n.T("清空未固定", "Clear Unpinned"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       unpinned == 0,
+					DisabledReason: i18n.T("当前没有未固定的剪贴板记录可清空", "No unpinned clipboard entries to clear"),
+					OnClick:        cs.requestClearUnpinned,
+				})
 			})
 		})
 		ui.Divider()
+		ui.Dynamic(func() {
+			_ = i18n.LangSignal.Get()
+			all := cs.entries.Get()
+			vis := cs.filtered.Get()
+			mode := cs.filterMode.Get()
+			q := ""
+			if cs.ctx.SubInput != nil {
+				q = strings.TrimSpace(cs.ctx.SubInput.Get())
+			}
+			if mode != 0 || q != "" {
+				visSet := make(map[string]struct{}, len(vis))
+				for _, it := range vis {
+					visSet[it.ID] = struct{}{}
+				}
+				hiddenPinned := 0
+				for _, it := range all {
+					if it.Pinned {
+						if _, ok := visSet[it.ID]; !ok {
+							hiddenPinned++
+						}
+					}
+				}
+				uikit.FilterSummaryBar(
+					len(vis),
+					len(all),
+					hiddenPinned,
+					fmt.Sprintf(i18n.T("含 %d 条已固定记录被隐藏", "%d pinned hidden"), hiddenPinned),
+					func() {
+						cs.filterMode.Set(0)
+						if cs.ctx.SubInput != nil {
+							cs.ctx.SubInput.Set("")
+						}
+					},
+				).Style(s.BorderWidth(0, 0, 1, 0))
+			}
+		})
 		ui.Split(cs.splitWidth, cs.renderListPane, cs.renderPreviewPane).
 			Limits(ui.SplitLimits{FirstMin: 220, SecondMin: 260}).
 			Style(s.Grow(1), s.Width(s.Fill), s.Height(0))
@@ -375,11 +484,15 @@ func (cs *clipSession) renderListPane() {
 						}
 						m.Separator()
 						m.Item(i18n.T("删除此记录", "Delete Entry")).Danger().OnClick(func() {
-							cs.clipStore.Delete(eCopy.ID)
+							cs.deleteWithUndo(eCopy)
 						})
-						m.Item(i18n.T("清空全部未固定记录", "Clear Unpinned Entries")).Danger().OnClick(func() {
-							cs.clipStore.ClearUnpinned()
-						})
+						unpinned := 0
+						for _, it := range cs.entries.Peek() {
+							if !it.Pinned {
+								unpinned++
+							}
+						}
+						m.Item(i18n.T("清空全部未固定记录…", "Clear Unpinned Entries…")).Danger().Disabled(unpinned == 0).OnClick(cs.requestClearUnpinned)
 					}).
 					Style(s.Dynamic(func() s.Attr {
 						if r.Selected() {
@@ -387,7 +500,7 @@ func (cs *clipSession) renderListPane() {
 						}
 						return clipRowBase
 					})).Children(func() {
-					ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						prefix := ""
 						if e.Pinned {
 							prefix = "★ "
@@ -414,7 +527,6 @@ func (cs *clipSession) renderListPane() {
 
 func (cs *clipSession) renderPreviewPane() {
 	ui.Column().Style(uikit.PageFill, s.Padding(10, 12), s.Gap(8)).Children(func() {
-		// Reactive Dynamic pane updates immediately whenever chosenID or filtered list changes!
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
 			id := cs.chosenID.Get()
@@ -428,7 +540,7 @@ func (cs *clipSession) renderPreviewPane() {
 			entry := items[idx]
 
 			ui.Column().Style(uikit.PageFill, s.Gap(8)).Children(func() {
-				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center)).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 					ui.Text(fmt.Sprintf("%s · %d B", strings.ToUpper(string(entry.Kind)), entry.ByteSize)).Style(uikit.SectionHeading, s.Grow(1))
 					if entry.Kind == store.ClipText && cs.ctx.SwitchFeature != nil {
 						uikit.SecondaryButtonSM("→ JSON", func() { cs.pipeSelectedTo("crypto.json") })
@@ -449,7 +561,7 @@ func (cs *clipSession) renderPreviewPane() {
 						}
 					}
 					uikit.SecondaryButtonSM(pinLabel, func() { cs.clipStore.TogglePin(entry.ID) })
-					uikit.DangerButtonSM(i18n.T("删除", "Delete"), func() { cs.clipStore.Delete(entry.ID) })
+					uikit.DangerButtonSM(i18n.T("删除", "Delete"), func() { cs.deleteWithUndo(entry) })
 					uikit.PrimaryButtonSM(i18n.T("复制", "Copy"), cs.restoreSelected)
 				})
 

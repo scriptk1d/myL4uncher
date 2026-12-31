@@ -612,6 +612,8 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 	onTopSig := ui.NewSignal(false)
 	var toggleOnTopFn func()
 	var toastFn func(string)
+	var toastErrFn func(string)
+	var toastUndoFn func(string, string, func())
 	var closeWin func()
 	sess := prov.OpenSession(core.SessionContext{
 		FeatureCode:    featureCode,
@@ -633,6 +635,20 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 				toastFn(msg)
 			}
 		},
+		ToastError: func(msg string) {
+			if toastErrFn != nil && msg != "" {
+				toastErrFn(msg)
+			} else if toastFn != nil && msg != "" {
+				toastFn(msg)
+			}
+		},
+		ToastUndo: func(msg, actionLabel string, onUndo func()) {
+			if toastUndoFn != nil && msg != "" {
+				toastUndoFn(msg, actionLabel, onUndo)
+			} else if toastFn != nil && msg != "" {
+				toastFn(msg)
+			}
+		},
 		RequestHide: func() {
 			if closeWin != nil {
 				closeWin()
@@ -650,13 +666,16 @@ func (a *Application) OpenFeatureDetached(featureCode string, payload core.Paylo
 	if sess == nil {
 		return
 	}
-	closeWin = a.openDetachedWindowFull(sess, subSig, subPh, onTopSig, &toggleOnTopFn, func(fn func(string)) {
-		toastFn = fn
-	})
+	closeWin = a.openDetachedWindowFull(
+		sess, subSig, subPh, onTopSig, &toggleOnTopFn,
+		func(fn func(string)) { toastFn = fn },
+		func(fn func(string)) { toastErrFn = fn },
+		func(fn func(string, string, func())) { toastUndoFn = fn },
+	)
 }
 
 func (a *Application) openDetachedWindow(sess core.ToolSession, subSig *ui.Signal[string], subPh *ui.Signal[string]) {
-	_ = a.openDetachedWindowFull(sess, subSig, subPh, nil, nil, nil)
+	_ = a.openDetachedWindowFull(sess, subSig, subPh, nil, nil, nil, nil, nil)
 }
 
 func (a *Application) openDetachedWindowFull(
@@ -666,6 +685,8 @@ func (a *Application) openDetachedWindowFull(
 	onTopSig *ui.Signal[bool],
 	toggleOut *func(),
 	setToast func(func(string)),
+	setToastErr func(func(string)),
+	setToastUndo func(func(string, string, func())),
 ) func() {
 	if sess == nil {
 		return nil
@@ -695,6 +716,8 @@ func (a *Application) openDetachedWindowFull(
 		closeWin,
 	)
 	host.SetToast = setToast
+	host.SetToastError = setToastErr
+	host.SetToastUndo = setToastUndo
 	if toggleOut != nil {
 		*toggleOut = host.ToggleAlwaysOnTop
 	}

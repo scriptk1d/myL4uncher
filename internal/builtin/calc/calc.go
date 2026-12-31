@@ -14,6 +14,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
 )
@@ -822,6 +823,15 @@ func (p *Provider) snapshotHistory() []EvalResult {
 	return slices.Clone(p.history)
 }
 
+func (p *Provider) restoreHistory(items []EvalResult) {
+	p.histMu.Lock()
+	defer p.histMu.Unlock()
+	p.history = slices.Clone(items)
+	if len(p.history) > 30 {
+		p.history = p.history[:30]
+	}
+}
+
 func (p *Provider) clearHistory() {
 	p.histMu.Lock()
 	defer p.histMu.Unlock()
@@ -883,13 +893,27 @@ func (cs *calcSession) commitCurrent() {
 	}
 }
 
+func (cs *calcSession) clearTapeWithUndo() {
+	prev := cs.provider.snapshotHistory()
+	if len(prev) == 0 {
+		return
+	}
+	cs.provider.clearHistory()
+	cs.tape.Set(nil)
+	cs.ctx.NotifyUndo(
+		fmt.Sprintf(i18n.T("已清空 %d 条计算记录", "Cleared %d calculation records"), len(prev)),
+		i18n.T("撤销", "Undo"),
+		func() {
+			cs.provider.restoreHistory(prev)
+			cs.tape.Set(cs.provider.snapshotHistory())
+		},
+	)
+}
+
 func (cs *calcSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "eval-copy", Title: i18n.T("计算并复制结果", "Evaluate & Copy Result"), Shortcut: "Enter", Run: cs.commitCurrent},
-		{ID: "clear-tape", Title: i18n.T("清空历史计算纸带", "Clear Calculation Tape"), Run: func() {
-			cs.provider.clearHistory()
-			cs.tape.Set(nil)
-		}},
+		{ID: "clear-tape", Title: i18n.T("清空历史计算纸带", "Clear Calculation Tape"), Destructive: true, Run: cs.clearTapeWithUndo},
 	}
 }
 
@@ -912,7 +936,7 @@ func (cs *calcSession) Render() {
 					ui.Text(i18n.T("实时计算结果", "Live Result")).Style(uikit.SectionHeading)
 					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
 						ui.Text(res.Primary).Style(s.FontSize(28), s.FontWeight(s.Bold), s.Grow(1)).Selectable()
-						ui.PrimaryButton(i18n.T("复制并记录", "Copy & Save")).Style(uikit.SquareControl).OnClick(cs.commitCurrent)
+						uikit.PrimaryButton(i18n.T("复制并记录", "Copy & Save"), cs.commitCurrent)
 					})
 					if res.IsInteger {
 						uikit.RenderKVCard("DEC (10)", strconv.FormatInt(res.IntVal, 10), copyLbl, cs.copyWithToast)
@@ -936,28 +960,44 @@ func (cs *calcSession) Render() {
 			})
 		})
 
-		ui.Show(func() bool { return len(cs.tape.Get()) > 0 }, func() {
+		ui.Dynamic(func() {
+			items := cs.tape.Get()
+			empty := len(items) == 0
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.TFunc("历史计算纸带", "Recent Tape")).Style(uikit.SectionHeading, s.Grow(1))
-				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
-					cs.provider.clearHistory()
-					cs.tape.Set(nil)
+				hdr := i18n.T("历史计算纸带", "Recent Tape")
+				if !empty {
+					hdr = fmt.Sprintf("%s (%d)", hdr, len(items))
+				}
+				ui.Text(hdr).Style(uikit.SectionHeading, s.Grow(1))
+				uikit.Button(button.Options{
+					Label:          i18n.T("清空", "Clear"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: i18n.T("当前暂无历史计算记录", "Calculation tape is already empty"),
+					OnClick:        cs.clearTapeWithUndo,
 				})
 			})
-			ui.For(cs.tape, func(r EvalResult) string { return r.Input }, func(it EvalResult) {
+			if empty {
+				ui.Text(i18n.T("按回车键记录计算结果后，历史算式将显示在此处。", "Press Enter on an expression to save it to the recent tape.")).
+					Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				return
+			}
+			for _, it := range items {
+				itCopy := it
 				ui.Row().Style(uikit.CardRow).Children(func() {
-					ui.Text(it.Input).Style(s.Width(200), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-					ui.Text("= "+it.Primary).Style(uikit.MonoValue, s.FontWeight(s.Bold))
-					uikit.SecondaryButtonSM(i18n.TFunc("填入", "Reuse"), func() {
+					ui.Text(itCopy.Input).Style(s.Width(200), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+					ui.Text("= "+itCopy.Primary).Style(uikit.MonoValue, s.FontWeight(s.Bold))
+					uikit.SecondaryButtonSM(i18n.T("填入", "Reuse"), func() {
 						if cs.ctx.SubInput != nil {
-							cs.ctx.SubInput.Set(it.Input)
+							cs.ctx.SubInput.Set(itCopy.Input)
 						}
 					})
-					uikit.SecondaryButtonSM(i18n.TFunc("复制", "Copy"), func() {
-						cs.copyWithToast(it.Primary)
+					uikit.SecondaryButtonSM(i18n.T("复制", "Copy"), func() {
+						cs.copyWithToast(itCopy.Primary)
 					})
 				})
-			})
+			}
 		})
 	})
 }

@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/klauspost/compress v1.21.0
-	github.com/scriptk1d/nothing v0.8.2
+	github.com/scriptk1d/nothing v0.9.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/text v0.45.0

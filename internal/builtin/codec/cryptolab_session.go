@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,9 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/cryptolab"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/desktop"
+	"github.com/scriptk1d/nothing/dialog"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
 )
@@ -219,10 +222,11 @@ type recipeStepUI struct {
 }
 
 type cryptoWorkbenchSession struct {
-	ctx       core.SessionContext
-	activeTab *ui.Signal[int]
-	codecSub  *ui.Signal[int] // 0: Base64, 1: URL
-	toolsSub  *ui.Signal[int] // 0: Timestamp, 1: UUID/Token, 2: Regex
+	ctx         core.SessionContext
+	activeTab   *ui.Signal[int]
+	codecSub    *ui.Signal[int] // 0: Base64, 1: URL
+	toolsSub    *ui.Signal[int] // 0: Timestamp, 1: UUID/Token, 2: Regex
+	confirmCtrl *uikit.ConfirmController
 
 	jsonSess  *jsonSession
 	diffSess  *diffSession
@@ -243,6 +247,8 @@ type cryptoWorkbenchSession struct {
 	saveRecipeName *ui.Signal[string]
 	recipesRev     *ui.Signal[uint64]
 	autoBake       *ui.Signal[bool]
+	bakingSig      *ui.Signal[bool]
+	hasOutputSig   *ui.Signal[bool]
 
 	inputText     *ui.Signal[string]
 	inputFormat   *ui.Signal[string] // "utf8" | "hex" | "base64" | "hexdump"
@@ -388,6 +394,7 @@ func newCryptoWorkbenchSession(ctx core.SessionContext) *cryptoWorkbenchSession 
 		activeTab:      ui.NewSignal(initialTab),
 		codecSub:       ui.NewSignal(codecSub),
 		toolsSub:       ui.NewSignal(toolsSub),
+		confirmCtrl:    uikit.NewConfirmController(),
 		jsonSess:       newJSONSession(isolatedCtx()),
 		diffSess:       newDiffSession(isolatedCtx()),
 		hashSess:       newHashSession(isolatedCtx()),
@@ -406,6 +413,8 @@ func newCryptoWorkbenchSession(ctx core.SessionContext) *cryptoWorkbenchSession 
 		saveRecipeName: ui.NewSignal(""),
 		recipesRev:     ui.NewSignal[uint64](1),
 		autoBake:       ui.NewSignal(true),
+		bakingSig:      ui.NewSignal(false),
+		hasOutputSig:   ui.NewSignal(len(initInput) > 0 || len(initRawFile) > 0),
 		inputText:      ui.NewSignal(initInput),
 		inputFormat:    ui.NewSignal("utf8"),
 		outputViewTab:  ui.NewSignal("utf8"),
@@ -444,14 +453,19 @@ func (cw *cryptoWorkbenchSession) Icon() *ui.SVG                 { return uikit.
 func (cw *cryptoWorkbenchSession) PreferredWidth() int           { return 1240 }
 func (cw *cryptoWorkbenchSession) PreferredHeight() int          { return 700 }
 func (cw *cryptoWorkbenchSession) HideDetachedSearchInput() bool { return true }
-func (cw *cryptoWorkbenchSession) Close()                        {}
+func (cw *cryptoWorkbenchSession) Close() {
+	cw.cancelActiveBake(false)
+	if cw.hashSess != nil {
+		cw.hashSess.Close()
+	}
+}
 
 func (cw *cryptoWorkbenchSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
 		{ID: "bake", Title: i18n.T("立即执行流水线配方 (Bake)", "Run Pipeline Recipe (Bake)"), Shortcut: "CmdOrCtrl+Enter", Run: cw.runBake},
 		{ID: "invert", Title: i18n.T("一键反向逆推配方 (Invert)", "Invert Pipeline Recipe"), Run: cw.invertPipeline},
 		{ID: "swap-io", Title: i18n.T("无损互换输入与输出数据", "Swap Input and Output"), Run: cw.swapInputAndOutput},
-		{ID: "clear-recipe", Title: i18n.T("清空全部配方步骤", "Clear Recipe Pipeline"), Run: cw.clearPipeline},
+		{ID: "clear-recipe", Title: i18n.T("清空全部配方步骤", "Clear Recipe Pipeline"), Destructive: true, Run: cw.clearPipeline},
 		{ID: "copy-out", Title: i18n.T("复制当前输出结果", "Copy Active Output"), Run: cw.copyOutput},
 		{ID: "tab-json", Title: i18n.T("切换至 JSON 工作台", "Switch to JSON Studio"), Run: func() { cw.activeTab.Set(cryptoTabJSON) }},
 		{ID: "tab-diff", Title: i18n.T("切换至 Diff 对比器", "Switch to Diff Studio"), Run: func() { cw.activeTab.Set(cryptoTabDiff) }},
@@ -674,6 +688,21 @@ func (cw *cryptoWorkbenchSession) refreshMagicAndBake() {
 	}
 }
 
+func (cw *cryptoWorkbenchSession) cancelActiveBake(reportCanceled bool) {
+	cw.mu.Lock()
+	cancel := cw.bakeCancel
+	cw.bakeCancel = nil
+	cw.bakeGen++
+	cw.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	cw.bakingSig.Set(false)
+	if reportCanceled {
+		cw.bakeErr.Set(i18n.T("已取消当前流水线执行", "Pipeline execution canceled"))
+	}
+}
+
 func (cw *cryptoWorkbenchSession) runBake() {
 	if cw.baking {
 		return
@@ -690,6 +719,7 @@ func (cw *cryptoWorkbenchSession) runBake() {
 
 	recipe, uiSteps := cw.snapshotRecipeSteps()
 	if len(recipe) == 0 {
+		cw.cancelActiveBake(false)
 		cw.mu.Lock()
 		cw.lastRawOut = inBytes
 		cw.mu.Unlock()
@@ -699,6 +729,7 @@ func (cw *cryptoWorkbenchSession) runBake() {
 	}
 
 	applyResult := func(res cryptolab.BakeResult, bakeErr error) {
+		cw.bakingSig.Set(false)
 		traceByIdx := make(map[int]cryptolab.StepTrace, len(res.Traces))
 		for _, tr := range res.Traces {
 			traceByIdx[tr.StepIndex] = tr
@@ -752,10 +783,11 @@ func (cw *cryptoWorkbenchSession) runBake() {
 	cw.bakeCancel = cancel
 	cw.mu.Unlock()
 
+	cw.bakingSig.Set(true)
 	go func() {
 		defer cancel()
 		res, bakeErr := cryptolab.Bake(bakeCtx, inBytes, recipe)
-		if bakeCtx.Err() != nil {
+		if errors.Is(bakeCtx.Err(), context.Canceled) {
 			return
 		}
 		win.Update(func() {
@@ -771,6 +803,7 @@ func (cw *cryptoWorkbenchSession) runBake() {
 }
 
 func (cw *cryptoWorkbenchSession) populateOutputs(out []byte, entropy float64, traces []cryptolab.StepTrace, totalMicros int64) {
+	cw.hasOutputSig.Set(len(out) > 0 || len(traces) > 0)
 	cw.outputText.Set(formatDisplayBytes(out, "utf8"))
 	cw.outputHex.Set(hex.EncodeToString(out))
 	cw.outputB64.Set(base64.StdEncoding.EncodeToString(out))
@@ -811,12 +844,26 @@ func (cw *cryptoWorkbenchSession) invertPipeline() {
 }
 
 func (cw *cryptoWorkbenchSession) clearPipeline() {
+	prevSteps, _ := cw.snapshotRecipeSteps()
+	if len(prevSteps) == 0 {
+		return
+	}
+	prevPreset := cw.presetChoice.Peek()
 	cw.mu.Lock()
 	cw.steps = nil
 	cw.mu.Unlock()
 	cw.presetChoice.Set("")
 	cw.stepsRev.Set(cw.stepsRev.Peek() + 1)
 	cw.runBake()
+
+	cw.ctx.NotifyUndo(
+		fmt.Sprintf(i18n.T("已清空 %d 个流水线步骤", "Cleared %d pipeline steps"), len(prevSteps)),
+		i18n.T("撤销", "Undo"),
+		func() {
+			cw.presetChoice.Set(prevPreset)
+			cw.applyRecipeSteps(prevSteps)
+		},
+	)
 }
 
 func (cw *cryptoWorkbenchSession) moveStep(idx, delta int) {
@@ -835,17 +882,33 @@ func (cw *cryptoWorkbenchSession) moveStep(idx, delta int) {
 }
 
 func (cw *cryptoWorkbenchSession) removeStep(idx int) {
-	cw.mu.Lock()
-	if idx < 0 || idx >= len(cw.steps) {
-		cw.mu.Unlock()
+	prevSteps, _ := cw.snapshotRecipeSteps()
+	if idx < 0 || idx >= len(prevSteps) {
 		return
 	}
-	cw.steps = slices.Delete(cw.steps, idx, idx+1)
+	removedOpID := prevSteps[idx].OpID
+	removedName := removedOpID
+	if spec, ok := cryptolab.LookupOp(removedOpID); ok {
+		removedName = displayOpName(spec, i18n.PeekZH())
+	}
+
+	cw.mu.Lock()
+	if idx >= 0 && idx < len(cw.steps) {
+		cw.steps = slices.Delete(cw.steps, idx, idx+1)
+	}
 	cw.mu.Unlock()
 	cw.stepsRev.Set(cw.stepsRev.Peek() + 1)
 	if cw.autoBake.Peek() {
 		cw.runBake()
 	}
+
+	cw.ctx.NotifyUndo(
+		i18n.T("已移除步骤: ", "Removed step: ")+removedName,
+		i18n.T("撤销", "Undo"),
+		func() {
+			cw.applyRecipeSteps(prevSteps)
+		},
+	)
 }
 
 func (cw *cryptoWorkbenchSession) swapStepPair(idx int, pairOpID string) {
@@ -970,8 +1033,8 @@ func (cw *cryptoWorkbenchSession) saveOutputToFile() {
 			return
 		}
 		if wErr := store.WriteFileAtomic(outPath, raw); wErr != nil {
-			if win != nil && cw.ctx.Toast != nil {
-				win.Update(func() { cw.ctx.Toast(i18n.T("保存失败: ", "Save failed: ") + wErr.Error()) })
+			if win != nil {
+				win.Update(func() { cw.ctx.NotifyError(i18n.T("保存失败: ", "Save failed: ") + wErr.Error()) })
 			}
 			return
 		}
@@ -1004,9 +1067,7 @@ func (cw *cryptoWorkbenchSession) saveCurrentCustomRecipe() {
 	}
 	steps, _ := cw.snapshotRecipeSteps()
 	if len(steps) == 0 {
-		if cw.ctx.Toast != nil {
-			cw.ctx.Toast(i18n.T("请先添加至少一个算子再保存配方", "Add at least one step before saving a recipe"))
-		}
+		cw.ctx.NotifyError(i18n.T("请先添加至少一个算子再保存配方", "Add at least one step before saving a recipe"))
 		return
 	}
 	rec := savedCustomRecipe{
@@ -1028,8 +1089,60 @@ func (cw *cryptoWorkbenchSession) saveCurrentCustomRecipe() {
 	}
 }
 
+func (cw *cryptoWorkbenchSession) requestDeleteSelectedCustomRecipe() {
+	sel := cw.presetChoice.Peek()
+	if !strings.HasPrefix(sel, "custom:") {
+		return
+	}
+	cid := strings.TrimPrefix(sel, "custom:")
+	cw.mu.Lock()
+	var found *savedCustomRecipe
+	for i := range cw.customRecipes {
+		if cw.customRecipes[i].ID == cid {
+			cp := cw.customRecipes[i]
+			found = &cp
+			break
+		}
+	}
+	cw.mu.Unlock()
+	if found == nil {
+		return
+	}
+	recCopy := *found
+	cw.confirmCtrl.Ask(uikit.ConfirmRequest{
+		Title:        i18n.T("删除自定义配方预设", "Delete Custom Recipe Preset"),
+		Message:      fmt.Sprintf(i18n.T("确定要删除已保存的配方预设“%s”吗？", "Delete saved custom recipe \"%s\"?"), recCopy.Name),
+		Impact:       i18n.T("将从自定义预设列表中移除该配方（当前流水线中的步骤不会被清空，且可通过通知一键撤销）。", "Removes this preset from your saved recipes without clearing the active pipeline. Undoable via toast."),
+		Severity:     dialog.SeverityDanger,
+		ConfirmLabel: i18n.T("删除预设", "Delete Preset"),
+		OnConfirm: func() {
+			cw.mu.Lock()
+			cw.customRecipes = slices.DeleteFunc(cw.customRecipes, func(r savedCustomRecipe) bool { return r.ID == recCopy.ID })
+			snap := slices.Clone(cw.customRecipes)
+			cw.mu.Unlock()
+			persistSavedCustomRecipes(snap)
+			cw.presetChoice.Set("")
+			cw.recipesRev.Set(cw.recipesRev.Peek() + 1)
+			cw.ctx.NotifyUndo(
+				i18n.T("已删除自定义配方: ", "Deleted custom recipe: ")+recCopy.Name,
+				i18n.T("撤销", "Undo"),
+				func() {
+					cw.mu.Lock()
+					cw.customRecipes = append(cw.customRecipes, recCopy)
+					restored := slices.Clone(cw.customRecipes)
+					cw.mu.Unlock()
+					persistSavedCustomRecipes(restored)
+					cw.recipesRev.Set(cw.recipesRev.Peek() + 1)
+					cw.presetChoice.Set("custom:" + recCopy.ID)
+				},
+			)
+		},
+	})
+}
+
 func (cw *cryptoWorkbenchSession) Render() {
 	ui.Shortcut(ui.Cmd, ui.KeyEnter, cw.runBake)
+	cw.confirmCtrl.Mount()
 
 	if cw.ctx.SubInput != nil {
 		uikit.WatchChange(cw.ctx.SubInput, func(v string) {
@@ -1253,10 +1366,7 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 		s.Gap(0),
 	).Children(func() {
 		ui.Column().Style(s.Padding(8), s.Gap(6), s.Width(s.Fill)).Children(func() {
-			ui.TextInput(cw.opSearch).
-				Placeholder(i18n.TFunc("搜索算子 (AES / Base64 / 加密 / 哈希 / JWT)…", "Search 83 operations (AES, Base64, Hash, JWT)…")).
-				Label("Operation search").
-				Style(uikit.SquareInput, s.Width(s.Fill), s.FontSize(12))
+			uikit.SearchInput(cw.opSearch, i18n.TFunc("搜索算子 (AES / Base64 / 加密 / 哈希 / JWT)…", "Search 83 operations (AES, Base64, Hash, JWT)…"), nil)
 
 			ui.Dynamic(func() {
 				zh := i18n.IsZH()
@@ -1286,32 +1396,59 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 				favs := cw.favorites.Get()
 				allOps := orderedCatalogOps()
 
+				var matchedOps []cryptolab.OpSpec
+				for _, op := range allOps {
+					if cat == string(cryptolab.CategoryFavorites) && !favs[op.ID] {
+						continue
+					} else if cat != "all" && cat != string(cryptolab.CategoryFavorites) && string(op.Category) != cat {
+						continue
+					}
+					dispName := displayOpName(op, zh)
+					if q != "" {
+						normSep := strings.NewReplacer("-", " ", "_", " ", "/", " ", "(", " ", ")", " ")
+						qTokens := strings.Fields(normSep.Replace(q))
+						hay := normSep.Replace(strings.ToLower(op.ID + " " + op.Name + " " + dispName + " " + op.Summary))
+						matched := true
+						for _, tok := range qTokens {
+							if !strings.Contains(hay, tok) {
+								matched = false
+								break
+							}
+						}
+						if !matched {
+							continue
+						}
+					}
+					matchedOps = append(matchedOps, op)
+				}
+
 				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					shown := 0
-					for _, op := range allOps {
-						if cat == string(cryptolab.CategoryFavorites) && !favs[op.ID] {
-							continue
-						} else if cat != "all" && cat != string(cryptolab.CategoryFavorites) && string(op.Category) != cat {
-							continue
-						}
-						dispName := displayOpName(op, zh)
-						if q != "" {
-							normSep := strings.NewReplacer("-", " ", "_", " ", "/", " ", "(", " ", ")", " ")
-							qTokens := strings.Fields(normSep.Replace(q))
-							hay := normSep.Replace(strings.ToLower(op.ID + " " + op.Name + " " + dispName + " " + op.Summary))
-							matched := true
-							for _, tok := range qTokens {
-								if !strings.Contains(hay, tok) {
-									matched = false
-									break
+					if q != "" || cat != "all" {
+						ui.Row().Style(
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Gap(6),
+							s.Padding(4, 8),
+							s.Width(s.Fill),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							ui.Text(fmt.Sprintf(i18n.T("显示 %d / %d 项算子", "Showing %d of %d ops"), len(matchedOps), len(allOps))).
+								Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+							uikit.SecondaryButtonSM(i18n.T("重置", "Reset"), func() {
+								cw.opSearch.Set("")
+								cw.activeCategory.Set("all")
+								if cw.ctx.SubInput != nil {
+									cw.ctx.SubInput.Set("")
 								}
-							}
-							if !matched {
-								continue
-							}
-						}
-						shown++
+							})
+						})
+					}
+
+					for _, op := range matchedOps {
 						opCopy := op
+						dispName := displayOpName(opCopy, zh)
 						isFav := favs[opCopy.ID]
 						star := "☆"
 						starCol := s.Palette.TextMuted
@@ -1342,7 +1479,7 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 							}
 						}).Style(
 							s.Width(s.Fill),
-							s.Padding(6, 9),
+							s.Padding(6, 8),
 							s.Gap(2),
 							s.Radius(0),
 							s.BorderWidth(1),
@@ -1350,29 +1487,53 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 							s.Background(s.Palette.Background),
 							s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
 						).Children(func() {
-							ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Width(s.Fill)).Children(func() {
+							ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4), s.Width(s.Fill)).Children(func() {
 								ui.ButtonBase().
+									Focusable().
 									Label(dispName).
 									OnClick(func() { cw.appendStep(opCopy.ID, nil) }).
-									Style(uikit.SquareControl, s.Grow(1), s.MinWidth(0), s.Cursor(s.CursorPointer)).
+									Style(uikit.SquareControl, s.Grow(1), s.MinWidth(0), s.Height(24), s.Align(s.Center), s.Justify(s.Start), s.Cursor(s.CursorPointer)).
 									Children(func() {
 										ui.Text(dispName).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.SingleLine(true), s.Overflow(s.Clip))
 									})
 
+								// 24x24 minimum hit targets for Favorite and Add icon controls (UI4)
 								ui.ButtonBase().
+									Focusable().
 									Label("Favorite "+opCopy.Name).
+									Tooltip(i18n.T("收藏 / 取消收藏算子", "Toggle favorite")).
 									OnClick(func() { cw.toggleFavorite(opCopy.ID) }).
-									Style(uikit.SquareControl, s.Padding(0, 3), s.Cursor(s.CursorPointer)).
+									Style(
+										s.Width(24),
+										s.Height(24),
+										s.Radius(0),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.Hover(s.Background(s.Palette.Surface)),
+										s.Cursor(s.CursorPointer),
+										s.NoShrink(true),
+									).
 									Children(func() {
-										ui.Text(star).Style(s.FontSize(12), s.TextColor(starCol))
+										ui.Text(star).Style(s.FontSize(12.5), s.TextColor(starCol))
 									})
 
 								ui.ButtonBase().
+									Focusable().
 									Label("Add "+opCopy.Name).
+									Tooltip(i18n.T("添加到流水线", "Add to pipeline")).
 									OnClick(func() { cw.appendStep(opCopy.ID, nil) }).
-									Style(uikit.SquareControl, s.Padding(0, 4), s.Cursor(s.CursorPointer)).
+									Style(
+										s.Width(24),
+										s.Height(24),
+										s.Radius(0),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.Hover(s.Background(s.Palette.Surface)),
+										s.Cursor(s.CursorPointer),
+										s.NoShrink(true),
+									).
 									Children(func() {
-										ui.Text("+").Style(s.Font("monospace"), s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent))
+										ui.Text("+").Style(s.Font("monospace"), s.FontSize(13.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent))
 									})
 							})
 
@@ -1384,7 +1545,7 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 						})
 					}
 
-					if shown == 0 {
+					if len(matchedOps) == 0 {
 						ui.Text(i18n.TFunc("未找到匹配的算子", "No matching operations")).
 							Style(s.Padding(12, 4), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 					}
@@ -1396,12 +1557,12 @@ func (cw *cryptoWorkbenchSession) renderPaletteColumn() {
 
 func (cw *cryptoWorkbenchSession) renderRecipeColumn() {
 	ui.Column().Style(
-		s.Width(366),
+		s.Width(374),
 		s.Height(s.Fill),
 		s.NoShrink(true),
 		s.Gap(0),
 	).Children(func() {
-		// Row 1: Preset selector & recipe save bar trigger
+		// Row 1: Preset selector & recipe save/delete triggers
 		ui.Row().Style(s.Direction(s.Horizontal), s.Padding(7, 8), s.Gap(6), s.Align(s.Center), s.Width(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
 			ui.Dynamic(func() {
 				_ = cw.recipesRev.Get()
@@ -1430,6 +1591,10 @@ func (cw *cryptoWorkbenchSession) renderRecipeColumn() {
 				}).Label("Recipe preset").Style(uikit.SquareControl, s.Grow(1), s.MinWidth(0))
 			})
 
+			ui.Show(func() bool { return strings.HasPrefix(cw.presetChoice.Get(), "custom:") }, func() {
+				uikit.DangerButtonSM(i18n.TFunc("删预设", "Del"), cw.requestDeleteSelectedCustomRecipe)
+			})
+
 			uikit.SecondaryButtonSM(i18n.TFunc("存为配方", "Save"), func() {
 				cw.showSaveRecipe.Set(!cw.showSaveRecipe.Peek())
 			})
@@ -1448,7 +1613,7 @@ func (cw *cryptoWorkbenchSession) renderRecipeColumn() {
 		})
 		ui.Divider()
 
-		// Row 2: Pipeline Step Count + Auto-Run + Bake / Invert / Clear
+		// Row 2: Pipeline Step Count + Auto-Run + Bake / Cancel / Invert / Clear
 		ui.Row().Style(s.Direction(s.Horizontal), s.Padding(7, 8), s.Gap(6), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 			ui.Text(func() string {
 				_ = cw.stepsRev.Get()
@@ -1465,9 +1630,47 @@ func (cw *cryptoWorkbenchSession) renderRecipeColumn() {
 					cw.runBake()
 				}
 			})
-			uikit.PrimaryButtonSM(i18n.TFunc("执行", "Bake"), cw.runBake)
-			uikit.SecondaryButtonSM(i18n.TFunc("取逆", "Invert"), cw.invertPipeline)
-			uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), cw.clearPipeline)
+
+			ui.Dynamic(func() {
+				_ = cw.stepsRev.Get()
+				busy := cw.bakingSig.Get()
+				cw.mu.Lock()
+				cnt := len(cw.steps)
+				cw.mu.Unlock()
+				emptyPipe := cnt == 0
+				emptyReason := i18n.T("请先从左侧目录添加至少一个流水线步骤", "Add at least one operation to the pipeline first")
+
+				uikit.Button(button.Options{
+					Label:          i18n.T("执行", "Bake"),
+					Variant:        button.VariantPrimary,
+					Size:           button.SizeSM,
+					Loading:        busy,
+					LoadingLabel:   i18n.T("执行中…", "Baking…"),
+					LoadingTooltip: i18n.T("正在后台运行密码学流水线配方…", "Running cryptographic recipe pipeline…"),
+					OnClick:        cw.runBake,
+				})
+				if busy {
+					uikit.DangerButtonSM(i18n.T("取消", "Cancel"), func() {
+						cw.cancelActiveBake(true)
+					})
+				}
+				uikit.Button(button.Options{
+					Label:          i18n.T("取逆", "Invert"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       emptyPipe || busy,
+					DisabledReason: emptyReason,
+					OnClick:        cw.invertPipeline,
+				})
+				uikit.Button(button.Options{
+					Label:          i18n.T("清空", "Clear"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       emptyPipe || busy,
+					DisabledReason: emptyReason,
+					OnClick:        cw.clearPipeline,
+				})
+			})
 		})
 		ui.Divider()
 
@@ -1596,14 +1799,33 @@ func (cw *cryptoWorkbenchSession) renderStepCard(idx, total int, st *recipeStepU
 
 			if spec.ReversiblePairID != "" {
 				pairID := spec.ReversiblePairID
-				uikit.SecondaryButtonSM("⇄", func() { cw.swapStepPair(idxCopy, pairID) })
+				uikit.Button(button.Options{
+					Label:   "⇄",
+					Tooltip: i18n.T("一键切换正/逆向操作", "Swap reversible operation pair"),
+					Variant: button.VariantSecondary,
+					Size:    button.SizeSM,
+					OnClick: func() { cw.swapStepPair(idxCopy, pairID) },
+				})
 			}
-			if idxCopy > 0 {
-				uikit.SecondaryButtonSM("↑", func() { cw.moveStep(idxCopy, -1) })
-			}
-			if idxCopy+1 < total {
-				uikit.SecondaryButtonSM("↓", func() { cw.moveStep(idxCopy, 1) })
-			}
+			// Keep ↑ and ↓ permanently aligned in fixed positions with DisabledReason at bounds (UI1 + strict alignment)
+			uikit.Button(button.Options{
+				Label:          "↑",
+				Tooltip:        i18n.T("上移步骤", "Move up"),
+				Variant:        button.VariantSecondary,
+				Size:           button.SizeSM,
+				Disabled:       idxCopy == 0,
+				DisabledReason: i18n.T("已在第一步，无法继续上移", "Already at the first step"),
+				OnClick:        func() { cw.moveStep(idxCopy, -1) },
+			})
+			uikit.Button(button.Options{
+				Label:          "↓",
+				Tooltip:        i18n.T("下移步骤", "Move down"),
+				Variant:        button.VariantSecondary,
+				Size:           button.SizeSM,
+				Disabled:       idxCopy+1 >= total,
+				DisabledReason: i18n.T("已在最后一步，无法继续下移", "Already at the last step"),
+				OnClick:        func() { cw.moveStep(idxCopy, 1) },
+			})
 			uikit.SecondaryButtonSM(func() string {
 				if stCopy.Disabled.Get() {
 					return i18n.T("启用", "On")
@@ -1780,9 +2002,19 @@ func (cw *cryptoWorkbenchSession) renderIOColumn() {
 					}
 				})
 				uikit.SecondaryButtonSM(i18n.TFunc("加载文件…", "File…"), cw.loadInputFromFile)
-				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
-					cw.setRawInputBytes(nil)
-					cw.refreshMagicAndBake()
+				ui.Dynamic(func() {
+					inEmpty := cw.inputText.Get() == ""
+					uikit.Button(button.Options{
+						Label:          i18n.T("清空", "Clear"),
+						Variant:        button.VariantSecondary,
+						Size:           button.SizeSM,
+						Disabled:       inEmpty,
+						DisabledReason: i18n.T("输入内容已为空", "Input is already empty"),
+						OnClick: func() {
+							cw.setRawInputBytes(nil)
+							cw.refreshMagicAndBake()
+						},
+					})
 				})
 			})
 
@@ -1829,10 +2061,10 @@ func (cw *cryptoWorkbenchSession) renderIOColumn() {
 		ui.Divider()
 
 		ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Height(0), s.Padding(8, 10), s.Gap(6)).Children(func() {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Width(s.Fill)).Children(func() {
 				ui.Text(i18n.TFunc("输出结果 (Output)", "Output")).Style(s.FontSize(12.5), s.FontWeight(s.Bold))
 				ui.Text(func() string { return cw.outputStats.Get() }).
-					Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
+					Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.SingleLine(true))
 				ui.Spacer()
 				ui.SelectNamed(cw.outputViewTab, []string{"utf8", "hexdump", "hex", "base64", "trace"}, func(v string) string {
 					switch v {
@@ -1848,25 +2080,43 @@ func (cw *cryptoWorkbenchSession) renderIOColumn() {
 						return "UTF-8"
 					}
 				}).Label("Output format").Style(uikit.SquareControl, s.Width(104))
+			})
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
 				uikit.SecondaryButtonSM(i18n.TFunc("⇅ 互换输入输出", "⇅ Swap I/O"), cw.swapInputAndOutput)
-				uikit.SecondaryButtonSM(i18n.TFunc("↑ 设为输入", "↑ To Input"), cw.useOutputAsInput)
-				uikit.SecondaryButtonSM(i18n.TFunc("保存…", "Save…"), cw.saveOutputToFile)
-				uikit.PrimaryButtonSM(i18n.TFunc("复制", "Copy"), cw.copyOutput)
+				ui.Dynamic(func() {
+					hasOut := cw.hasOutputSig.Get()
+					emptyOutReason := i18n.T("当前尚无输出结果", "Output is currently empty")
+					uikit.Button(button.Options{
+						Label:          i18n.T("↑ 设为输入", "↑ To Input"),
+						Variant:        button.VariantSecondary,
+						Size:           button.SizeSM,
+						Disabled:       !hasOut,
+						DisabledReason: emptyOutReason,
+						OnClick:        cw.useOutputAsInput,
+					})
+					uikit.Button(button.Options{
+						Label:          i18n.T("保存…", "Save…"),
+						Variant:        button.VariantSecondary,
+						Size:           button.SizeSM,
+						Disabled:       !hasOut,
+						DisabledReason: emptyOutReason,
+						OnClick:        cw.saveOutputToFile,
+					})
+					uikit.Button(button.Options{
+						Label:          i18n.T("复制", "Copy"),
+						Variant:        button.VariantPrimary,
+						Size:           button.SizeSM,
+						Disabled:       !hasOut,
+						DisabledReason: emptyOutReason,
+						OnClick:        cw.copyOutput,
+					})
+				})
 			})
 
 			ui.Dynamic(func() {
 				if bErr := cw.bakeErr.Get(); bErr != "" {
-					ui.Row().Style(
-						s.Direction(s.Horizontal),
-						s.Align(s.Center),
-						s.Padding(5, 8),
-						s.Background(s.Palette.Surface),
-						s.BorderWidth(1, 1, 1, 3),
-						s.BorderColor(s.Palette.Danger),
-						s.Width(s.Fill),
-					).Children(func() {
-						ui.Text(bErr).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Danger), s.Grow(1))
-						uikit.SecondaryButtonSM("×", func() { cw.bakeErr.Set("") })
+					uikit.InlineAlertDismissible(bErr, true, func() {
+						cw.bakeErr.Set("")
 					})
 				}
 			})

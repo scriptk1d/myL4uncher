@@ -7,6 +7,8 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/dialog"
 	"github.com/scriptk1d/nothing/palette"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
@@ -21,11 +23,14 @@ type DetachedHost struct {
 	SetAlwaysOnTop func(bool)
 	CloseWindow    func()
 	SetToast       func(func(string))
+	SetToastError  func(func(string))
+	SetToastUndo   func(func(string, string, func()))
 
 	paletteCtrl *palette.Controller
+	confirmCtrl *uikit.ConfirmController
 }
 
-// NewDetachedHost creates a controller for a detached built-in tool window powered by `nothing`.
+// NewDetachedHost creates a controller for a detached built-in tool window.
 func NewDetachedHost(
 	sess core.ToolSession,
 	subInput *ui.Signal[string],
@@ -55,9 +60,6 @@ func NewDetachedHostWithOnTop(
 		onTopSig = ui.NewSignal(false)
 	}
 	pal := nothing.NewPaletteController()
-	if st := pal.State(); st != nil {
-		st.Label = sess.Title() + " Actions"
-	}
 	return &DetachedHost{
 		Session:        sess,
 		SubInput:       subInput,
@@ -66,6 +68,7 @@ func NewDetachedHostWithOnTop(
 		SetAlwaysOnTop: setOnTop,
 		CloseWindow:    closeWin,
 		paletteCtrl:    pal,
+		confirmCtrl:    uikit.NewConfirmController(),
 	}
 }
 
@@ -78,45 +81,80 @@ func (d *DetachedHost) ToggleAlwaysOnTop() {
 	}
 }
 
+// RequestClose checks whether the hosted ToolSession has unsaved edits (UI5) before closing the window.
+func (d *DetachedHost) RequestClose() {
+	if d.CloseWindow == nil {
+		return
+	}
+	if ds, ok := d.Session.(core.DirtySession); ok && ds.HasUnsavedChanges() && d.confirmCtrl != nil {
+		d.confirmCtrl.Ask(uikit.ConfirmRequest{
+			Title:        i18n.T("关闭窗口并放弃未保存更改？", "Close Window with Unsaved Changes?"),
+			Message:      i18n.T("当前工作台仍有尚未写入磁盘的修改。", "This workbench has unsaved edits that have not been saved to disk."),
+			Impact:       ds.UnsavedChangesSummary(),
+			Severity:     dialog.SeverityWarning,
+			ConfirmLabel: i18n.T("放弃更改并关闭", "Discard & Close"),
+			CancelLabel:  i18n.T("返回保存", "Keep Open"),
+			OnConfirm:    d.CloseWindow,
+		})
+		return
+	}
+	d.CloseWindow()
+}
+
 // View renders the sharp-cornered detached tool window header bar and tool body.
 func (d *DetachedHost) View() {
 	c := ui.Current()
 	uikit.ApplyRootSurface(c, false)
+	if d.confirmCtrl != nil {
+		d.confirmCtrl.Mount()
+	}
 	if d.SetToast != nil {
-		d.SetToast(c.Toast)
+		d.SetToast(func(msg string) { uikit.Notify(c, msg) })
+	}
+	if d.SetToastError != nil {
+		d.SetToastError(func(msg string) { uikit.NotifyError(c, msg) })
+	}
+	if d.SetToastUndo != nil {
+		d.SetToastUndo(func(msg, actionLabel string, onUndo func()) { uikit.NotifyUndo(c, msg, actionLabel, onUndo) })
 	}
 
 	ui.Shortcut(ui.Cmd, ui.KeyK, func() { d.paletteCtrl.Toggle() })
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyT, d.ToggleAlwaysOnTop)
-	ui.Shortcut(ui.Cmd, ui.KeyW, func() {
-		if d.CloseWindow != nil {
-			d.CloseWindow()
-		}
-	})
+	ui.Shortcut(ui.Cmd, ui.KeyW, d.RequestClose)
 
-	palette.Mount(d.paletteCtrl, func() []palette.Entry {
-		zh := i18n.IsZH()
-		var entries []palette.Entry
-		for i, act := range d.Session.Actions() {
-			aCopy := act
+	ui.DynamicOn(i18n.LangSignal.Get, func(_ string) {
+		palette.MountWithOptions(d.paletteCtrl, palette.Options{
+			Label: func() string {
+				_ = i18n.LangSignal.Get()
+				return d.Session.Title() + " · " + i18n.T("快捷动作", "Actions")
+			},
+			Placeholder: i18n.TFunc("筛选当前工作台动作…", "Filter workbench actions…"),
+			EmptyText:   i18n.TFunc("无匹配的工作台动作", "No matching workbench actions"),
+			Height:      336,
+		}, func() []palette.Entry {
+			zh := i18n.IsZH()
+			var entries []palette.Entry
+			for i, act := range d.Session.Actions() {
+				aCopy := act
+				entries = append(entries, palette.Entry{
+					ID:       fmt.Sprintf("act:%d:%s", i, aCopy.ID),
+					Title:    aCopy.Title,
+					Detail:   aCopy.Detail,
+					OnSelect: aCopy.Run,
+				})
+			}
+			onTopLabel := "Toggle Always on Top (Pin Window)"
+			if zh {
+				onTopLabel = "切换常显示（窗口置顶）"
+			}
 			entries = append(entries, palette.Entry{
-				ID:       fmt.Sprintf("act:%d:%s", i, aCopy.ID),
-				Title:    aCopy.Title,
-				Detail:   aCopy.Detail,
-				OnSelect: aCopy.Run,
+				ID:       "win:ontop",
+				Title:    onTopLabel,
+				OnSelect: d.ToggleAlwaysOnTop,
 			})
-		}
-		onTopLabel := "Toggle Always on Top (Pin Window)"
-		if zh {
-			onTopLabel = "切换常显示（窗口置顶）"
-		}
-		entries = append(entries, palette.Entry{
-			ID:       "win:ontop",
-			Title:    onTopLabel,
-			OnSelect: d.ToggleAlwaysOnTop,
-		})
-		return entries
-	}, nil)
+			return entries
+		}, nil)
+	})
 
 	ui.Column().
 		Style(uikit.RootFrameStyle(false)).
@@ -134,8 +172,20 @@ func (d *DetachedHost) View() {
 					if ic := d.Session.Icon(); ic != nil {
 						ui.Icon(ic).Style(s.Width(13), s.Height(13))
 					}
-					ui.Text(d.Session.Title()).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Text(func() string {
+						_ = i18n.LangSignal.Get()
+						return d.Session.Title()
+					}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 				})
+
+				if ds, ok := d.Session.(core.DirtySession); ok {
+					ui.Dynamic(func() {
+						_ = i18n.LangSignal.Get()
+						if ds.ObserveUnsavedChanges() {
+							uikit.StatusBadge(i18n.T("未保存 *", "Unsaved *"), components.ToneWarning)
+						}
+					})
+				}
 
 				if hf, ok := d.Session.(core.HeaderSearchFreeSession); ok && hf.HideDetachedSearchInput() {
 					ui.Spacer()

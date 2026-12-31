@@ -18,9 +18,11 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/updater"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/desktop"
-	"github.com/scriptk1d/nothing/input"
+	"github.com/scriptk1d/nothing/dialog"
+	"github.com/scriptk1d/nothing/feedback"
 	"github.com/scriptk1d/nothing/keymap"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/theme"
@@ -56,12 +58,12 @@ type SettingsHooks struct {
 	QuitApp             func()
 }
 
-// SettingsController manages the visual Settings & Built-in Tool Management Center
-// built on upstream `github.com/scriptk1d/nothing` components.
+// SettingsController manages the visual Settings & Built-in Tool Management Center.
 type SettingsController struct {
-	cfgStore *store.ConfigStore
-	registry *core.Registry
-	hooks    SettingsHooks
+	cfgStore    *store.ConfigStore
+	registry    *core.Registry
+	hooks       SettingsHooks
+	confirmCtrl *uikit.ConfirmController
 
 	section *ui.Signal[string]
 
@@ -71,11 +73,12 @@ type SettingsController struct {
 	themeScheme   *ui.Signal[string]  // nothing/theme built-in scheme name
 	zoomPct       *ui.Signal[string]  // "80" .. "150"
 	posMode       *ui.Signal[string]  // "top-center" | "center" | "cursor" | "custom"
-	posOffsetYPct *ui.Signal[float64] // 5 .. 75
+	posOffsetYPct *ui.Signal[float64] // 1 .. 75
 	customX       *ui.Signal[int]
 	customY       *ui.Signal[int]
 	customXInput  *ui.Signal[string]
 	customYInput  *ui.Signal[string]
+	customXYErr   *ui.Signal[string]
 	silentStartup *ui.Signal[bool]
 	hideBlur      *ui.Signal[bool]
 	openLogin     *ui.Signal[bool]
@@ -96,26 +99,34 @@ type SettingsController struct {
 	featAliasSig   map[string]*ui.Signal[string]
 
 	// Web Bangs signals
-	bangPrefix *ui.Signal[string]
-	bangName   *ui.Signal[string]
-	bangURL    *ui.Signal[string]
-	bangsList  *ui.Signal[[]store.WebBang]
-	oss        ossSettingsState
+	bangPrefix  *ui.Signal[string]
+	bangName    *ui.Signal[string]
+	bangURL     *ui.Signal[string]
+	bangFormErr *ui.Signal[string]
+	bangsList   *ui.Signal[[]store.WebBang]
+	oss         ossSettingsState
 
 	// Online Update signals
-	updChannel    *ui.Signal[string]
-	updStatus     *ui.Signal[string]
-	updDetail     *ui.Signal[string]
-	updErr        *ui.Signal[bool]
-	updBusy       *ui.Signal[bool]
-	updResult     *ui.Signal[*updater.Result]
-	updCand       *ui.Signal[updater.CandidateAsset]
-	updDownloaded *ui.Signal[*updater.DownloadedUpdate]
-	updNeedSudo   *ui.Signal[bool]
-	updSudoPass   *ui.Signal[string]
-	updEnv        *ui.Signal[updater.RuntimeEnv]
-	updDlMu       sync.Mutex
-	updDlCancel   context.CancelFunc
+	updChannel       *ui.Signal[string]
+	updStatus        *ui.Signal[string]
+	updDetail        *ui.Signal[string]
+	updErr           *ui.Signal[bool]
+	updBusy          *ui.Signal[bool]
+	updDownloading   *ui.Signal[bool]
+	updProgressPct   *ui.Signal[float32]
+	updResult        *ui.Signal[*updater.Result]
+	updCand          *ui.Signal[updater.CandidateAsset]
+	updDownloaded    *ui.Signal[*updater.DownloadedUpdate]
+	updNeedSudo      *ui.Signal[bool]
+	updSudoOpen      *ui.Signal[bool]
+	updSudoPass      *ui.Signal[string]
+	updSudoRemember  *ui.Signal[bool]
+	updSudoErr       *ui.Signal[string]
+	updTargetSummary *ui.Signal[string]
+	updEnv           *ui.Signal[updater.RuntimeEnv]
+	updApplyFn       func(upd updater.DownloadedUpdate, sudoPass string)
+	updDlMu          sync.Mutex
+	updDlCancel      context.CancelFunc
 
 	suppressLoginWatch bool
 }
@@ -127,7 +138,7 @@ var directHotkeyTargets = []struct {
 }{
 	{"clipboard.history", "剪贴板历史管理器", "Clipboard History"},
 	{"notes.scratchpad", "树形便签与加密 Markdown 笔记", "Markdown Notes & Scratchpad"},
-	{"crypto.workbench", "密码学与编码工作台 (Crypto Workbench)", "Crypto & Encoding Workbench"},
+	{"crypto.workbench", "密码学与编码工作台", "Crypto & Encoding Workbench"},
 	{"keepass.vault", "KeePass 密码库管理器 (.kdbx)", "KeePass Vault Manager"},
 	{"fileshare.http", "HTTP 局域网文件共享服务", "HTTP Local File Share"},
 	{"nettopo.local", "本地网络信息与拓扑图", "Local Network Topology"},
@@ -177,52 +188,71 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 	}
 
 	sc := &SettingsController{
-		cfgStore:       cfgStore,
-		registry:       registry,
-		hooks:          hooks,
-		section:        ui.NewSignal("general"),
-		langMode:       ui.NewSignal(cfg.Language),
-		themeMode:      ui.NewSignal(cfg.ThemeMode),
-		themeScheme:    ui.NewSignal(cfg.ThemeScheme),
-		zoomPct:        ui.NewSignal(strconv.Itoa(cfg.UIZoomPct)),
-		posMode:        ui.NewSignal(cfg.PanelPositionMode),
-		posOffsetYPct:  ui.NewSignal(float64(cfg.PanelOffsetYPct)),
-		customX:        ui.NewSignal(cfg.PanelCustomX),
-		customY:        ui.NewSignal(cfg.PanelCustomY),
-		customXInput:   ui.NewSignal(strconv.Itoa(cfg.PanelCustomX)),
-		customYInput:   ui.NewSignal(strconv.Itoa(cfg.PanelCustomY)),
-		silentStartup:  ui.NewSignal(cfg.SilentStartup),
-		hideBlur:       ui.NewSignal(cfg.HideOnBlur),
-		openLogin:      ui.NewSignal(false),
-		autoClip:       ui.NewSignal(strconv.Itoa(cfg.AutoAttachClipboardSec)),
-		maxClip:        ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
-		extraDirs:      ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
-		excludedApps:   ui.NewSignal(strings.Join(cfg.ExcludedAppPatterns, "\n")),
-		mainKey:        ui.NewSignal(mainParsed),
-		superKey:       ui.NewSignal(superParsed),
-		toolKeys:       tKeys,
-		toolFilter:     ui.NewSignal(""),
-		featEnabledSig: enabledMap,
-		featPinnedSig:  pinnedMap,
-		featAliasSig:   aliasMap,
-		updChannel:     ui.NewSignal(string(updater.NormalizeChannel(cfg.UpdateChannel))),
-		updStatus:      ui.NewSignal(""),
-		updDetail:      ui.NewSignal(""),
-		updErr:         ui.NewSignal(false),
-		updBusy:        ui.NewSignal(false),
-		updResult:      ui.NewSignal[*updater.Result](nil),
-		updCand:        ui.NewSignalFunc(updater.CandidateAsset{}, nil),
-		updDownloaded:  ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
-		updNeedSudo:    ui.NewSignal(false),
-		updSudoPass:    ui.NewSignal(""),
-		updEnv:         ui.NewSignalFunc(updater.DetectRuntimeEnvironment(), nil),
-		bangPrefix:     ui.NewSignal(""),
-		bangName:       ui.NewSignal(""),
-		bangURL:        ui.NewSignal(""),
-		bangsList:      ui.NewSignalFunc(slices.Clone(cfg.WebBangs), nil),
-		oss:            newOSSSettingsState(cfg),
+		cfgStore:         cfgStore,
+		registry:         registry,
+		hooks:            hooks,
+		confirmCtrl:      uikit.NewConfirmController(),
+		section:          ui.NewSignal("general"),
+		langMode:         ui.NewSignal(cfg.Language),
+		themeMode:        ui.NewSignal(cfg.ThemeMode),
+		themeScheme:      ui.NewSignal(cfg.ThemeScheme),
+		zoomPct:          ui.NewSignal(strconv.Itoa(cfg.UIZoomPct)),
+		posMode:          ui.NewSignal(cfg.PanelPositionMode),
+		posOffsetYPct:    ui.NewSignal(float64(cfg.PanelOffsetYPct)),
+		customX:          ui.NewSignal(cfg.PanelCustomX),
+		customY:          ui.NewSignal(cfg.PanelCustomY),
+		customXInput:     ui.NewSignal(strconv.Itoa(cfg.PanelCustomX)),
+		customYInput:     ui.NewSignal(strconv.Itoa(cfg.PanelCustomY)),
+		customXYErr:      ui.NewSignal(""),
+		silentStartup:    ui.NewSignal(cfg.SilentStartup),
+		hideBlur:         ui.NewSignal(cfg.HideOnBlur),
+		openLogin:        ui.NewSignal(false),
+		autoClip:         ui.NewSignal(strconv.Itoa(cfg.AutoAttachClipboardSec)),
+		maxClip:          ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
+		extraDirs:        ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
+		excludedApps:     ui.NewSignal(strings.Join(cfg.ExcludedAppPatterns, "\n")),
+		mainKey:          ui.NewSignal(mainParsed),
+		superKey:         ui.NewSignal(superParsed),
+		toolKeys:         tKeys,
+		toolFilter:       ui.NewSignal(""),
+		featEnabledSig:   enabledMap,
+		featPinnedSig:    pinnedMap,
+		featAliasSig:     aliasMap,
+		updChannel:       ui.NewSignal(string(updater.NormalizeChannel(cfg.UpdateChannel))),
+		updStatus:        ui.NewSignal(""),
+		updDetail:        ui.NewSignal(""),
+		updErr:           ui.NewSignal(false),
+		updBusy:          ui.NewSignal(false),
+		updDownloading:   ui.NewSignal(false),
+		updProgressPct:   ui.NewSignal[float32](0),
+		updResult:        ui.NewSignal[*updater.Result](nil),
+		updCand:          ui.NewSignalFunc(updater.CandidateAsset{}, nil),
+		updDownloaded:    ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
+		updNeedSudo:      ui.NewSignal(false),
+		updSudoOpen:      ui.NewSignal(false),
+		updSudoPass:      ui.NewSignal(""),
+		updSudoRemember:  ui.NewSignal(false),
+		updSudoErr:       ui.NewSignal(""),
+		updTargetSummary: ui.NewSignal(""),
+		updEnv:           ui.NewSignalFunc(updater.DetectRuntimeEnvironment(), nil),
+		bangPrefix:       ui.NewSignal(""),
+		bangName:         ui.NewSignal(""),
+		bangURL:          ui.NewSignal(""),
+		bangFormErr:      ui.NewSignal(""),
+		bangsList:        ui.NewSignalFunc(slices.Clone(cfg.WebBangs), nil),
+		oss:              newOSSSettingsState(cfg),
 	}
 	return sc
+}
+
+func (sc *SettingsController) cancelUpdateDownload() {
+	sc.updDlMu.Lock()
+	cancel := sc.updDlCancel
+	sc.updDlCancel = nil
+	sc.updDlMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // SyncPanelCoords updates the displayed custom X/Y coordinates when the user drags the main panel live.
@@ -235,6 +265,7 @@ func (sc *SettingsController) SyncPanelCoords(mode string, x, y int) {
 	sc.customY.Set(y)
 	sc.customXInput.Set(strconv.Itoa(x))
 	sc.customYInput.Set(strconv.Itoa(y))
+	sc.customXYErr.Set("")
 }
 
 // selectPositionMode commits an explicit user click on one of the four position strategy chips
@@ -261,6 +292,7 @@ func (sc *SettingsController) selectPositionMode(mode string) {
 		}
 	})
 	sc.posMode.Set(mode)
+	sc.customXYErr.Set("")
 	if needSync {
 		sc.customX.Set(syncX)
 		sc.customY.Set(syncY)
@@ -279,10 +311,50 @@ func (sc *SettingsController) RefreshOpenAtLogin() {
 	sc.suppressLoginWatch = false
 }
 
+func (sc *SettingsController) mountSudoCredentialModal() {
+	ui.Dynamic(func() {
+		_ = i18n.LangSignal.Get()
+		target := sc.updTargetSummary.Get()
+		dialog.CredentialPrompt(dialog.CredentialConfig{
+			Open:                sc.updSudoOpen,
+			Password:            sc.updSudoPass,
+			Remember:            sc.updSudoRemember,
+			ErrorText:           sc.updSudoErr,
+			Title:               i18n.T("管理员权限验证", "Administrator Authorization"),
+			TargetSummary:       target,
+			PasswordLabel:       i18n.T("当前系统登录密码", "System Administrator Password"),
+			PasswordPlaceholder: i18n.T("输入密码以授权安装软件包更新…", "Enter your password to authorize package update…"),
+			SubmitLabel:         i18n.T("授权并安装", "Authorize & Install"),
+			CancelLabel:         i18n.T("取消", "Cancel"),
+			CloseTooltip:        i18n.T("关闭对话框 (Esc)", "Close (Esc)"),
+			Width:               440,
+			OnSubmit: func(res dialog.CredentialResult) {
+				pw := res.Password
+				if !res.Remember {
+					sc.updSudoPass.Set("")
+				}
+				dl := sc.updDownloaded.Peek()
+				if dl == nil || sc.updApplyFn == nil {
+					return
+				}
+				sc.updSudoErr.Set("")
+				sc.updApplyFn(*dl, pw)
+			},
+			OnCancel: func() {
+				sc.updSudoPass.Set("")
+			},
+		})
+	})
+}
+
 // View renders the solid opaque sharp-cornered two-column Settings & Tool Management window.
 func (sc *SettingsController) View() {
 	c := ui.Current()
 	uikit.ApplyRootSurface(c, false)
+	if sc.confirmCtrl != nil {
+		sc.confirmCtrl.Mount()
+	}
+	sc.mountSudoCredentialModal()
 
 	sc.installWatchers(c)
 
@@ -306,12 +378,11 @@ func (sc *SettingsController) View() {
 					sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
 					sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
 					sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
-					sc.renderNavButton("oss", uikit.IconCloud, "便签与 OSS 同步", "Notes & OSS Sync")
+					sc.renderNavButton("oss", uikit.IconCloud, "便签与云同步", "Notes & OSS Sync")
 					sc.renderNavButton("data", uikit.IconFolder, "索引与关于", "Index & About")
 				})
 
-			// Right Content Column modeled directly on `examples/liquid-glass/main.go:166-174`
-			// (clean non-overlapping header row above Divider + ScrollView so scrolled cards never smear text).
+			// Right Content Column (clean non-overlapping header row above Divider + ScrollView).
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
 				ui.Row().
 					Style(
@@ -345,9 +416,9 @@ func (sc *SettingsController) View() {
 								return "Web Search Bangs"
 							case "oss":
 								if zh {
-									return "便签存储与 OSS 对象存储同步"
+									return "便签存储与对象存储云同步"
 								}
-								return "Markdown Notes Storage & OSS Cloud Sync"
+								return "Markdown Notes Storage & Cloud Sync"
 							case "data":
 								if zh {
 									return "索引、存储管理与关于"
@@ -363,12 +434,27 @@ func (sc *SettingsController) View() {
 
 						ui.Show(func() bool { return sc.section.Get() == "bangs" }, func() {
 							uikit.SecondaryButtonSM(i18n.TFunc("恢复默认规则", "Reset Defaults"), func() {
-								defaults := store.DefaultWebBangs()
-								_ = sc.cfgStore.Update(func(cfg *store.Config) {
-									cfg.WebBangs = slices.Clone(defaults)
+								prevBangs := slices.Clone(sc.bangsList.Peek())
+								sc.confirmCtrl.Ask(uikit.ConfirmRequest{
+									Title:        i18n.T("恢复默认网页快搜规则？", "Reset Web Search Bangs to Defaults?"),
+									Message:      i18n.T("这会将当前网页快搜列表重置为出厂默认搜索引擎指令。", "This will replace your current web search bangs with the built-in default search engines."),
+									Impact:       fmt.Sprintf(i18n.T("当前共 %d 条搜索指令，所有新增或修改的自定义规则将被覆盖（重置后支持一键撤销）。", "Currently %d search bangs configured; custom additions or edits will be overwritten (Undo available)."), len(prevBangs)),
+									Severity:     dialog.SeverityWarning,
+									ConfirmLabel: i18n.T("确认重置", "Reset Bangs"),
+									OnConfirm: func() {
+										defaults := store.DefaultWebBangs()
+										_ = sc.cfgStore.Update(func(cfg *store.Config) {
+											cfg.WebBangs = slices.Clone(defaults)
+										})
+										sc.bangsList.Set(defaults)
+										uikit.NotifyUndo(c, i18n.T("已恢复默认网页快搜规则", "Restored default web bangs"), i18n.T("撤销", "Undo"), func() {
+											_ = sc.cfgStore.Update(func(cfg *store.Config) {
+												cfg.WebBangs = slices.Clone(prevBangs)
+											})
+											sc.bangsList.Set(slices.Clone(prevBangs))
+										})
+									},
 								})
-								sc.bangsList.Set(defaults)
-								c.Toast(i18n.T("已恢复默认网页快搜", "Restored default web bangs"))
 							})
 						})
 					})
@@ -401,6 +487,7 @@ func (sc *SettingsController) View() {
 
 func (sc *SettingsController) renderNavButton(key string, icon *ui.SVG, zh, en string) {
 	ui.ButtonBase().
+		Focusable().
 		Label(en).
 		OnClick(func() { sc.section.Set(key) }).
 		Style(s.Dynamic(func() s.Attr {
@@ -527,7 +614,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 			return
 		}
 		if err := sc.hooks.SetOpenAtLogin(val); err != nil {
-			c.Toast(i18n.T("自启动设置失败: ", "Login item failed: ") + err.Error())
+			uikit.NotifyError(c, i18n.T("自启动设置失败: ", "Login item failed: ")+err.Error())
 		}
 	})
 
@@ -569,7 +656,7 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 }
 
 func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
-	// 1. Language, `nothing` OKLab Theme & UI Zoom Card
+	// 1. Language, Theme & UI Zoom Card
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			zh := i18n.IsZH()
@@ -607,7 +694,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			})
 		})
 
-		// `nothing/theme` Featured OKLab Scheme Chips + Full Select
+		// Featured Color Scheme Chips + Full Select
 		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text(i18n.TFunc("配色方案", "Color Scheme")).Style(s.Grow(1), s.MinWidth(160), s.FontSize(12.5))
 			featured := theme.Featured()
@@ -626,7 +713,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			})
 		})
 
-		// UI Zoom (from `nothing/components.ZoomController`)
+		// UI Zoom
 		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text(i18n.TFunc("界面缩放比例", "Interface Zoom Scale")).Style(s.Grow(1), s.MinWidth(150), s.FontSize(12.5))
 			ui.SelectNamed(sc.zoomPct, []string{"80", "90", "100", "110", "125", "150"}, func(v string) string {
@@ -646,7 +733,7 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			}
 			title, sub := "Summon Position & Drag Memory", "Drag the lightning icon on the search bar, pick a preset, or enter exact X/Y coordinates"
 			if zh {
-				title, sub = "主搜索框唤起位置调节", "切换下方策略、拖动高度滑块或输入坐标将实时预览主搜索框位置；也可直接按住主搜索框左侧闪电图标拖动"
+				title, sub = "主搜索框唤起位置调节", "切换下方策略、调节百分比或输入坐标将实时预览主搜索框位置；也可直接按住主搜索框左侧闪电图标拖动"
 			}
 			uikit.SectionHeader(uikit.IconDisplay, title, sub, func() {
 				if sc.hooks.PreviewMainPanel != nil {
@@ -681,22 +768,31 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			})
 		})
 
+		// UI6 Direct Manipulation Parity: synchronized slider + -/+ steppers + numeric % input
 		ui.Show(func() bool { return sc.posMode.Get() == store.PositionTopCenter }, func() {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
-				ui.Text(i18n.TFunc("屏幕顶部垂直偏移比例 (1% - 75%)", "Vertical Offset from Top (1% - 75%)")).Style(s.Grow(1), s.FontSize(12.5))
-				uikit.SquareSlider(sc.posOffsetYPct, 1, 75, "Vertical Position", s.Width(180))
-				ui.Text(func() string {
-					return fmt.Sprintf("%.0f%%", sc.posOffsetYPct.Get())
-				}).Style(s.Width(44), s.Font("monospace"), s.FontWeight(s.Bold))
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.TFunc("屏幕顶部垂直偏移比例 (1% - 75%)", "Vertical Offset from Top (1% - 75%)")).Style(s.Grow(1), s.MinWidth(180), s.FontSize(12.5))
+				uikit.SliderWithInput(sc.posOffsetYPct, 1, 75, 1, "%", "Vertical Position", 156)
 			})
 		})
 
 		ui.Show(func() bool { return sc.posMode.Get() == store.PositionCustom }, func() {
-			applyCustomXY := func() {
-				nx, errX := strconv.Atoi(strings.TrimSpace(sc.customXInput.Peek()))
-				ny, errY := strconv.Atoi(strings.TrimSpace(sc.customYInput.Peek()))
+			validateXY := func() (int, int, bool) {
+				rawX := strings.TrimSpace(sc.customXInput.Peek())
+				rawY := strings.TrimSpace(sc.customYInput.Peek())
+				nx, errX := strconv.Atoi(rawX)
+				ny, errY := strconv.Atoi(rawY)
 				if errX != nil || errY != nil {
-					c.Toast(i18n.T("请输入有效的整数 X / Y 屏幕像素坐标", "Enter valid integer X / Y screen pixel coordinates"))
+					sc.customXYErr.Set(i18n.T("请输入有效的整数 X / Y 屏幕像素坐标（例如 360 与 180）", "Enter valid integer X / Y screen pixel coordinates (e.g. 360 and 180)"))
+					return 0, 0, false
+				}
+				sc.customXYErr.Set("")
+				return nx, ny, true
+			}
+
+			applyCustomXY := func() {
+				nx, ny, ok := validateXY()
+				if !ok {
 					return
 				}
 				sc.customX.Set(nx)
@@ -713,42 +809,67 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			}
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-					ui.Text(func() string {
-						if i18n.IsZH() {
-							return fmt.Sprintf("当前记忆坐标: X = %d, Y = %d", sc.customX.Get(), sc.customY.Get())
-						}
-						return fmt.Sprintf("Saved coordinates: X = %d, Y = %d", sc.customX.Get(), sc.customY.Get())
-					}).Style(s.Grow(1), s.MinWidth(180), s.Font("monospace"), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string {
+					if i18n.IsZH() {
+						return fmt.Sprintf("当前记忆坐标: X = %d, Y = %d", sc.customX.Get(), sc.customY.Get())
+					}
+					return fmt.Sprintf("Saved coordinates: X = %d, Y = %d", sc.customX.Get(), sc.customY.Get())
+				}).Style(s.Font("monospace"), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 					ui.Text("X:").Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Bold))
-					ui.TextInput(sc.customXInput).
+					xInp := ui.TextInput(sc.customXInput).
 						Placeholder("X").
-						OnSubmit(applyCustomXY).
-						Label("Custom X").
-						Style(s.Width(84), uikit.SquareControl)
+						OnSubmit(applyCustomXY)
+					xInp.OnFocus(func(focused bool) {
+						if !focused && strings.TrimSpace(sc.customXInput.Peek()) != "" {
+							_, _, _ = validateXY()
+						}
+					}).Label("Custom X").Style(s.Width(84), uikit.SquareControl)
 
 					ui.Text("Y:").Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Bold))
-					ui.TextInput(sc.customYInput).
+					yInp := ui.TextInput(sc.customYInput).
 						Placeholder("Y").
-						OnSubmit(applyCustomXY).
-						Label("Custom Y").
-						Style(s.Width(84), uikit.SquareControl)
+						OnSubmit(applyCustomXY)
+					yInp.OnFocus(func(focused bool) {
+						if !focused && strings.TrimSpace(sc.customYInput.Peek()) != "" {
+							_, _, _ = validateXY()
+						}
+					}).Label("Custom Y").Style(s.Width(84), uikit.SquareControl)
 
-					uikit.PrimaryButtonSM(i18n.TFunc("应用坐标", "Apply X/Y"), applyCustomXY)
+					ui.Dynamic(func() {
+						_ = i18n.LangSignal.Get()
+						empty := strings.TrimSpace(sc.customXInput.Get()) == "" || strings.TrimSpace(sc.customYInput.Get()) == ""
+						uikit.Button(button.Options{
+							Label:          i18n.T("应用坐标", "Apply X/Y"),
+							Variant:        button.VariantPrimary,
+							Size:           button.SizeSM,
+							Disabled:       empty,
+							DisabledReason: i18n.T("请先输入 X 与 Y 整数像素坐标", "Enter both X and Y pixel coordinates first"),
+							OnClick:        applyCustomXY,
+						})
+					})
+
 					uikit.SecondaryButtonSM(i18n.TFunc("重置为居中偏上", "Reset to Top Center"), func() {
 						_ = sc.cfgStore.Update(func(cfg *store.Config) {
 							cfg.PanelOffsetYPct = 22
 							cfg.PanelPositionMode = store.PositionTopCenter
 							cfg.HasCustomPanelPos = false
 						})
+						sc.customXYErr.Set("")
 						sc.posOffsetYPct.Set(22)
 						sc.posMode.Set(store.PositionTopCenter)
 						if sc.hooks.RepositionPanel != nil {
 							sc.hooks.RepositionPanel()
 						}
-						c.Toast(i18n.T("已重置主搜索框唤起位置", "Reset summon position to Top Center"))
+						uikit.Notify(c, i18n.T("已重置主搜索框唤起位置", "Reset summon position to Top Center"))
 					})
+				})
+
+				ui.Dynamic(func() {
+					if errText := sc.customXYErr.Get(); errText != "" {
+						uikit.InlineAlertDismissible(errText, true, func() { sc.customXYErr.Set("") })
+					}
 				})
 			})
 		})
@@ -862,28 +983,28 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 			func(accel string) {
 				if sc.hooks.RebindMainHotkey != nil {
 					if err := sc.hooks.RebindMainHotkey(accel); err != nil {
-						c.Toast(formatShortcutError(err))
+						uikit.NotifyError(c, formatShortcutError(err))
 						return
 					}
 				}
 				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.MainShortcut = accel })
-				c.Toast(i18n.T("已更新主搜索栏快捷键: ", "Updated Main Launcher shortcut: ") + accel)
+				uikit.Notify(c, i18n.T("已更新主搜索栏快捷键: ", "Updated Main Launcher shortcut: ")+accel)
 			},
 		)
 
 		sc.renderRecorderRow(
-			"呼出 / 关闭光标跟随超级面板 (Super Panel)", "Summon / Close Cursor Super Panel",
+			"呼出 / 关闭光标跟随超级面板", "Summon / Close Cursor Super Panel",
 			sc.superKey,
 			"Alt+Shift+C",
 			func(accel string) {
 				if sc.hooks.RebindSuperHotkey != nil {
 					if err := sc.hooks.RebindSuperHotkey(accel); err != nil {
-						c.Toast(formatShortcutError(err))
+						uikit.NotifyError(c, formatShortcutError(err))
 						return
 					}
 				}
 				_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.SuperPanelShortcut = accel })
-				c.Toast(i18n.T("已更新超级面板快捷键", "Updated Super Panel shortcut"))
+				uikit.Notify(c, i18n.T("已更新超级面板快捷键", "Updated Super Panel shortcut"))
 			},
 		)
 	}, s.Gap(10))
@@ -902,7 +1023,7 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 				func(accel string) {
 					if sc.hooks.RebindToolHotkey != nil {
 						if err := sc.hooks.RebindToolHotkey(targetCopy.Code, accel); err != nil {
-							c.Toast(formatShortcutError(err))
+							uikit.NotifyError(c, formatShortcutError(err))
 							return
 						}
 					}
@@ -913,7 +1034,7 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 							cfg.FeatureShortcuts[targetCopy.Code] = accel
 						}
 					})
-					c.Toast(i18n.T("已保存工具快捷键", "Updated tool hotkey"))
+					uikit.Notify(c, i18n.T("已保存工具快捷键", "Updated tool hotkey"))
 				},
 			)
 		}
@@ -978,11 +1099,22 @@ func (sc *SettingsController) renderRecorderRow(labelZH, labelEN string, sig *ui
 			rec.Style(uikit.SquareControl)
 		})
 		if defaultAccel != "" {
-			uikit.SecondaryButtonSM(i18n.TFunc("默认", "Default"), func() {
-				if ks, err := ui.ParseKeyShortcut(defaultAccel); err == nil {
-					sig.Set(ks)
-					onCommit(defaultAccel)
-				}
+			ui.Dynamic(func() {
+				_ = i18n.LangSignal.Get()
+				alreadyDefault := strings.EqualFold(sig.Get().Accelerator(), defaultAccel)
+				uikit.Button(button.Options{
+					Label:          i18n.T("默认", "Default"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       alreadyDefault,
+					DisabledReason: i18n.T("当前已使用默认快捷键", "Already set to default shortcut"),
+					OnClick: func() {
+						if ks, err := ui.ParseKeyShortcut(defaultAccel); err == nil {
+							sig.Set(ks)
+							onCommit(defaultAccel)
+						}
+					},
+				})
 			})
 		}
 	})
@@ -1002,7 +1134,38 @@ func (sc *SettingsController) renderToolsPage(c *ui.Context) {
 		"Filter built-in features or keywords…",
 	), nil)
 
-	for _, man := range sc.registry.Manifests() {
+	manifests := sc.registry.Manifests()
+	totalFeatures := 0
+	for _, man := range manifests {
+		totalFeatures += len(man.Features)
+	}
+
+	ui.Dynamic(func() {
+		_ = i18n.LangSignal.Get()
+		q := strings.ToLower(strings.TrimSpace(sc.toolFilter.Get()))
+		if q == "" {
+			return
+		}
+		matched := 0
+		for _, man := range manifests {
+			for _, feat := range man.Features {
+				if featureMatchesQuery(feat, q) {
+					matched++
+				}
+			}
+		}
+		uikit.FilterSummaryBar(matched, totalFeatures, 0, "", func() {
+			sc.toolFilter.Set("")
+		})
+		if matched == 0 {
+			uikit.Card(func() {
+				ui.Text(i18n.T("未找到与当前筛选条件匹配的内建功能。", "No built-in tools match the current filter.")).
+					Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+			})
+		}
+	})
+
+	for _, man := range manifests {
 		mCopy := man
 		for _, feat := range mCopy.Features {
 			if sc.featEnabledSig[feat.Code] == nil {
@@ -1089,13 +1252,13 @@ func (sc *SettingsController) renderToolsPage(c *ui.Context) {
 									Placeholder(i18n.TFunc("多个关键字用逗号分隔（如 j, 格式化）…", "Comma-separated keywords (e.g. fmt, j)…")).
 									OnSubmit(func() {
 										saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
-										c.Toast(i18n.T("已保存触发词", "Saved aliases"))
+										uikit.Notify(c, i18n.T("已保存触发词", "Saved aliases"))
 									}).
 									Label("Aliases for "+fCopy.Code).
 									Style(s.Grow(1), uikit.SquareControl)
 								uikit.SecondaryButtonSM(i18n.TFunc("保存", "Save"), func() {
 									saveAliases(sc.cfgStore, fCopy.Code, aliasSig.Peek())
-									c.Toast(i18n.T("已保存触发词", "Saved aliases"))
+									uikit.Notify(c, i18n.T("已保存触发词", "Saved aliases"))
 								})
 							})
 						})
@@ -1129,50 +1292,91 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 		"Type `<prefix> <query>` in the Main Search Bar (e.g. `gh linux` or `g weather`) to search immediately.",
 	)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
+	validateBangFields := func() (string, string, string, string) {
+		p := strings.TrimSpace(sc.bangPrefix.Peek())
+		n := strings.TrimSpace(sc.bangName.Peek())
+		u := strings.TrimSpace(sc.bangURL.Peek())
+		lowU := strings.ToLower(u)
+		switch {
+		case p == "" || n == "" || u == "":
+			return p, n, u, i18n.T("请完整填写前缀、显示名称与搜索网址模板。", "Please fill in prefix, display name, and search URL template.")
+		case !strings.HasPrefix(lowU, "https://") && !strings.HasPrefix(lowU, "http://"):
+			return p, n, u, i18n.T("搜索网址模板必须以 https:// 或 http:// 开头。", "URL template must start with https:// or http://.")
+		case !strings.Contains(u, "%s"):
+			return p, n, u, i18n.T("搜索网址模板必须包含 %s 作为搜索词占位符（例如 https://example.com/search?q=%s）。", "URL template must include %s as the query placeholder (e.g. https://example.com/search?q=%s).")
+		default:
+			return p, n, u, ""
+		}
+	}
+
+	submitBang := func() {
+		p, n, u, errMsg := validateBangFields()
+		if errMsg != "" {
+			sc.bangFormErr.Set(errMsg)
+			return
+		}
+		sc.bangFormErr.Set("")
+		var updatedBangs []store.WebBang
+		_ = sc.cfgStore.Update(func(cfg *store.Config) {
+			idx := slices.IndexFunc(cfg.WebBangs, func(b store.WebBang) bool { return strings.EqualFold(b.Prefix, p) })
+			if idx >= 0 {
+				cfg.WebBangs[idx] = store.WebBang{Prefix: p, Name: n, URLTemplate: u}
+			} else {
+				cfg.WebBangs = append(cfg.WebBangs, store.WebBang{Prefix: p, Name: n, URLTemplate: u})
+			}
+			updatedBangs = slices.Clone(cfg.WebBangs)
+		})
+		sc.bangsList.Set(updatedBangs)
+		sc.bangPrefix.Set("")
+		sc.bangName.Set("")
+		sc.bangURL.Set("")
+		uikit.Notify(c, i18n.T("已保存网页快搜: ", "Saved web bang: ")+p)
+	}
+
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			uikit.SectionHeader(uikit.IconPlus, i18n.T("新增自定义搜索指令", "Add Custom Web Bang"), "", nil)
 		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.TextInput(sc.bangPrefix).Placeholder(i18n.TFunc("前缀 (如 npm)", "Prefix (e.g. npm)")).Label("Bang prefix").Style(s.Width(120), uikit.SquareControl)
-			ui.TextInput(sc.bangName).Placeholder(i18n.TFunc("显示名称", "Display Name")).Label("Bang name").Style(s.Width(150), uikit.SquareControl)
-			ui.TextInput(sc.bangURL).Placeholder("https://www.npmjs.com/search?q=%s").Label("Bang URL template").Style(s.Grow(1), uikit.SquareControl)
-			uikit.PrimaryButton(i18n.TFunc("添加", "Add"), func() {
-				p := strings.TrimSpace(sc.bangPrefix.Peek())
-				n := strings.TrimSpace(sc.bangName.Peek())
-				u := strings.TrimSpace(sc.bangURL.Peek())
-				lowU := strings.ToLower(u)
-				if p == "" || n == "" || !strings.Contains(u, "%s") || (!strings.HasPrefix(lowU, "https://") && !strings.HasPrefix(lowU, "http://")) {
-					c.Toast(i18n.T("请填写前缀、名称以及包含 %s 的 http(s) URL", "Provide prefix, name, and http(s) URL containing %s"))
-					return
+			ui.TextInput(sc.bangPrefix).
+				Placeholder(i18n.TFunc("前缀 (如 npm)", "Prefix (e.g. npm)")).
+				OnSubmit(submitBang).
+				Label("Bang prefix").
+				Style(s.Width(120), uikit.SquareControl)
+			ui.TextInput(sc.bangName).
+				Placeholder(i18n.TFunc("显示名称", "Display Name")).
+				OnSubmit(submitBang).
+				Label("Bang name").
+				Style(s.Width(150), uikit.SquareControl)
+			uInp := ui.TextInput(sc.bangURL).
+				Placeholder("https://www.npmjs.com/search?q=%s").
+				OnSubmit(submitBang)
+			uInp.OnFocus(func(focused bool) {
+				if !focused && strings.TrimSpace(sc.bangURL.Peek()) != "" {
+					_, _, _, errMsg := validateBangFields()
+					sc.bangFormErr.Set(errMsg)
 				}
-				var updatedBangs []store.WebBang
-				_ = sc.cfgStore.Update(func(cfg *store.Config) {
-					idx := slices.IndexFunc(cfg.WebBangs, func(b store.WebBang) bool { return strings.EqualFold(b.Prefix, p) })
-					if idx >= 0 {
-						cfg.WebBangs[idx] = store.WebBang{Prefix: p, Name: n, URLTemplate: u}
-					} else {
-						cfg.WebBangs = append(cfg.WebBangs, store.WebBang{Prefix: p, Name: n, URLTemplate: u})
-					}
-					updatedBangs = slices.Clone(cfg.WebBangs)
-				})
-				sc.bangsList.Set(updatedBangs)
-				sc.bangPrefix.Set("")
-				sc.bangName.Set("")
-				sc.bangURL.Set("")
-				c.Toast(i18n.T("已保存网页快搜: ", "Saved web bang: ") + p)
-			})
+			}).Label("Bang URL template").Style(s.Grow(1), uikit.SquareControl)
+
+			uikit.PrimaryButton(i18n.TFunc("添加", "Add"), submitBang)
+		})
+
+		ui.Dynamic(func() {
+			if errMsg := sc.bangFormErr.Get(); errMsg != "" {
+				uikit.InlineAlertDismissible(errMsg, true, func() { sc.bangFormErr.Set("") })
+			}
 		})
 	}, s.Gap(8))
 
 	ui.For(sc.bangsList, func(b store.WebBang) string { return b.Prefix + "|" + b.URLTemplate }, func(bCopy store.WebBang) {
 		ui.Row().Style(uikit.CardRow).Children(func() {
 			uikit.StatusBadge(bCopy.Prefix, components.ToneAccent)
-			ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 				ui.Text(bCopy.Name).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 				ui.Text(bCopy.URLTemplate).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			})
 			uikit.DangerButtonSM(i18n.TFunc("删除", "Remove"), func() {
+				prevList := slices.Clone(sc.bangsList.Peek())
 				var updatedBangs []store.WebBang
 				_ = sc.cfgStore.Update(func(cfg *store.Config) {
 					cfg.WebBangs = slices.DeleteFunc(cfg.WebBangs, func(x store.WebBang) bool {
@@ -1181,6 +1385,12 @@ func (sc *SettingsController) renderBangsPage(c *ui.Context) {
 					updatedBangs = slices.Clone(cfg.WebBangs)
 				})
 				sc.bangsList.Set(updatedBangs)
+				uikit.NotifyUndo(c, i18n.T("已移除搜索指令: ", "Removed web bang: ")+bCopy.Prefix, i18n.T("撤销", "Undo"), func() {
+					_ = sc.cfgStore.Update(func(cfg *store.Config) {
+						cfg.WebBangs = slices.Clone(prevList)
+					})
+					sc.bangsList.Set(slices.Clone(prevList))
+				})
 			})
 		})
 	})
@@ -1231,15 +1441,28 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 		normVer = "v" + updater.NormalizeVersion(curVer)
 	}
 
-	// 1. Software Updates Card (clean two-column Settings layout with header action buttons)
+	// 1. Software Updates Card (with modal CredentialPrompt for privilege escalation & cancellable download)
 	uikit.Card(func() {
+		openSudoModal := func(upd updater.DownloadedUpdate, authFailed bool) {
+			sc.updNeedSudo.Set(true)
+			sc.updSudoRemember.Set(false)
+			if authFailed {
+				sc.updSudoErr.Set(i18n.T("密码验证未通过或权限不足，请重新输入当前系统登录密码。", "Authentication failed or permission was denied. Please try again."))
+			} else {
+				sc.updSudoErr.Set("")
+			}
+			sc.updTargetSummary.Set(fmt.Sprintf("%s  ·  %s", upd.Asset.Name, friendlyInstallFormatLabel(upd.Env)))
+			sc.updSudoOpen.Set(true)
+		}
+
 		runApply := func(upd updater.DownloadedUpdate, sudoPass string) {
 			sc.updBusy.Set(true)
+			sc.updDownloading.Set(false)
 			sc.updErr.Set(false)
 			if sudoPass != "" {
 				sc.updStatus.Set(i18n.T("正在授权并安装更新…", "Authorizing and installing update…"))
 			} else if updater.RequiresElevation(upd.Env, upd.Format) {
-				sc.updStatus.Set(i18n.T("正在请求管理员权限以完成安装（如系统弹窗请点击授权）…", "Requesting administrator permission to install update…"))
+				sc.updStatus.Set(i18n.T("正在请求管理员权限以完成安装…", "Requesting administrator permission to install update…"))
 			} else {
 				sc.updStatus.Set(i18n.T("安装包校验通过，正在应用更新…", "Checksum verified; installing update…"))
 			}
@@ -1253,21 +1476,23 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					sc.updSudoPass.Set("")
 					if aErr != nil {
 						if errors.Is(aErr, updater.ErrElevationRequired) {
-							sc.updNeedSudo.Set(true)
-							sc.updErr.Set(true)
+							sc.updErr.Set(sudoPass != "")
 							if sudoPass != "" {
-								sc.updStatus.Set(i18n.T("密码验证未通过或权限不足，请重新输入当前系统登录密码。", "Authentication failed or permission was denied. Please re-enter your password."))
+								sc.updStatus.Set(i18n.T("密码验证未通过或权限不足，请重新授权以完成升级。", "Authentication failed or permission was denied. Authorize to continue."))
 							} else {
-								sc.updStatus.Set(i18n.T("升级系统目录中的软件包需要管理员授权，请在下方输入系统密码继续。", "Administrator authorization is required to update this installation. Enter your password below."))
+								sc.updStatus.Set(i18n.T("升级系统目录中的软件包需要管理员授权。", "Administrator authorization is required to update this installation."))
 							}
+							openSudoModal(upd, sudoPass != "")
 							return
 						}
 						sc.updNeedSudo.Set(false)
+						sc.updSudoOpen.Set(false)
 						sc.updErr.Set(true)
 						sc.updStatus.Set(i18n.T("安装失败：", "Install failed: ") + aErr.Error())
 						return
 					}
 					sc.updNeedSudo.Set(false)
+					sc.updSudoOpen.Set(false)
 					sc.updDownloaded.Set(nil)
 					sc.updErr.Set(false)
 					if res.ExternalAsync {
@@ -1288,6 +1513,7 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 				})
 			}()
 		}
+		sc.updApplyFn = runApply
 
 		checkUpdates := func() {
 			if sc.updBusy.Peek() {
@@ -1295,8 +1521,11 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			}
 			ch := updater.NormalizeChannel(sc.updChannel.Peek())
 			sc.updBusy.Set(true)
+			sc.updDownloading.Set(false)
+			sc.updProgressPct.Set(0)
 			sc.updErr.Set(false)
 			sc.updNeedSudo.Set(false)
+			sc.updSudoOpen.Set(false)
 			sc.updDownloaded.Set(nil)
 			sc.updStatus.Set(i18n.T("正在检查最新版本…", "Checking for latest release…"))
 			sc.updDetail.Set("")
@@ -1382,11 +1611,17 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 					_ = desktop.Shell.OpenExternal(url)
 				})
 				ui.Dynamic(func() {
-					if sc.updBusy.Get() {
-						uikit.LoadingButtonSM(i18n.T("检查中…", "Working…"))
-						return
-					}
-					uikit.PrimaryButtonSM(i18n.TFunc("检查更新", "Check for Updates"), checkUpdates)
+					_ = i18n.LangSignal.Get()
+					busy := sc.updBusy.Get()
+					uikit.Button(button.Options{
+						Label:          i18n.T("检查更新", "Check for Updates"),
+						LoadingLabel:   i18n.T("正在处理…", "Working…"),
+						LoadingTooltip: i18n.T("正在检查或下载更新包", "Checking or downloading software update"),
+						Variant:        button.VariantPrimary,
+						Size:           button.SizeSM,
+						Loading:        busy,
+						OnClick:        checkUpdates,
+					})
 				})
 			})
 		})
@@ -1422,19 +1657,22 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 			})
 		})
 
-		// Dynamic inset status / download / package selector / elevation box
+		// Dynamic inset status / cancellable download progress / package selector box
 		ui.Dynamic(func() {
+			_ = i18n.LangSignal.Get()
 			msg := sc.updStatus.Get()
 			det := sc.updDetail.Get()
 			isErr := sc.updErr.Get()
 			res := sc.updResult.Get()
 			busy := sc.updBusy.Get()
+			downloading := sc.updDownloading.Get()
+			pct := sc.updProgressPct.Get()
 			cand := sc.updCand.Get()
 			needSudo := sc.updNeedSudo.Get()
 			dl := sc.updDownloaded.Get()
 
 			hasUpdateAction := res != nil && res.Status == updater.StatusUpdateAvailable && cand.Asset.DownloadURL != "" && !busy
-			if msg == "" && det == "" && !hasUpdateAction && !needSudo {
+			if msg == "" && det == "" && !hasUpdateAction && !needSudo && !downloading {
 				return
 			}
 
@@ -1465,7 +1703,19 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 						}
 					})
 
-					if hasUpdateAction {
+					if downloading {
+						uikit.SecondaryButtonSM(i18n.T("取消下载", "Cancel"), func() {
+							sc.cancelUpdateDownload()
+							sc.updBusy.Set(false)
+							sc.updDownloading.Set(false)
+							sc.updErr.Set(false)
+							sc.updStatus.Set(i18n.T("已取消下载更新（点击“立即更新”可重新开始）", "Update download canceled (click Install to retry)"))
+						})
+					} else if needSudo && !busy && dl != nil {
+						uikit.PrimaryButtonSM(i18n.T("授权并安装…", "Authorize & Install…"), func() {
+							openSudoModal(*dl, false)
+						})
+					} else if hasUpdateAction {
 						if dl != nil && dl.Asset.Name == cand.Asset.Name {
 							uikit.PrimaryButtonSM(i18n.T("重试安装 v"+res.LatestVersion, "Retry Install v"+res.LatestVersion), func() {
 								runApply(*dl, "")
@@ -1480,20 +1730,21 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 								rSnap := *res
 								cSnap := cand
 								sc.updBusy.Set(true)
+								sc.updDownloading.Set(true)
+								sc.updProgressPct.Set(0)
 								sc.updErr.Set(false)
 								sc.updNeedSudo.Set(false)
 								sc.updStatus.Set(i18n.T("正在下载 ", "Downloading ") + cSnap.Asset.Name + "…")
-								sc.updDlMu.Lock()
-								if sc.updDlCancel != nil {
-									sc.updDlCancel()
-								}
+								sc.cancelUpdateDownload()
 								dlCtx, dlCancel := context.WithTimeout(context.Background(), 15*time.Minute)
+								sc.updDlMu.Lock()
 								sc.updDlCancel = dlCancel
 								sc.updDlMu.Unlock()
 								go func() {
 									defer dlCancel()
 									upd, err := updater.DownloadAndVerify(dlCtx, rSnap, cSnap, func(p updater.DownloadProgress) {
 										c.Post(func() {
+											sc.updProgressPct.Set(float32(p.Percent))
 											if p.Verifying {
 												sc.updStatus.Set(i18n.T("正在校验安装包完整性…", "Verifying package integrity…"))
 											} else {
@@ -1504,12 +1755,20 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 									if err != nil {
 										c.Post(func() {
 											sc.updBusy.Set(false)
+											sc.updDownloading.Set(false)
+											if errors.Is(err, context.Canceled) {
+												sc.updErr.Set(false)
+												sc.updStatus.Set(i18n.T("已取消下载更新（点击“立即更新”可重新开始）", "Update download canceled (click Install to retry)"))
+												return
+											}
 											sc.updErr.Set(true)
 											sc.updStatus.Set(i18n.T("下载或校验失败：", "Download or verification failed: ") + err.Error())
 										})
 										return
 									}
 									c.Post(func() {
+										sc.updDownloading.Set(false)
+										sc.updProgressPct.Set(100)
 										updCopy := upd
 										sc.updDownloaded.Set(&updCopy)
 										runApply(updCopy, "")
@@ -1519,6 +1778,10 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 						}
 					}
 				})
+
+				if downloading {
+					feedback.Progress(pct, feedback.ToneAccent, "")
+				}
 
 				if res != nil && res.Status == updater.StatusUpdateAvailable && len(res.Candidates) > 1 {
 					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
@@ -1534,41 +1797,17 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 								sc.updCand.Set(candCopy)
 								sc.updDownloaded.Set(nil)
 								sc.updNeedSudo.Set(false)
+								sc.updSudoOpen.Set(false)
 								sc.updDetail.Set(fmt.Sprintf("%s · %s", candCopy.Asset.Name, updater.FormatByteSize(candCopy.Asset.Size)))
 							})
 						}
-					})
-				}
-
-				if needSudo && !busy {
-					submitSudo := func() {
-						curDL := sc.updDownloaded.Peek()
-						pw := sc.updSudoPass.Peek()
-						if curDL == nil || pw == "" {
-							return
-						}
-						runApply(*curDL, pw)
-					}
-					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-						ui.Text(i18n.TFunc("系统管理员密码：", "Administrator Password:")).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
-						uikit.PasswordInput(sc.updSudoPass, input.PasswordOptions{
-							Placeholder: i18n.T("输入当前用户密码以授权升级", "Enter your password to authorize"),
-							Label:       "Administrator password",
-							OnSubmit:    submitSudo,
-							OuterStyle:  []s.Attr{s.Width(220), s.Background(s.Palette.Background)},
-						})
-						uikit.PrimaryButtonSM(i18n.TFunc("授权并安装", "Authorize & Install"), submitSudo)
-						uikit.SecondaryButtonSM(i18n.TFunc("取消", "Cancel"), func() {
-							sc.updNeedSudo.Set(false)
-							sc.updSudoPass.Set("")
-						})
 					})
 				}
 			})
 		})
 	}, s.Gap(10))
 
-	// 2. Application Index & Local Storage Card
+	// 2. Application Index & Local Storage Card (with UI2 Confirm modals for destructive resets)
 	uikit.Card(func() {
 		ui.Text(func() string {
 			cnt := 0
@@ -1618,22 +1857,59 @@ func (sc *SettingsController) renderDataAndAboutPage(c *ui.Context) {
 				if sc.hooks.ReloadApps != nil {
 					sc.hooks.ReloadApps()
 				}
-				c.Toast(i18n.T("正在后台重建应用索引…", "Rebuilding application index…"))
+				uikit.Notify(c, i18n.T("正在后台重建应用索引…", "Rebuilding application index…"))
 			})
-			uikit.SecondaryButtonSM(i18n.TFunc("清空剪贴板历史", "Clear Clipboard History"), func() {
-				if sc.hooks.ClearClipHistory != nil {
-					sc.hooks.ClearClipHistory()
-					c.Toast(i18n.T("已清空未固定的剪贴板记录", "Cleared unpinned clipboard entries"))
-				}
-			})
-			uikit.SecondaryButtonSM(i18n.TFunc("重置常用排序记录", "Reset Usage History"), func() {
-				if sc.hooks.ResetFrecency != nil {
-					if err := sc.hooks.ResetFrecency(); err != nil {
-						c.Toast(i18n.T("重置失败: ", "Reset failed: ") + err.Error())
-					} else {
-						c.Toast(i18n.T("已重置常用排序记录", "Cleared usage ranking history"))
-					}
-				}
+			ui.Dynamic(func() {
+				_ = i18n.LangSignal.Get()
+				uikit.Button(button.Options{
+					Label:          i18n.T("清空剪贴板历史", "Clear Clipboard History"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       sc.hooks.ClearClipHistory == nil,
+					DisabledReason: i18n.T("剪贴板存储服务当前未挂载", "Clipboard history store is unavailable"),
+					OnClick: func() {
+						if sc.hooks.ClearClipHistory == nil {
+							return
+						}
+						sc.confirmCtrl.Ask(uikit.ConfirmRequest{
+							Title:        i18n.T("清空未固定的剪贴板历史？", "Clear Unpinned Clipboard History?"),
+							Message:      i18n.T("此操作将移除所有未固定的历史复制记录。", "This action removes all unpinned clipboard history items."),
+							Impact:       i18n.T("已固定的收藏记录会保留；未固定的文本、图片与文件列表记录清除后无法恢复。", "Pinned favorites will be kept; unpinned text, image, and file entries cannot be recovered once cleared."),
+							Severity:     dialog.SeverityDanger,
+							ConfirmLabel: i18n.T("清空历史", "Clear History"),
+							OnConfirm: func() {
+								sc.hooks.ClearClipHistory()
+								uikit.Notify(c, i18n.T("已清空未固定的剪贴板记录", "Cleared unpinned clipboard entries"))
+							},
+						})
+					},
+				})
+				uikit.Button(button.Options{
+					Label:          i18n.T("重置常用排序记录", "Reset Usage History"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       sc.hooks.ResetFrecency == nil,
+					DisabledReason: i18n.T("使用频次记录服务当前未挂载", "Usage history tracker is unavailable"),
+					OnClick: func() {
+						if sc.hooks.ResetFrecency == nil {
+							return
+						}
+						sc.confirmCtrl.Ask(uikit.ConfirmRequest{
+							Title:        i18n.T("重置常用排序记录？", "Reset Search Usage History?"),
+							Message:      i18n.T("此操作将清零主搜索框积累的应用与功能使用频次排序记录。", "This resets learned usage ranking weights for applications and built-in tools."),
+							Impact:       i18n.T("重置后搜索结果将恢复为默认字母与匹配度排序，不影响任何已保存的配置、笔记或密码库。", "Search results will revert to default match scoring; saved settings, notes, and vaults are unaffected."),
+							Severity:     dialog.SeverityWarning,
+							ConfirmLabel: i18n.T("确认重置", "Reset History"),
+							OnConfirm: func() {
+								if err := sc.hooks.ResetFrecency(); err != nil {
+									uikit.NotifyError(c, i18n.T("重置失败: ", "Reset failed: ")+err.Error())
+								} else {
+									uikit.Notify(c, i18n.T("已重置常用排序记录", "Cleared usage ranking history"))
+								}
+							},
+						})
+					},
+				})
 			})
 			if sc.hooks.OpenDataDir != nil {
 				uikit.SecondaryButtonSM(i18n.TFunc("打开数据目录", "Open Data Folder"), sc.hooks.OpenDataDir)

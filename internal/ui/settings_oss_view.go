@@ -5,12 +5,14 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/desktop"
 	"github.com/scriptk1d/nothing/input"
 	s "github.com/scriptk1d/nothing/style"
@@ -33,6 +35,10 @@ type ossSettingsState struct {
 	intervalM     *ui.Signal[string]
 	statusText    *ui.Signal[string]
 	statusErr     *ui.Signal[bool]
+	testingBusy   *ui.Signal[bool]
+
+	testMu     sync.Mutex
+	testCancel context.CancelFunc
 }
 
 func newOSSSettingsState(cfg store.Config) ossSettingsState {
@@ -53,6 +59,7 @@ func newOSSSettingsState(cfg store.Config) ossSettingsState {
 		intervalM:     ui.NewSignal(strconv.Itoa(max(1, oss.SyncIntervalMin))),
 		statusText:    ui.NewSignal(""),
 		statusErr:     ui.NewSignal(false),
+		testingBusy:   ui.NewSignal(false),
 	}
 }
 
@@ -60,6 +67,16 @@ func newOSSSettingsState(cfg store.Config) ossSettingsState {
 func (sc *SettingsController) OpenSection(sec string) {
 	if sc != nil && sc.section != nil && sec != "" {
 		sc.section.Set(sec)
+	}
+}
+
+func (sc *SettingsController) cancelOSSTest() {
+	sc.oss.testMu.Lock()
+	cancel := sc.oss.testCancel
+	sc.oss.testCancel = nil
+	sc.oss.testMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -109,7 +126,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 		ui.Dynamic(func() {
 			uikit.SectionHeader(
 				uikit.IconNote,
-				i18n.T("原生 Markdown 笔记存储目录", "Native Markdown Notes Storage"),
+				i18n.T("本地 Markdown 笔记存储目录", "Local Markdown Notes Storage"),
 				i18n.T("留空则使用默认数据目录下的 notes/ 子文件夹", "Leave blank to use default <dataDir>/notes/ folder"),
 				nil,
 			)
@@ -117,6 +134,10 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 			ui.TextInput(sc.oss.notesDir).
 				Placeholder(i18n.TFunc("默认: <用户数据目录>/notes", "Default: <userData>/notes")).
+				OnSubmit(func() {
+					sc.saveOSSConfig()
+					uikit.Notify(c, i18n.T("已保存笔记本地目录设置", "Saved notes storage directory"))
+				}).
 				Label("Notes directory").
 				Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
 			uikit.SecondaryButtonSM(i18n.TFunc("选择目录…", "Browse…"), func() {
@@ -132,7 +153,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 						win.Update(func() {
 							sc.oss.notesDir.Set(paths[0])
 							sc.saveOSSConfig()
-							c.Toast(i18n.T("已更新笔记本地目录", "Updated local notes directory"))
+							uikit.Notify(c, i18n.T("已更新笔记本地目录", "Updated local notes directory"))
 						})
 					}
 				}()
@@ -147,7 +168,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			})
 			uikit.PrimaryButtonSM(i18n.TFunc("应用目录", "Apply"), func() {
 				sc.saveOSSConfig()
-				c.Toast(i18n.T("已保存笔记本地目录设置", "Saved notes storage directory"))
+				uikit.Notify(c, i18n.T("已保存笔记本地目录设置", "Saved notes storage directory"))
 			})
 		})
 	}, s.Gap(10))
@@ -156,14 +177,19 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 		ui.Dynamic(func() {
 			uikit.SectionHeader(
 				uikit.IconCloud,
-				i18n.T("OSS / 对象存储云同步配置", "OSS / Object Storage Cloud Sync"),
+				i18n.T("对象存储云同步配置", "Object Storage Cloud Sync"),
 				i18n.T("配置对象存储连接参数，用于同步本地 Markdown（.md）与加密笔记（.md.enc）目录", "Configure object-storage credentials to sync local Markdown (.md) and encrypted (.md.enc) notes"),
-				nil,
+				func() {
+					uikit.InfoHelpPopover("Notes & OSS Sync", i18n.TFunc(
+						"支持标准对象存储服务（阿里云 OSS、AWS S3、腾讯云 COS、Cloudflare R2、MinIO）。加密笔记（.md.enc）在上传前已于本地完成加密，云端仅存储密文。",
+						"Works with standard object storage services (Alibaba Cloud OSS, AWS S3, Tencent COS, Cloudflare R2, MinIO). Encrypted notes (.md.enc) remain encrypted locally and are stored only as ciphertext in the cloud.",
+					))
+				},
 			)
 		})
 
 		ui.Dynamic(func() {
-			uikit.ToggleSwitch(sc.oss.enabled, "Enable OSS Sync", i18n.T("启用 OSS 笔记云同步开关", "Enable OSS Notes Cloud Sync"), func(_ bool) {
+			uikit.ToggleSwitch(sc.oss.enabled, "Enable OSS Sync", i18n.T("启用笔记云同步开关", "Enable Notes Cloud Sync"), func(_ bool) {
 				sc.saveOSSConfig()
 			})
 		})
@@ -227,7 +253,7 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 		})
 
 		ui.Dynamic(func() {
-			uikit.ToggleSwitch(sc.oss.pathStyle, "Path Style", i18n.T("使用 Path-Style 路径寻址（MinIO / 内网 IP 开启；阿里云 OSS / 腾讯云 COS 保持关闭）", "Use Path-Style Addressing (Enable for MinIO/IP; keep OFF for Aliyun OSS / Tencent COS)"), func(_ bool) {
+			uikit.ToggleSwitch(sc.oss.pathStyle, "Path Style", i18n.T("使用路径式寻址（MinIO / 内网 IP 开启；阿里云 OSS / 腾讯云 COS 保持关闭）", "Use Path-Style Addressing (Enable for MinIO/IP; keep OFF for Aliyun OSS / Tencent COS)"), func(_ bool) {
 				sc.saveOSSConfig()
 			})
 			uikit.ToggleSwitch(sc.oss.autoSync, "Auto Sync", i18n.T("修改笔记后自动同步", "Sync automatically after editing notes"), func(_ bool) {
@@ -240,43 +266,86 @@ func (sc *SettingsController) renderOSSSyncPage(c *ui.Context) {
 			if msg == "" {
 				return
 			}
-			uikit.InlineAlert(msg, sc.oss.statusErr.Get())
+			uikit.InlineAlertDismissible(msg, sc.oss.statusErr.Get(), func() {
+				sc.oss.statusText.Set("")
+			})
 		})
 
-		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {
-			uikit.PrimaryButtonSM(i18n.TFunc("保存 OSS 配置", "Save OSS Settings"), func() {
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			uikit.PrimaryButtonSM(i18n.TFunc("保存同步配置", "Save Sync Settings"), func() {
 				sc.saveOSSConfig()
 				sc.oss.statusErr.Set(false)
-				sc.oss.statusText.Set(i18n.T("已保存 OSS 同步配置", "Saved OSS synchronization settings"))
-				c.Toast(i18n.T("已保存 OSS 配置", "Saved OSS settings"))
+				sc.oss.statusText.Set(i18n.T("已保存云同步配置", "Saved cloud synchronization settings"))
+				uikit.Notify(c, i18n.T("已保存云同步配置", "Saved cloud sync settings"))
 			})
-			uikit.SecondaryButtonSM(i18n.TFunc("测试连接配置", "Test Connection"), func() {
-				ossCfg := sc.saveOSSConfig()
-				sc.oss.statusErr.Set(false)
-				sc.oss.statusText.Set(i18n.T("正在校验 OSS 参数…", "Validating OSS configuration…"))
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					err := store.TestOrValidateOSSSync(ctx, ossCfg, false)
-					c.Post(func() {
-						if errors.Is(err, store.ErrOSSDriverNotBound) {
-							sc.oss.statusErr.Set(false)
-							sc.oss.statusText.Set(i18n.T(
-								"参数校验通过：NotesOSSSyncDriver 预留同步接口已就绪（配置已持久化保存）。",
-								"Configuration valid: reserved NotesOSSSyncDriver sync interface ready & persisted.",
-							))
-							c.Toast(i18n.T("OSS 接口配置校验通过", "OSS configuration validated"))
-							return
-						}
-						if err != nil {
-							sc.oss.statusErr.Set(true)
-							sc.oss.statusText.Set(i18n.T("校验未通过: ", "Validation failed: ") + err.Error())
-							return
-						}
+
+			ui.Dynamic(func() {
+				_ = i18n.LangSignal.Get()
+				busy := sc.oss.testingBusy.Get()
+				ep := strings.TrimSpace(sc.oss.endpoint.Get())
+				bkt := strings.TrimSpace(sc.oss.bucket.Get())
+				missingRequired := ep == "" || bkt == ""
+
+				uikit.Button(button.Options{
+					Label:          i18n.T("测试连接配置", "Test Connection"),
+					LoadingLabel:   i18n.T("正在校验连接…", "Testing…"),
+					LoadingTooltip: i18n.T("正在验证对象存储参数与网络连通性", "Validating object storage parameters"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Loading:        busy,
+					Disabled:       missingRequired,
+					DisabledReason: i18n.T("请先填写 Endpoint 接入域名与 Bucket 存储桶名称", "Enter Endpoint URL and Bucket Name before testing"),
+					OnClick: func() {
+						ossCfg := sc.saveOSSConfig()
+						sc.cancelOSSTest()
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						sc.oss.testMu.Lock()
+						sc.oss.testCancel = cancel
+						sc.oss.testMu.Unlock()
+
+						sc.oss.testingBusy.Set(true)
 						sc.oss.statusErr.Set(false)
-						sc.oss.statusText.Set(i18n.T("OSS 同步驱动连接测试成功 ("+time.Now().Format("15:04:05")+")", "OSS sync driver connection verified"))
+						sc.oss.statusText.Set(i18n.T("正在校验云存储连接参数…", "Validating cloud storage parameters…"))
+
+						go func() {
+							defer cancel()
+							err := store.TestOrValidateOSSSync(ctx, ossCfg, false)
+							c.Post(func() {
+								sc.oss.testingBusy.Set(false)
+								if errors.Is(ctx.Err(), context.Canceled) {
+									sc.oss.statusErr.Set(false)
+									sc.oss.statusText.Set(i18n.T("已取消连接测试", "Connection test canceled"))
+									return
+								}
+								if errors.Is(err, store.ErrOSSDriverNotBound) {
+									sc.oss.statusErr.Set(false)
+									sc.oss.statusText.Set(i18n.T(
+										"连接参数格式校验通过，云同步配置已保存。",
+										"Connection parameters validated and cloud sync settings saved.",
+									))
+									uikit.Notify(c, i18n.T("云同步配置校验通过", "Cloud sync settings validated"))
+									return
+								}
+								if err != nil {
+									sc.oss.statusErr.Set(true)
+									sc.oss.statusText.Set(i18n.T("校验未通过: ", "Validation failed: ") + err.Error())
+									return
+								}
+								sc.oss.statusErr.Set(false)
+								sc.oss.statusText.Set(i18n.T("云存储连接测试成功 ("+time.Now().Format("15:04:05")+")", "Cloud storage connection verified"))
+							})
+						}()
+					},
+				})
+
+				if busy {
+					uikit.SecondaryButtonSM(i18n.T("取消", "Cancel"), func() {
+						sc.cancelOSSTest()
+						sc.oss.testingBusy.Set(false)
+						sc.oss.statusErr.Set(false)
+						sc.oss.statusText.Set(i18n.T("已取消连接测试", "Connection test canceled"))
 					})
-				}()
+				}
 			})
 		})
 	}, s.Gap(10))

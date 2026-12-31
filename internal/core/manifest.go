@@ -132,7 +132,31 @@ type SessionContext struct {
 	DetachWindow        func()
 	SwitchFeature       func(featureCode string, payload Payload)
 	Toast               func(msg string)
+	ToastError          func(msg string)
+	ToastUndo           func(msg, actionLabel string, onUndo func())
 	CopyText            func(text string)
+}
+
+// NotifyUndo invokes ToastUndo when wired by the host window, falling back cleanly to Toast.
+func (sc SessionContext) NotifyUndo(msg, actionLabel string, onUndo func()) {
+	if sc.ToastUndo != nil {
+		sc.ToastUndo(msg, actionLabel, onUndo)
+		return
+	}
+	if sc.Toast != nil && msg != "" {
+		sc.Toast(msg)
+	}
+}
+
+// NotifyError invokes ToastError when wired by the host window, falling back cleanly to Toast.
+func (sc SessionContext) NotifyError(msg string) {
+	if sc.ToastError != nil {
+		sc.ToastError(msg)
+		return
+	}
+	if sc.Toast != nil && msg != "" {
+		sc.Toast(msg)
+	}
 }
 
 // ToolSession controls a live interactive tool view mounted inline or in a detached window.
@@ -158,6 +182,16 @@ type SizedToolSession interface {
 type HeaderSearchFreeSession interface {
 	ToolSession
 	HideDetachedSearchInput() bool
+}
+
+// DirtySession is an optional extension for tool sessions that track unsaved user edits
+// and require a confirmation guard before closing or discarding state (UI5).
+type DirtySession interface {
+	ToolSession
+	HasUnsavedChanges() bool
+	ObserveUnsavedChanges() bool
+	UnsavedChangesSummary() string
+	SaveChanges()
 }
 
 // HostContext allows instant features and dynamic candidates to interact with the desktop shell.

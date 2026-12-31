@@ -104,7 +104,7 @@ func (s *ClipboardStore) AddText(text string) (ClipEntry, bool) {
 		ByteSize:  len(text),
 		UpdatedAt: time.Now().Unix(),
 	}
-	return s.upsert(entry, nil), true
+	return s.upsert(entry, nil, false), true
 }
 
 // AddFiles inserts or bumps a file-list clipboard item.
@@ -133,7 +133,7 @@ func (s *ClipboardStore) AddFiles(paths []string) (ClipEntry, bool) {
 		ByteSize:  len(joined),
 		UpdatedAt: time.Now().Unix(),
 	}
-	return s.upsert(entry, nil), true
+	return s.upsert(entry, nil, false), true
 }
 
 // AddImage inserts or bumps a PNG image clipboard item.
@@ -162,7 +162,18 @@ func (s *ClipboardStore) AddImage(pngBytes []byte) (ClipEntry, bool) {
 		ByteSize:  len(pngBytes),
 		UpdatedAt: time.Now().Unix(),
 	}
-	return s.upsert(entry, pngBytes), true
+	return s.upsert(entry, pngBytes, false), true
+}
+
+// RestoreEntry re-inserts a previously deleted entry (including its pinned flag and optional image blob) for Undo recovery.
+func (s *ClipboardStore) RestoreEntry(entry ClipEntry, blob []byte) ClipEntry {
+	if entry.ID == "" {
+		return ClipEntry{}
+	}
+	if entry.UpdatedAt <= 0 {
+		entry.UpdatedAt = time.Now().Unix()
+	}
+	return s.upsert(entry, blob, true)
 }
 
 func isSafeBlobName(name string) bool {
@@ -175,7 +186,7 @@ func isSafeBlobName(name string) bool {
 	return filepath.Base(name) == name
 }
 
-func (s *ClipboardStore) upsert(entry ClipEntry, blob []byte) ClipEntry {
+func (s *ClipboardStore) upsert(entry ClipEntry, blob []byte, keepEntryPinned bool) ClipEntry {
 	if len(blob) > 0 && s.baseDir != "" {
 		if !isSafeBlobName(entry.BlobName) {
 			return ClipEntry{}
@@ -191,7 +202,9 @@ func (s *ClipboardStore) upsert(entry ClipEntry, blob []byte) ClipEntry {
 
 	s.mu.Lock()
 	if idx := slices.IndexFunc(s.items, func(e ClipEntry) bool { return e.ID == entry.ID }); idx >= 0 {
-		entry.Pinned = s.items[idx].Pinned
+		if !keepEntryPinned {
+			entry.Pinned = s.items[idx].Pinned
+		}
 		s.items = slices.Delete(s.items, idx, idx+1)
 	}
 	s.items = slices.Insert(s.items, 0, entry)
@@ -211,6 +224,19 @@ func (s *ClipboardStore) List() []ClipEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return slices.Clone(s.items)
+}
+
+// UnpinnedCount returns the number of unpinned items currently stored.
+func (s *ClipboardStore) UnpinnedCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, it := range s.items {
+		if !it.Pinned {
+			n++
+		}
+	}
+	return n
 }
 
 // ReadBlob loads the raw PNG bytes for an image entry.

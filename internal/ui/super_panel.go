@@ -122,7 +122,7 @@ func (sp *SuperPanelController) View() {
 			ui.Row().
 				DragWindow().
 				OnWindowDoubleClick(func() {}).
-				Style(s.Direction(s.Horizontal), s.Height(40), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).
+				Style(s.Direction(s.Horizontal), s.Height(40), s.Padding(0, 8, 0, 12), s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).
 				Children(func() {
 					ui.Icon(uikit.IconBolt).Style(s.TextColor(s.Palette.Accent), s.Width(15), s.Height(15))
 					ui.Text(func() string {
@@ -135,7 +135,7 @@ func (sp *SuperPanelController) View() {
 						}
 						return "Super Panel · Quick Actions"
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true), s.Grow(1))
-					uikit.IconButton(uikit.IconClose, i18n.T("关闭", "Close"), nil, hideNow)
+					uikit.IconButton(uikit.IconClose, i18n.T("关闭 (Esc)", "Close (Esc)"), nil, hideNow)
 				})
 			ui.Divider()
 
@@ -178,9 +178,9 @@ func (sp *SuperPanelController) View() {
 							})).
 							Children(func() {
 								if cand.Icon != nil {
-									ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15))
+									ui.Icon(cand.Icon).Style(s.Width(15), s.Height(15), s.NoShrink(true))
 								}
-								ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 									ui.Text(cand.Title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
 									ui.Text(cand.Subtitle).Style(s.FontSize(11), s.SingleLine(true), s.Dynamic(func() s.Attr {
 										if r.Selected() {
@@ -195,7 +195,7 @@ func (sp *SuperPanelController) View() {
 										return fmt.Sprintf("%d", idx+1)
 									}
 									return ""
-								}).Style(s.FontSize(11), s.Dynamic(func() s.Attr {
+								}).Style(s.Font("monospace"), s.FontSize(11), s.NoShrink(true), s.Dynamic(func() s.Attr {
 									if r.Selected() {
 										return s.TextColor(s.Palette.AccentText)
 									}

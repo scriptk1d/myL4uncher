@@ -1,14 +1,20 @@
 package uikit
 
 import (
+	"fmt"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/card"
 	"github.com/scriptk1d/nothing/components"
+	"github.com/scriptk1d/nothing/dialog"
+	"github.com/scriptk1d/nothing/feedback"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
 	s "github.com/scriptk1d/nothing/style"
@@ -16,7 +22,7 @@ import (
 	"github.com/scriptk1d/nothing/ui"
 )
 
-// Global reactive `nothing` theme and zoom controllers shared across all windows.
+// Global reactive theme and zoom controllers shared across all windows.
 var (
 	ThemeModeSignal   = ui.NewSignal("system")           // "system", "light", "dark", "scheme"
 	ThemeSchemeSignal = ui.NewSignal("Catppuccin Mocha") // nothing/theme scheme name
@@ -26,7 +32,113 @@ var (
 	ZoomCtrl = nothing.NewZoomController(100)
 )
 
-// Shared zero-radius (100% sharp 90-degree square corners) design tokens built on `nothing` semantic palette tokens.
+// Bounded registry mapping active *ui.Context roots to their nothing/feedback.ToastManager.
+type ctxToastSlot struct {
+	ctx *ui.Context
+	mgr *feedback.ToastManager
+}
+
+var (
+	toastRegistryMu sync.RWMutex
+	toastRegistry   []ctxToastSlot
+)
+
+func registerToastManager(c *ui.Context, mgr *feedback.ToastManager) {
+	if c == nil || mgr == nil {
+		return
+	}
+	toastRegistryMu.Lock()
+	defer toastRegistryMu.Unlock()
+	for i := range toastRegistry {
+		if toastRegistry[i].ctx == c {
+			toastRegistry[i].mgr = mgr
+			return
+		}
+	}
+	if len(toastRegistry) >= 32 {
+		copy(toastRegistry, toastRegistry[1:])
+		toastRegistry[len(toastRegistry)-1] = ctxToastSlot{ctx: c, mgr: mgr}
+		return
+	}
+	toastRegistry = append(toastRegistry, ctxToastSlot{ctx: c, mgr: mgr})
+}
+
+// ToastManagerFor returns the nothing/feedback.ToastManager bound to c, if mounted.
+func ToastManagerFor(c *ui.Context) *feedback.ToastManager {
+	if c == nil {
+		return nil
+	}
+	toastRegistryMu.RLock()
+	defer toastRegistryMu.RUnlock()
+	for i := len(toastRegistry) - 1; i >= 0; i-- {
+		if toastRegistry[i].ctx == c {
+			return toastRegistry[i].mgr
+		}
+	}
+	return nil
+}
+
+func inferToastTone(msg string) feedback.Tone {
+	low := strings.ToLower(msg)
+	for _, kw := range []string{
+		"fail", "error", "invalid", "unable", "denied", "conflict",
+		"失败", "错误", "无效", "未通过", "拒绝", "冲突", "损坏",
+	} {
+		if strings.Contains(low, kw) {
+			return feedback.ToneDanger
+		}
+	}
+	return feedback.ToneAccent
+}
+
+// Notify pushes a rune-safe floating toast notification via nothing/feedback.ToastManager (UI3),
+// keeping error notifications sticky and auto-dismissing normal informational toasts after 4s with hover pause.
+func Notify(c *ui.Context, msg string) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" || c == nil {
+		return
+	}
+	safeMsg := feedback.TruncateRunes(trimmed, 220)
+	if mgr := ToastManagerFor(c); mgr != nil {
+		tone := inferToastTone(safeMsg)
+		mgr.Push("", safeMsg, tone)
+		return
+	}
+	c.Toast(safeMsg)
+}
+
+// NotifyError pushes a sticky ToneDanger error notification so failure details never vanish before reading (UI3).
+func NotifyError(c *ui.Context, msg string) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" || c == nil {
+		return
+	}
+	safeMsg := feedback.TruncateRunes(trimmed, 240)
+	if mgr := ToastManagerFor(c); mgr != nil {
+		mgr.PushSticky(i18n.T("操作失败", "Action Failed"), safeMsg, feedback.ToneDanger, "", nil)
+		return
+	}
+	c.Toast(safeMsg)
+}
+
+// NotifyUndo pushes a sticky actionable toast notification with an inline Undo button (UI3 & UI6).
+func NotifyUndo(c *ui.Context, msg, actionLabel string, onUndo func()) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" || c == nil {
+		return
+	}
+	if actionLabel == "" {
+		actionLabel = i18n.T("撤销", "Undo")
+	}
+	safeMsg := feedback.TruncateRunes(trimmed, 200)
+	if mgr := ToastManagerFor(c); mgr != nil && onUndo != nil {
+		mgr.PushWithAction("", safeMsg, feedback.ToneAccent, actionLabel, onUndo)
+		return
+	}
+	c.Toast(safeMsg)
+}
+
+// Shared zero-radius (100% sharp 90-degree square corners) design tokens built on semantic palette tokens.
 var (
 	PageFill = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Radius(0))
 
@@ -66,7 +178,8 @@ var (
 
 	ChipAccent = s.Of(
 		s.Direction(s.Horizontal),
-		s.Padding(4, 10),
+		s.MinHeight(26),
+		s.Padding(3, 10),
 		s.Radius(0),
 		s.Gap(6),
 		s.Align(s.Center),
@@ -79,6 +192,7 @@ var (
 
 	ChipPayload = s.Of(
 		s.Direction(s.Horizontal),
+		s.MinHeight(26),
 		s.Padding(3, 9),
 		s.Radius(0),
 		s.Gap(6),
@@ -115,30 +229,17 @@ var (
 	)
 )
 
-// srgbLinear converts an 8-bit sRGB channel (0..255) to linear light (0..1) per WCAG 2.1.
-func srgbLinear(v uint8) float64 {
-	x := float64(v) / 255.0
-	if x <= 0.04045 {
-		return x / 12.92
-	}
-	return math.Pow((x+0.055)/1.055, 2.4)
-}
-
-// RelativeLuminance returns the WCAG 2.1 relative luminance (0..1) of an sRGB color.
+// RelativeLuminance delegates to upstream nothing/style.RelativeLuminance (WCAG 2.1).
 func RelativeLuminance(c s.Color) float64 {
-	sr := c.SRGB()
-	return 0.2126*srgbLinear(sr.R) + 0.7152*srgbLinear(sr.G) + 0.0722*srgbLinear(sr.B)
+	return s.RelativeLuminance(c.SRGB())
 }
 
-// ContrastTextFor selects a crisp dark-ink or pure-white foreground color maximizing WCAG contrast against bg.
+// ContrastTextFor selects a high-contrast dark-slate or pure-white foreground color against bg.
 func ContrastTextFor(bg s.Color) s.Color {
-	if RelativeLuminance(bg) > 0.20 {
-		return s.RGB(12, 16, 24)
-	}
-	return s.RGB(255, 255, 255)
+	return s.ContrastText(bg.SRGB())
 }
 
-// ResolveEffectiveScheme chooses the `nothing/theme` scheme matching mode + preferredScheme + system dark state.
+// ResolveEffectiveScheme chooses the theme scheme matching mode + preferredScheme + system dark state.
 func ResolveEffectiveScheme(mode, preferredScheme string, sysDark bool) string {
 	if preferredScheme == "" {
 		preferredScheme = "Catppuccin Mocha"
@@ -173,8 +274,8 @@ func ResolveEffectiveScheme(mode, preferredScheme string, sysDark bool) string {
 	}
 }
 
-// SyncThemeManager updates the shared `nothing.ThemeManager` outside any reactive `ui.Effect`
-// so MyGo's owned-scope signal invariant (`WriteInOwnedScope`) is respected across multi-window updates.
+// SyncThemeManager updates the shared ThemeManager outside any reactive Effect
+// so the owned-scope signal invariant (WriteInOwnedScope) is respected across multi-window updates.
 func SyncThemeManager() {
 	effScheme := ResolveEffectiveScheme(ThemeModeSignal.Peek(), ThemeSchemeSignal.Peek(), SystemDarkSignal.Peek())
 	_, pal := theme.DeriveUIThemeByName(effScheme)
@@ -206,14 +307,9 @@ func StyleMenu(m *ui.Menu) {
 	m.ItemStyle(s.Radius(0))
 }
 
-// ApplyRootSurface configures MyGo's root UI context with custom in-window drawn menus,
-// 0px sharp square corners, and 100% solid opaque `nothing` OKLab theme surfaces. Only when
-// transparentCanvas is true (the Wayland fixed-height panel outer canvas) is the swapchain
-// root left transparent outside the opaque panel card.
+// ApplyRootSurface configures the root UI context with custom in-window drawn menus,
+// 0px sharp square corners, 100% solid opaque theme surfaces, and a top-layer ToastManager overlay (UI3).
 func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
-	// Route every right-click context menu and popup menu (including TextInput, TextArea,
-	// editor.View, editor.DiffView, and custom ContextMenu elements) through MyGo's in-window
-	// custom renderer rather than OS/GTK system popup menus.
 	c.SetMenuPresentation(ui.PopoverMenus)
 
 	if transparentCanvas {
@@ -221,6 +317,10 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 	} else {
 		c.Root().Style(s.Radius(0))
 	}
+
+	toastMgr := feedback.NewToastManager(4)
+	registerToastManager(c, toastMgr)
+	feedback.RenderToastOverlay(toastMgr)
 
 	ui.ToastViewportBase(
 		func(v ui.Element) {
@@ -257,7 +357,9 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 			if t.Action != "" {
 				t.ActionButton().Style(
 					s.Radius(0),
-					s.Padding(3, 8),
+					s.Height(24),
+					s.Padding(0, 8),
+					s.Align(s.Center),
 					s.Background(s.Palette.SurfaceHover),
 					s.BorderWidth(1),
 					s.BorderColor(borderCol),
@@ -281,9 +383,8 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 		effScheme := ResolveEffectiveScheme(mode, scheme, sysDark)
 		th, pal := theme.DeriveUIThemeByName(effScheme)
 
-		// MyGo's themedRadius(8) on built-in menu/select panels computes max(8 + (th.Radius - 6), 0)
-		// and markdown CodeBlockRadius computes th.Radius + 2; setting -2 clamps every built-in
-		// control, menu panel, select popup, and markdown code block to an exact 0px square edge.
+		// Setting Radius = -2 clamps all built-in controls, menu panels, select popups,
+		// dialogs, toasts, and markdown code blocks to an exact 0px square edge.
 		th.Radius = -2
 		th.Dark = pal == nil || pal.IsDark()
 
@@ -341,51 +442,61 @@ func SelectedRowStyle(base s.Attr) s.Attr {
 	)
 }
 
-// --- Zero-Radius Wrappers over Upstream `github.com/scriptk1d/nothing/components` ---
+// --- Zero-Radius Wrappers over Upstream nothing packages ---
 
-// Card delegates directly to upstream `nothing/card.Card` (0px sharp under Theme.Radius <= 0).
+// Card delegates directly to upstream nothing/card.Card (0px sharp under Theme.Radius <= 0).
 func Card(children func(), extraStyle ...s.Attr) ui.Element {
 	attrs := []s.Attr{s.Padding(14), s.Gap(10)}
 	attrs = append(attrs, extraStyle...)
 	return card.Card(children, attrs...)
 }
 
-// SectionHeader delegates directly to upstream `nothing/card.Header`.
+// SectionHeader delegates directly to upstream nothing/card.Header.
 func SectionHeader(icon *ui.SVG, title, subtitle string, trailing func()) ui.Element {
 	return card.Header(icon, title, subtitle, trailing)
 }
 
-// PrimaryButton renders an upstream `nothing/components.PrimaryButton` with 0px square corners.
+// Button renders an upstream nothing/button.Render with 0px sharp square corners,
+// supporting DisabledReason, Loading, LoadingLabel, LoadingTooltip, and strict 3-tier heights (UI1 & UI4).
+func Button(opts button.Options) ui.Element {
+	el := button.Render(opts).Style(s.Radius(0))
+	if opts.Size != button.SizeXS {
+		el.Style(s.MinWidth(24), s.MinHeight(24))
+	}
+	return el
+}
+
+// PrimaryButton renders an upstream nothing/components.PrimaryButton (28px SizeMD) with 0px square corners.
 func PrimaryButton[T ui.StringValue](label T, onClick func()) ui.Element {
-	return components.PrimaryButton(label, onClick).Style(s.Radius(0))
+	return components.PrimaryButton(label, onClick).Style(s.Radius(0), s.MinWidth(24), s.MinHeight(24))
 }
 
-// PrimaryButtonSM renders an upstream `nothing/components.PrimaryButtonSM` with 0px square corners.
+// PrimaryButtonSM renders an upstream nothing/components.PrimaryButtonSM (24px SizeSM) with 0px square corners.
 func PrimaryButtonSM[T ui.StringValue](label T, onClick func()) ui.Element {
-	return components.PrimaryButtonSM(label, onClick).Style(s.Radius(0))
+	return components.PrimaryButtonSM(label, onClick).Style(s.Radius(0), s.MinWidth(24), s.MinHeight(24))
 }
 
-// SecondaryButton renders an upstream `nothing/components.SecondaryButton` with 0px square corners.
+// SecondaryButton renders an upstream nothing/components.SecondaryButton (28px SizeMD) with 0px square corners.
 func SecondaryButton[T ui.StringValue](label T, onClick func()) ui.Element {
-	return components.SecondaryButton(label, onClick).Style(s.Radius(0))
+	return components.SecondaryButton(label, onClick).Style(s.Radius(0), s.MinWidth(24), s.MinHeight(24))
 }
 
-// SecondaryButtonSM renders an upstream `nothing/components.SecondaryButtonSM` with 0px square corners.
+// SecondaryButtonSM renders an upstream nothing/components.SecondaryButtonSM (24px SizeSM) with 0px square corners.
 func SecondaryButtonSM[T ui.StringValue](label T, onClick func()) ui.Element {
-	return components.SecondaryButtonSM(label, onClick).Style(s.Radius(0))
+	return components.SecondaryButtonSM(label, onClick).Style(s.Radius(0), s.MinWidth(24), s.MinHeight(24))
 }
 
-// DangerButtonSM renders an upstream `nothing/components.DangerButtonSM` with 0px square corners.
+// DangerButtonSM renders an upstream nothing/components.DangerButtonSM (24px SizeSM) with 0px square corners.
 func DangerButtonSM[T ui.StringValue](label T, onClick func()) ui.Element {
-	return components.DangerButtonSM(label, onClick).Style(s.Radius(0))
+	return components.DangerButtonSM(label, onClick).Style(s.Radius(0), s.MinWidth(24), s.MinHeight(24))
 }
 
-// LoadingButtonSM delegates to upstream `nothing/button.Loading` for 24px busy toolbar buttons.
+// LoadingButtonSM delegates to upstream nothing/button.Loading for 24px busy toolbar buttons.
 func LoadingButtonSM(label string) ui.Element {
-	return button.Loading(label, button.VariantPrimary, button.SizeSM)
+	return button.Loading(label, button.VariantPrimary, button.SizeSM).Style(s.Radius(0))
 }
 
-// ChipButton delegates to upstream `nothing/button.Render` (`VariantChip`, `SizeSM`) with solid Surface background.
+// ChipButton delegates to upstream nothing/button.Render (VariantChip, SizeSM = 24px) with solid Surface background.
 func ChipButton(text, tip string, active bool, onClick func()) ui.Element {
 	el := button.Render(button.Options{
 		Label:   text,
@@ -394,14 +505,14 @@ func ChipButton(text, tip string, active bool, onClick func()) ui.Element {
 		Size:    button.SizeSM,
 		Active:  active,
 		OnClick: onClick,
-	})
+	}).Style(s.Radius(0))
 	if !active {
 		el.Style(s.Background(s.Palette.Surface))
 	}
 	return el
 }
 
-// PasswordInput wraps upstream `nothing/input.Password`, providing a focus-preserving inline eye toggle.
+// PasswordInput wraps upstream nothing/input.Password, providing a focus-preserving inline eye toggle.
 func PasswordInput(sig *ui.Signal[string], opts input.PasswordOptions) ui.Element {
 	return input.Password(sig, opts)
 }
@@ -425,7 +536,55 @@ func InlineAlert(message string, isError bool) ui.Element {
 	})
 }
 
-// StatusBadge renders a 0px sharp-cornered semantic badge using solid `s.Palette.Surface`.
+// InlineAlertDismissible renders a solid opaque status banner with a 24x24 dismiss icon button (UI3 & UI4).
+func InlineAlertDismissible(message string, isError bool, onDismiss func()) ui.Element {
+	col := s.Palette.Accent
+	if isError {
+		col = s.Palette.Danger
+	}
+	return ui.Row().Style(
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(8),
+		s.Padding(6, 8, 6, 10),
+		s.Width(s.Fill),
+		s.Radius(0),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1, 1, 1, 3),
+		s.BorderColor(col),
+	).Children(func() {
+		ui.Text(message).Style(s.FontSize(12), s.TextColor(col), s.Grow(1))
+		if onDismiss != nil {
+			IconButton(icons.Close, i18n.T("关闭提示", "Dismiss"), nil, onDismiss)
+		}
+	})
+}
+
+// FilterSummaryBar renders a compact UI1 filter/selection awareness strip with a 1-click Clear button.
+func FilterSummaryBar(shown, total, hiddenSpecial int, hiddenSpecialLabel string, onClear func()) ui.Element {
+	return ui.Row().Style(
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(8),
+		s.Padding(4, 10),
+		s.Width(s.Fill),
+		s.Radius(0),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+	).Children(func() {
+		msg := fmt.Sprintf(i18n.T("筛选结果：显示 %d / 共 %d 项", "Filtered: showing %d of %d"), shown, total)
+		if hiddenSpecial > 0 && hiddenSpecialLabel != "" {
+			msg += fmt.Sprintf("  ·  %s", hiddenSpecialLabel)
+		}
+		ui.Text(msg).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+		if onClear != nil {
+			SecondaryButtonSM(i18n.T("清除筛选", "Clear Filter"), onClear)
+		}
+	})
+}
+
+// StatusBadge renders a 0px sharp-cornered semantic badge using solid s.Palette.Surface.
 func StatusBadge(label string, tone components.BadgeTone) ui.Element {
 	dot := s.Palette.TextMuted
 	fg := s.Palette.Text
@@ -464,8 +623,8 @@ func StatusBadge(label string, tone components.BadgeTone) ui.Element {
 	})
 }
 
-// InfoHelpPopover renders an unobtrusive 18x18 0px-radius info button whose popover panel uses
-// opaque `s.Palette.Background` and `s.Radius(0)`.
+// InfoHelpPopover renders a 24x24 (UI4 >= 24px minimum hit target) 0px-radius info button
+// whose popover panel uses opaque s.Palette.Background and s.Radius(0).
 func InfoHelpPopover(title string, helpFn func() string) ui.Element {
 	lbl := strings.TrimSpace(title)
 	if lbl == "" {
@@ -475,6 +634,7 @@ func InfoHelpPopover(title string, helpFn func() string) ui.Element {
 	}
 	openSig := ui.NewSignal(false)
 	btn := ui.ButtonBase().
+		Focusable().
 		Label(lbl).
 		Tooltip(func() string {
 			if helpFn == nil {
@@ -486,8 +646,8 @@ func InfoHelpPopover(title string, helpFn func() string) ui.Element {
 			openSig.Update(func(v bool) bool { return !v })
 		}).
 		Style(
-			s.Width(18),
-			s.Height(18),
+			s.Width(24),
+			s.Height(24),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Radius(0),
@@ -497,7 +657,7 @@ func InfoHelpPopover(title string, helpFn func() string) ui.Element {
 			s.Shrink(0),
 		).
 		Children(func() {
-			ui.Icon(icons.Info).Style(s.Width(12), s.Height(12))
+			ui.Icon(icons.Info).Style(s.Width(13), s.Height(13))
 		})
 
 	ui.Popover(btn, openSig, func(panel ui.Element) {
@@ -513,7 +673,7 @@ func InfoHelpPopover(title string, helpFn func() string) ui.Element {
 		ui.Column().Style(s.Gap(6), s.Width(s.Fill), s.MinWidth(0)).Children(func() {
 			ui.Row().Style(s.Justify(s.SpaceBetween), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 				ui.Text(lbl).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
-				components.GhostIconButton(icons.Close, "Close", false, func() {
+				components.GhostIconButton(icons.Close, i18n.T("关闭 (Esc)", "Close (Esc)"), false, func() {
 					openSig.Set(false)
 				}).Style(s.Radius(0))
 			})
@@ -528,13 +688,42 @@ func InfoHelpPopover(title string, helpFn func() string) ui.Element {
 	return btn
 }
 
-// IconButton renders a reactive 26x26 zero-radius icon button styled consistently with `nothing/components.GhostIconButton`.
-func IconButton(icon *ui.SVG, label string, active func() bool, onClick func()) ui.Element {
+// IconButtonOpts configures a >=24x24 zero-radius icon button with UI1 DisabledReason support.
+type IconButtonOpts struct {
+	Icon           *ui.SVG
+	Label          string
+	Tooltip        string
+	DisabledReason string
+	Disabled       bool
+	Active         func() bool
+	Size           float32
+	OnClick        func()
+}
+
+// IconButtonWithOpts renders a keyboard-focusable >=24x24 zero-radius icon button (UI1 & UI4).
+func IconButtonWithOpts(opts IconButtonOpts) ui.Element {
+	sz := opts.Size
+	if sz < 24 {
+		sz = 24
+	}
+	tip := opts.Tooltip
+	if tip == "" {
+		tip = opts.Label
+	}
+	if opts.Disabled && opts.DisabledReason != "" {
+		if tip != "" && tip != opts.DisabledReason {
+			tip = tip + " — " + opts.DisabledReason
+		} else {
+			tip = opts.DisabledReason
+		}
+	}
 	btn := ui.ButtonBase().
-		Label(label).
-		Tooltip(label).
+		Focusable().
+		Label(opts.Label).
+		Tooltip(tip).
+		Disabled(opts.Disabled).
 		Style(s.Dynamic(func() s.Attr {
-			isAct := active != nil && active()
+			isAct := opts.Active != nil && opts.Active()
 			fg := s.Palette.TextMuted
 			bg := s.Transparent
 			border := s.Transparent
@@ -543,9 +732,17 @@ func IconButton(icon *ui.SVG, label string, active func() bool, onClick func()) 
 				bg = s.Palette.SurfaceHover
 				border = s.Palette.Accent
 			}
+			cursor := s.CursorPointer
+			opacity := float32(1.0)
+			hoverAttr := s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text))
+			if opts.Disabled {
+				cursor = s.CursorDefault
+				opacity = 0.45
+				hoverAttr = s.Of()
+			}
 			return s.Of(
-				s.Width(26),
-				s.Height(26),
+				s.Width(sz),
+				s.Height(sz),
 				s.Radius(0),
 				s.Align(s.Center),
 				s.Justify(s.Center),
@@ -553,24 +750,36 @@ func IconButton(icon *ui.SVG, label string, active func() bool, onClick func()) 
 				s.BorderWidth(1),
 				s.BorderColor(border),
 				s.TextColor(fg),
-				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
-				s.Cursor(s.CursorPointer),
+				s.Opacity(opacity),
+				hoverAttr,
+				s.Cursor(cursor),
 				s.Shrink(0),
 			)
 		})).
 		Children(func() {
-			if icon != nil {
-				ui.Icon(icon).Style(s.Width(14), s.Height(14))
+			if opts.Icon != nil {
+				ui.Icon(opts.Icon).Style(s.Width(14), s.Height(14))
 			}
 		})
-	if onClick != nil {
-		btn = btn.OnClick(onClick)
+	if opts.OnClick != nil && !opts.Disabled {
+		btn = btn.OnClick(opts.OnClick)
 	}
 	return btn
 }
 
+// IconButton renders a reactive 26x26 zero-radius icon button styled consistently with GhostIconButton.
+func IconButton(icon *ui.SVG, label string, active func() bool, onClick func()) ui.Element {
+	return IconButtonWithOpts(IconButtonOpts{
+		Icon:    icon,
+		Label:   label,
+		Active:  active,
+		Size:    26,
+		OnClick: onClick,
+	})
+}
+
 // ToggleSwitch wraps github.com/scriptk1d/nothing/input.SwitchWithOptions, inheriting automatic
-// 0px sharp industrial corners when Theme.Radius <= 0, GPU glide animation, and Space/Enter toggling.
+// 0px sharp industrial corners when Theme.Radius <= 0, glide animation, and Space/Enter toggling.
 func ToggleSwitch(sig *ui.Signal[bool], accessibleLabel string, displayLabel string, onChange func(bool)) ui.Element {
 	el := input.SwitchWithOptions(sig, input.SwitchOptions{
 		Label:    displayLabel,
@@ -583,13 +792,14 @@ func ToggleSwitch(sig *ui.Signal[bool], accessibleLabel string, displayLabel str
 	return el
 }
 
-// SearchInput renders a sharp zero-radius search/filter bar modeled on `nothing/components.SearchInput`.
+// SearchInput renders a sharp zero-radius search/filter bar modeled on nothing/components.SearchInput
+// with a 24x24 accessible clear button (UI4).
 func SearchInput(querySig *ui.Signal[string], placeholder func() string, onSubmit func()) ui.Element {
 	return ui.Row().Style(
 		s.Grow(1),
 		s.MinWidth(0),
 		s.Height(28),
-		s.Padding(0, 4, 0, 8),
+		s.Padding(0, 2, 0, 8),
 		s.Gap(6),
 		s.Align(s.Center),
 		s.Radius(0),
@@ -627,26 +837,37 @@ func SearchInput(querySig *ui.Signal[string], placeholder func() string, onSubmi
 			s.Padding(0),
 		)
 		ui.Show(func() bool { return querySig.Get() != "" }, func() {
-			components.GhostIconButton(icons.Close, "Clear (Esc)", false, func() {
-				querySig.Set("")
-			}).Style(s.Radius(0))
+			IconButtonWithOpts(IconButtonOpts{
+				Icon:    icons.Close,
+				Label:   i18n.T("清除筛选 (Esc)", "Clear (Esc)"),
+				Size:    24,
+				OnClick: func() { querySig.Set("") },
+			})
 		})
 	})
 }
 
-// RenderKVCard renders a sharp-cornered horizontal key-value row with an upstream `nothing` action button.
+// RenderKVCard renders a sharp-cornered horizontal key-value row with a DisabledReason-aware copy button (UI1).
 func RenderKVCard(label, value string, copyLabel string, onCopy func(string)) {
 	if copyLabel == "" {
 		copyLabel = "Copy"
 	}
+	empty := value == ""
 	ui.Row().Style(CardRow).Children(func() {
 		ui.Text(label).Style(s.Width(136), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		ui.Text(value).Style(MonoValue).Selectable()
-		btn := SecondaryButtonSM(copyLabel, func() {
-			if onCopy != nil && value != "" {
-				onCopy(value)
-			}
-		}).Label("Copy " + label).Disabled(value == "")
+		btn := Button(button.Options{
+			Label:          copyLabel,
+			Variant:        button.VariantSecondary,
+			Size:           button.SizeSM,
+			Disabled:       empty,
+			DisabledReason: i18n.T("当前值为空，无可复制内容", "Nothing to copy when value is empty"),
+			OnClick: func() {
+				if onCopy != nil && value != "" {
+					onCopy(value)
+				}
+			},
+		}).Label("Copy " + label)
 		_ = btn
 	})
 }
@@ -691,12 +912,12 @@ func WatchChange[T comparable](sig *ui.Signal[T], fn func(T)) {
 	})
 }
 
-// SquareSlider renders a 0px sharp-cornered horizontal slider built on ui.SliderBase.
+// SquareSlider renders a 0px sharp-cornered horizontal slider (>=24px height per UI4) built on ui.SliderBase.
 func SquareSlider(sig *ui.Signal[float64], lo, hi float64, label string, extraStyle ...s.Attr) ui.Element {
 	sl := ui.SliderBase(sig, lo, hi, ui.SliderOptions{Step: 1}).
 		Label(label).
 		Style(
-			s.Height(22),
+			s.Height(24),
 			s.Width(180),
 			s.Radius(0),
 			s.Cursor(s.CursorPointer),
@@ -740,4 +961,184 @@ func SquareSlider(sig *ui.Signal[float64], lo, hi float64, label string, extraSt
 		sl.Repaint()
 	})
 	return sl
+}
+
+// SliderWithInput pairs SquareSlider with 24x24 -/+ stepper buttons and a synchronized numeric input
+// for 1:1 pointer and keyboard/numeric direct-manipulation parity (UI4, UI5, UI6).
+func SliderWithInput(sig *ui.Signal[float64], lo, hi, step float64, unit, label string, sliderWidth float32) ui.Element {
+	if step <= 0 {
+		step = 1
+	}
+	if sliderWidth <= 0 {
+		sliderWidth = 156
+	}
+	textSig := ui.NewSignal(strconv.Itoa(int(math.Round(sig.Peek()))))
+	ui.Watch(sig.Get, func(v, _ float64) {
+		formatted := strconv.Itoa(int(math.Round(v)))
+		if textSig.Peek() != formatted {
+			textSig.Set(formatted)
+		}
+	})
+
+	commitText := func() {
+		raw := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(textSig.Peek()), unit))
+		val, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			textSig.Set(strconv.Itoa(int(math.Round(sig.Peek()))))
+			return
+		}
+		clamped := max(lo, min(hi, math.Round(val)))
+		sig.Set(clamped)
+		textSig.Set(strconv.Itoa(int(clamped)))
+	}
+
+	return ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+		SquareSlider(sig, lo, hi, label, s.Width(sliderWidth))
+
+		ui.Dynamic(func() {
+			cur := sig.Get()
+			atMin := cur <= lo
+			atMax := cur >= hi
+			Button(button.Options{
+				Label:          "-",
+				Tooltip:        i18n.T("减小数值", "Decrease"),
+				Variant:        button.VariantSecondary,
+				Size:           button.SizeSM,
+				Disabled:       atMin,
+				DisabledReason: fmt.Sprintf(i18n.T("已达最小值 %.0f%s", "Minimum %.0f%s reached"), lo, unit),
+				OnClick: func() {
+					sig.Set(max(lo, math.Round(sig.Peek()-step)))
+				},
+			}).Label("Decrease " + label)
+
+			Button(button.Options{
+				Label:          "+",
+				Tooltip:        i18n.T("增大数值", "Increase"),
+				Variant:        button.VariantSecondary,
+				Size:           button.SizeSM,
+				Disabled:       atMax,
+				DisabledReason: fmt.Sprintf(i18n.T("已达最大值 %.0f%s", "Maximum %.0f%s reached"), hi, unit),
+				OnClick: func() {
+					sig.Set(min(hi, math.Round(sig.Peek()+step)))
+				},
+			}).Label("Increase " + label)
+		})
+
+		inp := ui.TextInput(textSig).
+			OnSubmit(commitText).
+			OnTextKey(func(tk ui.TextKey) bool {
+				if tk.Key == ui.KeyEscape {
+					curStr := strconv.Itoa(int(math.Round(sig.Peek())))
+					tk.SetText(curStr)
+					textSig.Set(curStr)
+					return true
+				}
+				return false
+			})
+		inp.OnFocus(func(focused bool) {
+			if !focused {
+				commitText()
+			}
+		}).Label(label+" Value").Style(s.Width(52), s.Height(24), s.Padding(2, 6), s.Radius(0), s.Font("monospace"), s.FontSize(12))
+
+		if unit != "" {
+			ui.Text(unit).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+		}
+	})
+}
+
+// ConfirmRequest describes one dynamically requested consequence-aware confirmation modal (UI2).
+type ConfirmRequest struct {
+	Seq              uint64
+	Title            string
+	Message          string
+	Impact           string
+	Severity         dialog.Severity
+	ConfirmLabel     string
+	CancelLabel      string
+	RequireTypedText string
+	OnConfirm        func()
+	OnCancel         func()
+}
+
+// ConfirmController coordinates a reusable nothing/dialog.Confirm overlay inside any view or tool session.
+type ConfirmController struct {
+	openSig *ui.Signal[bool]
+	reqSig  *ui.Signal[ConfirmRequest]
+	seq     uint64
+}
+
+// NewConfirmController creates a consequence-aware confirmation dialog controller.
+func NewConfirmController() *ConfirmController {
+	return &ConfirmController{
+		openSig: ui.NewSignal(false),
+		reqSig:  ui.NewSignalFunc(ConfirmRequest{}, nil),
+	}
+}
+
+// IsOpen reports whether the confirmation modal is currently displayed.
+func (cc *ConfirmController) IsOpen() bool {
+	return cc != nil && cc.openSig != nil && cc.openSig.Peek()
+}
+
+// Ask opens the confirmation modal with explicit Severity, Impact summary, and safe-default focus on Danger.
+func (cc *ConfirmController) Ask(req ConfirmRequest) {
+	if cc == nil {
+		if req.OnConfirm != nil {
+			req.OnConfirm()
+		}
+		return
+	}
+	if cc.openSig.Peek() {
+		cc.openSig.Set(false)
+	}
+	cc.seq++
+	req.Seq = cc.seq
+	if req.CancelLabel == "" {
+		req.CancelLabel = i18n.T("取消", "Cancel")
+	}
+	if req.ConfirmLabel == "" {
+		if req.Severity == dialog.SeverityDanger {
+			req.ConfirmLabel = i18n.T("确认删除", "Confirm Delete")
+		} else {
+			req.ConfirmLabel = i18n.T("确认继续", "Confirm")
+		}
+	}
+	cc.reqSig.Set(req)
+	cc.openSig.Set(true)
+}
+
+// Mount attaches the reactive nothing/dialog.Confirm modal overlay to the current UI view tree.
+func (cc *ConfirmController) Mount() {
+	if cc == nil {
+		return
+	}
+	ui.Dynamic(func() {
+		req := cc.reqSig.Get()
+		if req.Seq == 0 {
+			return
+		}
+		typedPrompt := ""
+		typedReason := ""
+		if req.RequireTypedText != "" {
+			typedPrompt = fmt.Sprintf(i18n.T("请输入 %s 以确认执行：", "Type %s to confirm:"), req.RequireTypedText)
+			typedReason = fmt.Sprintf(i18n.T("请先准确输入 %s 以启用确认按钮", "Type %s above to enable confirmation"), req.RequireTypedText)
+		}
+		dialog.Confirm(dialog.ConfirmConfig{
+			Open:                cc.openSig,
+			Title:               req.Title,
+			Message:             req.Message,
+			Impact:              req.Impact,
+			Severity:            req.Severity,
+			ConfirmLabel:        req.ConfirmLabel,
+			CancelLabel:         req.CancelLabel,
+			TypedPromptLabel:    typedPrompt,
+			TypedDisabledReason: typedReason,
+			CloseTooltip:        i18n.T("关闭对话框 (Esc)", "Close (Esc)"),
+			RequireTypedText:    req.RequireTypedText,
+			Width:               440,
+			OnConfirm:           req.OnConfirm,
+			OnCancel:            req.OnCancel,
+		})
+	})
 }

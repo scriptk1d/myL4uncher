@@ -2,6 +2,7 @@ package codec
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
@@ -10,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -26,6 +28,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/code"
 	"github.com/scriptk1d/nothing/desktop"
 	s "github.com/scriptk1d/nothing/style"
@@ -253,6 +256,7 @@ type jsonSession struct {
 	st         *code.State
 	pathQuery  *ui.Signal[string]
 	status     *ui.Signal[string]
+	isEmptySig *ui.Signal[bool]
 	queryMatch *ui.Signal[string]
 	goStruct   *ui.Signal[string]
 }
@@ -284,6 +288,7 @@ func newJSONSession(ctx core.SessionContext) *jsonSession {
 		},
 		pathQuery:  ui.NewSignal(""),
 		status:     ui.NewSignal(""),
+		isEmptySig: ui.NewSignal(strings.TrimSpace(initial) == ""),
 		queryMatch: ui.NewSignal(""),
 		goStruct:   ui.NewSignal(""),
 	}
@@ -305,6 +310,7 @@ func (js *jsonSession) Close()                        {}
 
 func (js *jsonSession) validateCurrent() {
 	raw := strings.TrimSpace(js.buf.String())
+	js.isEmptySig.Set(raw == "")
 	if raw == "" {
 		js.status.Set(i18n.T("请在编辑器中粘贴或输入 JSON 内容", "Paste or type JSON into the editor"))
 		return
@@ -461,24 +467,70 @@ func (js *jsonSession) Render() {
 
 	ui.Column().Style(uikit.PageFill).Children(func() {
 		ui.Row().Style(uikit.ToolbarRow, s.Wrap(true)).Children(func() {
-			uikit.PrimaryButtonSM(i18n.TFunc("美化格式化", "Format"), func() {
-				js.applyTransform(func(in string) (string, error) { return formatJSONText(in, false) }, "Formatted JSON")
-			})
-			uikit.SecondaryButtonSM(i18n.TFunc("排序键", "Sort Keys"), func() {
-				js.applyTransform(func(in string) (string, error) { return formatJSONText(in, true) }, "Sorted object keys")
-			})
-			uikit.SecondaryButtonSM(i18n.TFunc("压缩单行", "Minify"), func() {
-				js.applyTransform(minifyJSONText, "Minified JSON")
-			})
-			uikit.SecondaryButtonSM("Go Struct", js.generateGoStruct)
-			uikit.SecondaryButtonSM(i18n.TFunc("转义", "Escape"), func() {
-				js.applyTransform(func(in string) (string, error) {
-					b, err := json.Marshal(in)
-					return string(b), err
-				}, "Escaped string")
-			})
-			uikit.SecondaryButtonSM(i18n.TFunc("反转义", "Unescape"), func() {
-				js.applyTransform(unescapeJSONText, "Unescaped string")
+			ui.Dynamic(func() {
+				empty := js.isEmptySig.Get()
+				reason := i18n.T("请先在编辑器中输入或粘贴 JSON 内容", "Paste or type JSON content into the editor first")
+				uikit.Button(button.Options{
+					Label:          i18n.T("美化格式化", "Format"),
+					Variant:        button.VariantPrimary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: reason,
+					OnClick: func() {
+						js.applyTransform(func(in string) (string, error) { return formatJSONText(in, false) }, "Formatted JSON")
+					},
+				})
+				uikit.Button(button.Options{
+					Label:          i18n.T("排序键", "Sort Keys"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: reason,
+					OnClick: func() {
+						js.applyTransform(func(in string) (string, error) { return formatJSONText(in, true) }, "Sorted object keys")
+					},
+				})
+				uikit.Button(button.Options{
+					Label:          i18n.T("压缩单行", "Minify"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: reason,
+					OnClick: func() {
+						js.applyTransform(minifyJSONText, "Minified JSON")
+					},
+				})
+				uikit.Button(button.Options{
+					Label:          "Go Struct",
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: reason,
+					OnClick:        js.generateGoStruct,
+				})
+				uikit.Button(button.Options{
+					Label:          i18n.T("转义", "Escape"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: reason,
+					OnClick: func() {
+						js.applyTransform(func(in string) (string, error) {
+							b, err := json.Marshal(in)
+							return string(b), err
+						}, "Escaped string")
+					},
+				})
+				uikit.Button(button.Options{
+					Label:          i18n.T("反转义", "Unescape"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: reason,
+					OnClick: func() {
+						js.applyTransform(unescapeJSONText, "Unescaped string")
+					},
+				})
 			})
 			uikit.SecondaryButtonSM(i18n.TFunc("打开文件", "Open File"), js.openJSONFile)
 
@@ -499,8 +551,18 @@ func (js *jsonSession) Render() {
 					}
 				}
 			})
-			uikit.SecondaryButtonSM(i18n.TFunc("复制", "Copy"), func() {
-				copyToast(js.ctx, js.buf.String(), i18n.T("已复制 JSON", "Copied JSON"))
+			ui.Dynamic(func() {
+				empty := js.isEmptySig.Get()
+				uikit.Button(button.Options{
+					Label:          i18n.T("复制", "Copy"),
+					Variant:        button.VariantSecondary,
+					Size:           button.SizeSM,
+					Disabled:       empty,
+					DisabledReason: i18n.T("编辑器内容为空", "Editor content is empty"),
+					OnClick: func() {
+						copyToast(js.ctx, js.buf.String(), i18n.T("已复制 JSON", "Copied JSON"))
+					},
+				})
 			})
 		})
 
@@ -811,8 +873,20 @@ func (ds *diffSession) Render() {
 				ds.newBuf.Set(a)
 			})
 			uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
+				prevL, prevR := ds.oldBuf.String(), ds.newBuf.String()
+				if prevL == "" && prevR == "" {
+					return
+				}
 				ds.oldBuf.Set("")
 				ds.newBuf.Set("")
+				ds.ctx.NotifyUndo(
+					i18n.T("已清空两侧对比文本", "Cleared both diff panes"),
+					i18n.T("撤销", "Undo"),
+					func() {
+						ds.oldBuf.Set(prevL)
+						ds.newBuf.Set(prevR)
+					},
+				)
 			})
 			ui.Spacer()
 			uikit.ToggleSwitch(ds.ignoreWS, "Ignore Whitespace", i18n.T("忽略空白", "Ignore WS"), func(val bool) {
@@ -900,8 +974,18 @@ func (bs *base64Session) Render() {
 						bs.rawText.Set(clip)
 					}
 				})
-				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
-					bs.rawText.Set("")
+				ui.Dynamic(func() {
+					empty := bs.rawText.Get() == ""
+					uikit.Button(button.Options{
+						Label:          i18n.T("清空", "Clear"),
+						Variant:        button.VariantSecondary,
+						Size:           button.SizeSM,
+						Disabled:       empty,
+						DisabledReason: i18n.T("输入内容已为空", "Input is already empty"),
+						OnClick: func() {
+							bs.rawText.Set("")
+						},
+					})
 				})
 			})
 			ui.TextArea(bs.rawText).
@@ -1012,8 +1096,18 @@ func (us *urlSession) Render() {
 						us.src.Set(clip)
 					}
 				})
-				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
-					us.src.Set("")
+				ui.Dynamic(func() {
+					empty := us.src.Get() == ""
+					uikit.Button(button.Options{
+						Label:          i18n.T("清空", "Clear"),
+						Variant:        button.VariantSecondary,
+						Size:           button.SizeSM,
+						Disabled:       empty,
+						DisabledReason: i18n.T("输入内容已为空", "Input is already empty"),
+						OnClick: func() {
+							us.src.Set("")
+						},
+					})
 				})
 			})
 			ui.TextArea(us.src).
@@ -1132,8 +1226,18 @@ func (js *jwtSession) Render() {
 						js.token.Set(strings.TrimSpace(strings.TrimPrefix(clip, "Bearer ")))
 					}
 				})
-				uikit.SecondaryButtonSM(i18n.TFunc("清空", "Clear"), func() {
-					js.token.Set("")
+				ui.Dynamic(func() {
+					empty := strings.TrimSpace(js.token.Get()) == ""
+					uikit.Button(button.Options{
+						Label:          i18n.T("清空", "Clear"),
+						Variant:        button.VariantSecondary,
+						Size:           button.SizeSM,
+						Disabled:       empty,
+						DisabledReason: i18n.T("输入内容已为空", "Input is already empty"),
+						OnClick: func() {
+							js.token.Set("")
+						},
+					})
 				})
 			})
 			ui.TextArea(js.token).
@@ -1208,18 +1312,21 @@ type hashSession struct {
 	textSrc     *ui.Signal[string]
 	digests     *ui.Signal[hashDigests]
 	fileMode    *ui.Signal[bool]
+	hashingBusy *ui.Signal[bool]
 	mu          sync.Mutex
 	postMain    func(func())
+	hashCancel  context.CancelFunc
 	pendingFile string
 	closed      bool
 }
 
 func newHashSession(ctx core.SessionContext) *hashSession {
 	hs := &hashSession{
-		ctx:      ctx,
-		textSrc:  ui.NewSignal(""),
-		digests:  ui.NewSignal(hashDigests{}),
-		fileMode: ui.NewSignal(false),
+		ctx:         ctx,
+		textSrc:     ui.NewSignal(""),
+		digests:     ui.NewSignal(hashDigests{}),
+		fileMode:    ui.NewSignal(false),
+		hashingBusy: ui.NewSignal(false),
 	}
 	if ctx.SubPlaceholder != nil {
 		ctx.SubPlaceholder.Set(i18n.T("输入文本实时计算哈希，或点击下方按钮选择大文件…", "Type text in SubInput or pick a local file to compute checksums…"))
@@ -1228,9 +1335,10 @@ func newHashSession(ctx core.SessionContext) *hashSession {
 		p := ctx.Payload.Files[0]
 		hs.fileMode.Set(true)
 		if st, err := os.Stat(p); err == nil && st.Size() <= 2<<20 {
-			hs.digests.Set(computeFileHashes(p))
+			d, _ := computeFileHashesContext(context.Background(), p)
+			hs.digests.Set(d)
 		} else {
-			hs.digests.Set(hashDigests{Target: "Computing checksum for " + filepath.Base(p) + "…"})
+			hs.digests.Set(hashDigests{Target: i18n.T("正在计算文件校验和: ", "Computing checksum for ") + filepath.Base(p) + "…"})
 			hs.pendingFile = p
 		}
 	} else {
@@ -1244,11 +1352,30 @@ func newHashSession(ctx core.SessionContext) *hashSession {
 	return hs
 }
 
+func (hs *hashSession) cancelActiveHash() {
+	hs.mu.Lock()
+	cancel := hs.hashCancel
+	hs.hashCancel = nil
+	hs.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (hs *hashSession) hashFileAsync(path string, win *desktop.Window) {
+	hs.cancelActiveHash()
+	hCtx, cancel := context.WithCancel(context.Background())
+	hs.mu.Lock()
+	hs.hashCancel = cancel
+	hs.mu.Unlock()
+
+	baseName := filepath.Base(path)
 	hs.fileMode.Set(true)
-	hs.digests.Set(hashDigests{Target: "Computing checksum for " + filepath.Base(path) + "…"})
+	hs.hashingBusy.Set(true)
+	hs.digests.Set(hashDigests{Target: i18n.T("正在计算文件校验和: ", "Computing checksum for ") + baseName + "…"})
 	go func() {
-		d := computeFileHashes(path)
+		defer cancel()
+		d, err := computeFileHashesContext(hCtx, path)
 		hs.mu.Lock()
 		closed := hs.closed
 		post := hs.postMain
@@ -1256,10 +1383,20 @@ func (hs *hashSession) hashFileAsync(path string, win *desktop.Window) {
 		if closed {
 			return
 		}
+		apply := func() {
+			hs.hashingBusy.Set(false)
+			if errors.Is(err, context.Canceled) {
+				hs.digests.Set(hashDigests{Target: i18n.T("已取消哈希计算: ", "Canceled checksum for ") + baseName})
+				return
+			}
+			hs.digests.Set(d)
+		}
 		if win != nil {
-			win.Update(func() { hs.digests.Set(d) })
+			win.Update(apply)
 		} else if post != nil {
-			post(func() { hs.digests.Set(d) })
+			post(apply)
+		} else {
+			apply()
 		}
 	}()
 }
@@ -1293,24 +1430,41 @@ func computeBytesHashes(label string, b []byte) hashDigests {
 	}
 }
 
-func computeFileHashes(path string) hashDigests {
+func computeFileHashesContext(ctx context.Context, path string) (hashDigests, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return hashDigests{Target: "Error: " + err.Error()}
+		return hashDigests{Target: "Error: " + err.Error()}, err
 	}
 	defer f.Close()
 	m5, s1, s256, s512 := md5.New(), sha1.New(), sha256.New(), sha512.New()
-	n, err := io.Copy(io.MultiWriter(m5, s1, s256, s512), f)
-	if err != nil {
-		return hashDigests{Target: "Error: " + err.Error()}
+	mw := io.MultiWriter(m5, s1, s256, s512)
+	buf := make([]byte, 64*1024)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return hashDigests{}, err
+		}
+		nr, rErr := f.Read(buf)
+		if nr > 0 {
+			total += int64(nr)
+			if _, wErr := mw.Write(buf[:nr]); wErr != nil {
+				return hashDigests{Target: "Error: " + wErr.Error()}, wErr
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return hashDigests{Target: "Error: " + rErr.Error()}, rErr
+		}
 	}
 	return hashDigests{
-		Target: fmt.Sprintf("File: %s (%d bytes)", filepath.Base(path), n),
+		Target: fmt.Sprintf("File: %s (%d bytes)", filepath.Base(path), total),
 		MD5:    hex.EncodeToString(m5.Sum(nil)),
 		SHA1:   hex.EncodeToString(s1.Sum(nil)),
 		SHA256: hex.EncodeToString(s256.Sum(nil)),
 		SHA512: hex.EncodeToString(s512.Sum(nil)),
-	}
+	}, nil
 }
 
 func (hs *hashSession) ManifestID() string   { return "codec" }
@@ -1321,7 +1475,12 @@ func (hs *hashSession) PreferredHeight() int { return 480 }
 func (hs *hashSession) Close() {
 	hs.mu.Lock()
 	hs.closed = true
+	cancel := hs.hashCancel
+	hs.hashCancel = nil
 	hs.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 func (hs *hashSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
@@ -1349,6 +1508,8 @@ func (hs *hashSession) Render() {
 
 	if hs.ctx.SubInput != nil {
 		uikit.WatchChange(hs.ctx.SubInput, func(v string) {
+			hs.cancelActiveHash()
+			hs.hashingBusy.Set(false)
 			hs.fileMode.Set(false)
 			hs.textSrc.Set(v)
 			hs.digests.Set(computeBytesHashes("Text", []byte(v)))
@@ -1364,13 +1525,27 @@ func (hs *hashSession) Render() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 				ui.Text(func() string { return hs.digests.Get().Target }).Style(uikit.SectionHeading, s.Grow(1), s.SingleLine(true))
-				ui.Show(hs.fileMode.Get, func() {
-					uikit.SecondaryButtonSM(i18n.TFunc("切回文本哈希", "Text Mode"), func() {
-						hs.fileMode.Set(false)
-						hs.digests.Set(computeBytesHashes("Text", []byte(hs.textSrc.Peek())))
+				ui.Dynamic(func() {
+					busy := hs.hashingBusy.Get()
+					fMode := hs.fileMode.Get()
+					if busy {
+						uikit.DangerButtonSM(i18n.T("取消计算", "Cancel"), hs.cancelActiveHash)
+					} else if fMode {
+						uikit.SecondaryButtonSM(i18n.T("切回文本哈希", "Text Mode"), func() {
+							hs.fileMode.Set(false)
+							hs.digests.Set(computeBytesHashes("Text", []byte(hs.textSrc.Peek())))
+						})
+					}
+					uikit.Button(button.Options{
+						Label:          i18n.T("选择本地大文件…", "Pick File…"),
+						Variant:        button.VariantPrimary,
+						Size:           button.SizeSM,
+						Loading:        busy,
+						LoadingLabel:   i18n.T("计算中…", "Hashing…"),
+						LoadingTooltip: i18n.T("正在后台流式计算文件哈希摘要…", "Streaming file checksums in background…"),
+						OnClick:        hs.pickFileToHash,
 					})
 				})
-				uikit.PrimaryButtonSM(i18n.TFunc("选择本地大文件…", "Pick File…"), hs.pickFileToHash)
 			})
 
 			ui.Show(func() bool { return !hs.fileMode.Get() }, func() {
@@ -1622,7 +1797,7 @@ func (us *uuidSession) Render() {
 	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
-				ui.Text(i18n.TFunc("加密安全随机标识符 (crypto/rand)", "Cryptographic Identifiers")).Style(uikit.SectionHeading, s.Grow(1))
+				ui.Text(i18n.TFunc("加密安全随机标识符", "Cryptographic Identifiers")).Style(uikit.SectionHeading, s.Grow(1))
 				uikit.SecondaryButtonSM(i18n.TFunc("批量复制 5 个 UUID", "Copy 5 UUIDs"), func() {
 					copyToast(us.ctx, us.bundle.Peek().Batch5, i18n.T("已复制 5 个 UUID", "Copied 5 UUIDs"))
 				})
@@ -1657,7 +1832,7 @@ type regexSession struct {
 func newRegexSession(ctx core.SessionContext) *regexSession {
 	defaultPat := `([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`
 	if ctx.SubPlaceholder != nil {
-		ctx.SubPlaceholder.Set(i18n.T("输入正则表达式（如 ([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+)）…", "Enter Go regexp pattern…"))
+		ctx.SubPlaceholder.Set(i18n.T("输入正则表达式（如 ([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+)）…", "Enter regular expression pattern…"))
 	}
 	if ctx.SubInput != nil && ctx.SubInput.Peek() == "" {
 		ctx.SubInput.Set(defaultPat)
@@ -1707,7 +1882,7 @@ func (rs *regexSession) Render() {
 	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 16)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
-				ui.Text(i18n.TFunc("正则表达式 (RE2):", "Regex Pattern:")).Style(uikit.SectionHeading, s.NoShrink(true))
+				ui.Text(i18n.TFunc("正则表达式:", "Regex Pattern:")).Style(uikit.SectionHeading, s.NoShrink(true))
 				ui.TextInput(rs.pattern).
 					Placeholder(`([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`).
 					Label("Regex pattern").
@@ -1733,7 +1908,7 @@ func (rs *regexSession) Render() {
 				replTpl := rs.replace.Get()
 
 				if pattern == "" {
-					ui.Text(i18n.T("在上方输入正则表达式即可实时高亮捕获组与替换预览。", "Enter a Go regexp pattern above to preview matches and replacements.")).
+					ui.Text(i18n.T("在上方输入正则表达式即可实时高亮捕获组与替换预览。", "Enter a regular expression pattern above to preview matches and replacements.")).
 						Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					return
 				}

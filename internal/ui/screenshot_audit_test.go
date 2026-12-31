@@ -19,6 +19,9 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
 	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	kp "github.com/scriptk1d/myL4uncher/pkg/keepass"
+	"github.com/scriptk1d/myL4uncher/pkg/updater"
 	"github.com/scriptk1d/nothing/ui"
 )
 
@@ -191,7 +194,10 @@ func TestAuditCaptureAllScreens(t *testing.T) {
 
 	// 14-19. Settings window (all 6 tabs)
 	sc := NewSettingsController(cfgStore, reg, SettingsHooks{
-		CurrentVersion:      "0.4.8",
+		CurrentVersion:    "0.5.0",
+		PreviewMainPanel:  func() {},
+		ClearClipHistory:  func() { clipStore.ClearUnpinned() },
+		ResetFrecency:     func() error { return nil },
 		ActiveMainHotkey:  func() string { return "Alt+Space" },
 		ActiveSuperHotkey: func() string { return "Alt+Shift+C" },
 		AppCount:          func() int { return 128 },
@@ -214,5 +220,134 @@ func TestAuditCaptureAllScreens(t *testing.T) {
 		sc.OpenSection(tab.sec)
 		setTT.Advance(0)
 		saveAuditPNG(t, outDir, tab.file, setTT)
+	}
+}
+
+func TestAuditCaptureHCIOverlaysAndThemes(t *testing.T) {
+	outDir := os.Getenv("MYL4UNCHER_HCI_AUDIT_DIR")
+	if outDir == "" {
+		t.Skip("set MYL4UNCHER_HCI_AUDIT_DIR to capture HCI overlay & light-theme audit screenshots")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp, cfgStore, clipStore, _, reg := buildFullTestEnv(t)
+	i18n.Set("zh-CN")
+	_ = cfgStore.Update(func(c *store.Config) { c.Language = "zh-CN" })
+	defer func() {
+		uikit.ThemeModeSignal.Set("dark")
+		uikit.ThemeSchemeSignal.Set("Catppuccin Mocha")
+		i18n.Set("en-US")
+	}()
+
+	// 1. Danger dialog.Confirm modal over Settings Index & About
+	{
+		e1, _ := clipStore.AddText("pinned-deploy-key")
+		clipStore.TogglePin(e1.ID)
+		clipStore.AddText("temp-snippet-1")
+		clipStore.AddText("temp-snippet-2")
+
+		sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+			CurrentVersion:   "0.5.0",
+			ClearClipHistory: func() { clipStore.ClearUnpinned() },
+			ResetFrecency:    func() error { return nil },
+			AppCount:         func() int { return 142 },
+		})
+		tt := ui.NewTester(sc.View, 980, 740)
+		sc.OpenSection("data")
+		tt.Advance(0)
+		_ = tt.Click("清空剪贴板历史")
+		tt.Advance(0)
+		saveAuditPNG(t, outDir, "hci-confirm-danger.png", tt)
+		tt.Close()
+	}
+
+	// 2. Modal dialog.CredentialPrompt privilege escalation over Settings Software Updates
+	{
+		sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+			CurrentVersion: "0.5.0",
+			AppCount:       func() int { return 142 },
+		})
+		tt := ui.NewTester(sc.View, 980, 740)
+		sc.OpenSection("data")
+		sc.updDownloaded.Set(&updater.DownloadedUpdate{LocalPath: filepath.Join(tmp, "myl4uncher.rpm")})
+		sc.updTargetSummary.Set("myl4uncher-v0.5.0-linux-amd64.rpm  ·  RPM 软件包")
+		sc.updSudoOpen.Set(true)
+		tt.Advance(0)
+		saveAuditPNG(t, outDir, "hci-credential-prompt.png", tt)
+		tt.Close()
+	}
+
+	// 3. Clipboard FilterSummaryBar (hidden pinned count) + sticky Undo & Error toast stack
+	{
+		panel := NewPanelController(reg, PanelCallbacks{})
+		panel.PrepareSummon(core.Payload{})
+		panel.MountFeature("clipboard.history", core.Payload{})
+		var rootCtx *ui.Context
+		tt := ui.NewTester(func() {
+			rootCtx = ui.Current()
+			panel.View()
+		}, PanelWidth, 540)
+		tt.Advance(0)
+		panel.SubInput.Set("temp")
+		uikit.NotifyUndo(rootCtx, "已删除剪贴板记录：API 调试令牌", "撤销", func() {})
+		tt.Advance(0)
+		saveAuditPNG(t, outDir, "hci-sticky-undo-toast.png", tt)
+		tt.Close()
+	}
+
+	// 4. KeePass unlocked vault with Unsaved * window badge, Unsaved Edits * strip, and Close guard modal
+	{
+		vaultPath := filepath.Join(tmp, "audit_vault.kdbx")
+		db := kp.NewDatabase("Team Secrets")
+		ent := kp.NewEntry("Production PostgreSQL")
+		ent.SetField("UserName", "db_admin", false)
+		ent.SetField("Password", "Pr0d!PgSql#2026", true)
+		ent.SetField("URL", "https://db.internal.example.com", false)
+		db.Root.Entries = append(db.Root.Entries, ent)
+		creds := kp.NewPasswordCredentials("Audit#Pass1")
+		_ = kp.SaveFile(vaultPath, db, creds, kp.DefaultSaveOptions())
+
+		host, _, _, kpTT := mountDetachedFeatureForTest(t, reg, "keepass.vault", core.Payload{Files: []string{vaultPath}}, 1200, 720)
+		host.CloseWindow = func() {}
+		_ = kpTT.Click("主密码")
+		kpTT.Type("Audit#Pass1")
+		_ = kpTT.Click("解锁密码库")
+		waitForTesterText(t, kpTT, "Production PostgreSQL", 5*time.Second)
+		_ = kpTT.Click("Entry Title")
+		kpTT.Type(" (Primary)")
+		kpTT.Advance(0)
+		saveAuditPNG(t, outDir, "hci-keepass-dirty-banner.png", kpTT)
+		host.RequestClose()
+		kpTT.Advance(0)
+		saveAuditPNG(t, outDir, "hci-keepass-close-guard.png", kpTT)
+	}
+
+	// 5. Light Theme (Catppuccin Latte) visual contrast & alignment audit
+	uikit.ThemeModeSignal.Set("scheme")
+	uikit.ThemeSchemeSignal.Set("Catppuccin Latte")
+	{
+		sc := NewSettingsController(cfgStore, reg, SettingsHooks{
+			CurrentVersion:    "0.5.0",
+			PreviewMainPanel:  func() {},
+			ActiveMainHotkey:  func() string { return "Alt+Space" },
+			ActiveSuperHotkey: func() string { return "Alt+Shift+C" },
+		})
+		sc.themeMode.Set("scheme")
+		sc.themeScheme.Set("Catppuccin Latte")
+		tt := ui.NewTester(sc.View, 980, 760)
+		tt.Advance(0)
+		saveAuditPNG(t, outDir, "hci-light-settings.png", tt)
+		tt.Close()
+	}
+	{
+		_, _, _, cwTT := mountDetachedFeatureForTest(t, reg, "crypto.workbench", core.InspectText("Zero-radius light theme contrast check"), 1240, 720)
+		_ = cwTT.Click("Add To Base64")
+		_ = cwTT.Click("Add To Hex")
+		cwTT.Advance(0)
+		time.Sleep(80 * time.Millisecond)
+		cwTT.Advance(0)
+		saveAuditPNG(t, outDir, "hci-light-cryptolab.png", cwTT)
 	}
 }

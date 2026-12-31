@@ -19,13 +19,14 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/httpfileshare"
+	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/desktop"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
 )
 
-// Provider manages a background-capable pure-Go LAN HTTP File Share server ported from myterm.
+// Provider manages a background-capable LAN HTTP File Share server.
 type Provider struct {
 	srv *httpfileshare.Server
 
@@ -116,6 +117,7 @@ type fileShareSession struct {
 
 	rootDirSig     *ui.Signal[string]
 	bindAddrSig    *ui.Signal[string]
+	bindTouchedSig *ui.Signal[bool]
 	pinSig         *ui.Signal[string]
 	showPINSig     *ui.Signal[bool]
 	allowUploadSig *ui.Signal[bool]
@@ -175,6 +177,7 @@ func newFileShareSession(prov *Provider, ctx core.SessionContext) *fileShareSess
 		ctx:            ctx,
 		rootDirSig:     ui.NewSignal(initDir),
 		bindAddrSig:    ui.NewSignal(initBind),
+		bindTouchedSig: ui.NewSignal(false),
 		pinSig:         ui.NewSignal(initPIN),
 		showPINSig:     ui.NewSignal(false),
 		allowUploadSig: ui.NewSignal(initUpload),
@@ -438,6 +441,13 @@ func buildItemDownloadURL(baseURL, relPath string, isDir bool) string {
 	return base + "/" + strings.Join(segs, "/") + query
 }
 
+func bindValidationMessage() string {
+	return i18n.T(
+		"监听地址格式无效：请输入 host:port（端口需为 0 或 1024–65535），您的输入已保留。",
+		"Invalid bind address: enter host:port (port 0 or 1024–65535); input preserved.",
+	)
+}
+
 func (fs *fileShareSession) startServer() {
 	dir := core.ExpandUserPath(strings.TrimSpace(fs.rootDirSig.Peek()))
 	bind := strings.TrimSpace(fs.bindAddrSig.Peek())
@@ -447,6 +457,11 @@ func (fs *fileShareSession) startServer() {
 	if bind == "" {
 		bind = "0.0.0.0:8799"
 		fs.bindAddrSig.Set(bind)
+	}
+	fs.bindTouchedSig.Set(true)
+	if !isValidBindHostPort(bind) {
+		fs.errTextSig.Set(bindValidationMessage())
+		return
 	}
 
 	fs.prov.mu.Lock()
@@ -522,6 +537,30 @@ func (fs *fileShareSession) applyDirectory(dir string) {
 	}
 }
 
+func (fs *fileShareSession) commitBindAddr() {
+	fs.bindTouchedSig.Set(true)
+	addr := strings.TrimSpace(fs.bindAddrSig.Peek())
+	if addr == "" {
+		return
+	}
+	if !isValidBindHostPort(addr) {
+		fs.errTextSig.Set(bindValidationMessage())
+		return
+	}
+	fs.errTextSig.Set("")
+	if fs.prov.srv.IsRunning() {
+		if u, err := fs.prov.srv.Rebind(addr, true); err == nil {
+			fs.prov.mu.Lock()
+			fs.prov.bindAddr = addr
+			fs.prov.mu.Unlock()
+			fs.shareURLSig.Set(u)
+			fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
+		} else {
+			fs.errTextSig.Set(err.Error())
+		}
+	}
+}
+
 func (fs *fileShareSession) copyToast(val, msg string) {
 	if val == "" {
 		return
@@ -585,6 +624,11 @@ func (fs *fileShareSession) Render() {
 		fs.prov.accessPIN = pin
 		fs.prov.mu.Unlock()
 		fs.prov.srv.UpdateAccessPIN(pin)
+	})
+	uikit.WatchChange(fs.bindAddrSig, func(v string) {
+		if isValidBindHostPort(v) && fs.errTextSig.Peek() == bindValidationMessage() {
+			fs.errTextSig.Set("")
+		}
 	})
 
 	ui.ScrollView().Style(uikit.PageFill, s.Padding(14, 18)).Children(func() {
@@ -676,48 +720,25 @@ func (fs *fileShareSession) Render() {
 						ui.Text(i18n.TFunc("监听地址与端口 (0.0.0.0 允许局域网访问)", "Bind Address & Port")).
 							Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 						ui.Row().Style(s.Direction(s.Horizontal), s.Gap(6), s.Width(s.Fill)).Children(func() {
-							ui.TextInput(fs.bindAddrSig).
+							bindInp := ui.TextInput(fs.bindAddrSig).
 								Placeholder("0.0.0.0:8799").
-								OnSubmit(func() {
+								OnSubmit(fs.commitBindAddr)
+							bindInp.OnFocus(func(focused bool) {
+								if !focused {
+									fs.bindTouchedSig.Set(true)
 									addr := strings.TrimSpace(fs.bindAddrSig.Peek())
-									if fs.prov.srv.IsRunning() && isValidBindHostPort(addr) {
-										if u, err := fs.prov.srv.Rebind(addr, true); err == nil {
-											fs.prov.bindAddr = addr
-											fs.shareURLSig.Set(u)
-											fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
-											fs.errTextSig.Set("")
-										} else {
-											fs.errTextSig.Set(err.Error())
-										}
-									}
-								}).
-								Label("Bind address").
-								Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
-							uikit.SecondaryButtonSM(i18n.TFunc("局域网 0.0.0.0", "LAN 0.0.0.0"), func() {
-								fs.bindAddrSig.Set("0.0.0.0:8799")
-								if fs.prov.srv.IsRunning() {
-									if u, err := fs.prov.srv.Rebind("0.0.0.0:8799", true); err == nil {
-										fs.prov.bindAddr = "0.0.0.0:8799"
-										fs.shareURLSig.Set(u)
-										fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
-										fs.errTextSig.Set("")
-									} else {
-										fs.errTextSig.Set(err.Error())
+									if addr != "" && !isValidBindHostPort(addr) {
+										fs.errTextSig.Set(bindValidationMessage())
 									}
 								}
+							}).Label("Bind address").Style(uikit.SquareInput, s.Grow(1), s.Font("monospace"), s.FontSize(12))
+							uikit.SecondaryButtonSM(i18n.TFunc("局域网 0.0.0.0", "LAN 0.0.0.0"), func() {
+								fs.bindAddrSig.Set("0.0.0.0:8799")
+								fs.commitBindAddr()
 							})
 							uikit.SecondaryButtonSM(i18n.TFunc("仅本机 127.0.0.1", "Localhost"), func() {
 								fs.bindAddrSig.Set("127.0.0.1:8799")
-								if fs.prov.srv.IsRunning() {
-									if u, err := fs.prov.srv.Rebind("127.0.0.1:8799", true); err == nil {
-										fs.prov.bindAddr = "127.0.0.1:8799"
-										fs.shareURLSig.Set(u)
-										fs.listenSig.Set(fs.prov.srv.Stats().ListenAddr)
-										fs.errTextSig.Set("")
-									} else {
-										fs.errTextSig.Set(err.Error())
-									}
-								}
+								fs.commitBindAddr()
 							})
 						})
 					})
@@ -774,7 +795,7 @@ func (fs *fileShareSession) Render() {
 				ui.Dynamic(func() {
 					bind := fs.bindAddrSig.Get()
 					pin := strings.TrimSpace(fs.pinSig.Get())
-					if !isLoopbackBind(bind) && pin == "" {
+					if isValidBindHostPort(bind) && !isLoopbackBind(bind) && pin == "" {
 						ui.Row().Style(
 							s.Direction(s.Horizontal),
 							s.Align(s.Center),
@@ -792,7 +813,9 @@ func (fs *fileShareSession) Render() {
 						})
 					}
 					if eStr := fs.errTextSig.Get(); eStr != "" {
-						ui.Text(eStr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+						uikit.InlineAlertDismissible(eStr, true, func() {
+							fs.errTextSig.Set("")
+						})
 					}
 				})
 			}, s.Gap(8))
@@ -938,8 +961,9 @@ func (fs *fileShareSession) Render() {
 									if itCopy.IsDir {
 										ui.Icon(uikit.IconFolder).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 										ui.ButtonBase().
+											Focusable().
 											Label(itCopy.Name).
-											Style(uikit.SquareControl, s.Grow(1), s.Justify(s.Start), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+											Style(uikit.SquareControl, s.Grow(1), s.Height(24), s.Justify(s.Start), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 											OnClick(func() { fs.previewSubSig.Set(itCopy.RelPath) }).
 											Children(func() {
 												ui.Text(itCopy.Name+"/").
@@ -954,7 +978,17 @@ func (fs *fileShareSession) Render() {
 										}
 									} else {
 										ui.Icon(uikit.IconFile).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-										ui.Text(itCopy.Name).Style(s.Font("monospace"), s.FontSize(11.5), s.Grow(1), s.SingleLine(true))
+										ui.ButtonBase().
+											Focusable().
+											Label(itCopy.Name).
+											Tooltip(i18n.T("点击或按回车复制文件名", "Click or press Enter to copy filename")).
+											Style(uikit.SquareControl, s.Grow(1), s.Height(24), s.Justify(s.Start), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+											OnClick(func() {
+												fs.copyToast(itCopy.Name, i18n.T("已复制名称: ", "Copied name: ")+itCopy.Name)
+											}).
+											Children(func() {
+												ui.Text(itCopy.Name).Style(s.Font("monospace"), s.FontSize(11.5), s.SingleLine(true))
+											})
 										ui.Text(humanBytes(itCopy.Size)).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 										if running && shareURL != "" {
 											dlURL := buildItemDownloadURL(shareURL, itCopy.RelPath, false)
@@ -973,8 +1007,19 @@ func (fs *fileShareSession) Render() {
 				uikit.Card(func() {
 					ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
 						ui.Text(i18n.TFunc("实时访问与传输日志", "Live Access & Transfer Logs")).Style(uikit.SectionHeading, s.Grow(1))
-						uikit.SecondaryButtonSM(i18n.TFunc("复制日志", "Copy Logs"), func() {
-							fs.copyToast(fs.logsTextSig.Peek(), i18n.T("已复制访问日志", "Copied access logs"))
+						ui.Dynamic(func() {
+							logs := strings.TrimSpace(fs.logsTextSig.Get())
+							empty := logs == ""
+							uikit.Button(button.Options{
+								Label:          i18n.T("复制日志", "Copy Logs"),
+								Variant:        button.VariantSecondary,
+								Size:           button.SizeSM,
+								Disabled:       empty,
+								DisabledReason: i18n.T("当前暂无访问或传输日志可复制", "No access or transfer logs to copy yet"),
+								OnClick: func() {
+									fs.copyToast(fs.logsTextSig.Peek(), i18n.T("已复制访问日志", "Copied access logs"))
+								},
+							})
 						})
 					})
 					ui.TextArea(fs.logsTextSig).
