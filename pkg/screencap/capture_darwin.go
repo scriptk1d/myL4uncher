@@ -39,6 +39,9 @@ func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, stri
 		args = append(args, "-C")
 	}
 	switch {
+	case opts.Mode == ModeFullScreen && !opts.DisplayBounds.Empty():
+		r := opts.DisplayBounds.Canon()
+		args = append(args, "-R", fmt.Sprintf("%d,%d,%d,%d", r.Min.X, r.Min.Y, r.Dx(), r.Dy()))
 	case opts.Mode == ModeRegion && !opts.Region.Empty():
 		r := opts.Region.Canon()
 		args = append(args, "-R", fmt.Sprintf("%d,%d,%d,%d", r.Min.X, r.Min.Y, r.Dx(), r.Dy()))

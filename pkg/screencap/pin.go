@@ -41,6 +41,11 @@ type PinItem struct {
 	ThumbnailH    int
 	AlphaBgMode   AlphaBackgroundMode
 	CropRect      image.Rectangle
+	ScreenX       int
+	ScreenY       int
+	HasScreenPos  bool
+	LogicalW      int // 0 = use EffectiveImage bounds; >0 = HiDPI logical DIP base width
+	LogicalH      int
 	Visible       bool
 	Selected      bool
 	CreatedAt     time.Time
@@ -364,4 +369,18 @@ func (m *PinManager) SoloID() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.soloID
+}
+
+// AddImagePinAt pins an image with an explicit initial screen position and logical DIP size
+// so pressing F2 on a snipped region places the floating sticker 1:1 without shifting by 1 pixel.
+func (m *PinManager) AddImagePinAt(title string, img *image.NRGBA, screenX, screenY, logicalW, logicalH int) *PinItem {
+	it := m.AddImagePin(title, img)
+	m.Update(it.ID, func(p *PinItem) {
+		p.ScreenX = screenX
+		p.ScreenY = screenY
+		p.HasScreenPos = true
+		p.LogicalW = logicalW
+		p.LogicalH = logicalH
+	})
+	return m.Get(it.ID)
 }

@@ -619,7 +619,8 @@ func (ss *screenRecSession) renderLiveAnnotatePane(tool screencap.ToolKind, col 
 	ui.Text(i18n.T("在下方画板或「悬浮标注层」绘制的标注将实时叠加到录制画面中。", "Annotations drawn below or on the desktop overlay composite live onto recorded frames.")).
 		Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 
-	ui.Box().
+	var padEl ui.Element
+	padEl = ui.Box().
 		Label("Screen Recorder Live Annotation Pad").
 		OnPointer(func(ev ui.PointerEvent) {
 			if ss.annLastRect.W <= 0 || ss.annLastRect.H <= 0 {
@@ -656,7 +657,7 @@ func (ss *screenRecSession) renderLiveAnnotatePane(tool screencap.ToolKind, col 
 				if tool == screencap.ToolPencil {
 					ss.annDragPoints = append(ss.annDragPoints, pt)
 				}
-				ss.revSig.Set(ss.revSig.Peek() + 1)
+				padEl.Repaint()
 			case ui.PointerCancel:
 				ss.annDragging = false
 				ss.annDragPoints = nil

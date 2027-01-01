@@ -85,7 +85,7 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:          5,
+		ConfigVersion:          6,
 		Language:               "zh-CN",
 		ThemeMode:              "system",
 		ThemeScheme:            "Catppuccin Mocha",
@@ -102,21 +102,24 @@ func DefaultConfig() Config {
 		ClipboardMaxItems:      200,
 		MainShortcut:           "Alt+Space",
 		SuperPanelShortcut:     "Alt+Shift+C",
-		FeatureShortcuts:       map[string]string{},
-		CustomAliases:          map[string][]string{},
-		DisabledFeatures:       map[string]bool{},
+		FeatureShortcuts: map[string]string{
+			"screenshot.snip":          "F1",
+			"screenshot.pin_clipboard": "F2",
+		},
+		CustomAliases:    map[string][]string{},
+		DisabledFeatures: map[string]bool{},
 		PinnedSuperPanel: map[string]bool{
-			"clipboard.history":  true,
-			"crypto.workbench":   true,
-			"crypto.json":        true,
-			"crypto.diff":        true,
-			"keepass.vault":      true,
-			"fileshare.http":     true,
-			"nettopo.local":      true,
-			"notes.scratchpad":   true,
-			"color.convert":      true,
+			"clipboard.history":        true,
+			"crypto.workbench":         true,
+			"crypto.json":              true,
+			"crypto.diff":              true,
+			"keepass.vault":            true,
+			"fileshare.http":           true,
+			"nettopo.local":            true,
+			"notes.scratchpad":         true,
+			"color.convert":            true,
 			"navigator.web_open":       true,
-			"screenshot.studio":        true,
+			"screenshot.snip":          true,
 			"screenshot.pin_clipboard": true,
 			"screenrec.studio":         true,
 		},
@@ -159,7 +162,7 @@ func NewConfigStore(filePath string) *ConfigStore {
 			loaded := DefaultConfig()
 			loaded.ConfigVersion = 0
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 5
+				migrated := loaded.ConfigVersion < 6
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -209,6 +212,29 @@ func normalizeConfig(c *Config) {
 			}
 		}
 		c.ConfigVersion = 5
+	}
+	if c.ConfigVersion < 6 {
+		if c.FeatureShortcuts == nil {
+			c.FeatureShortcuts = map[string]string{}
+		}
+		used := map[string]bool{c.MainShortcut: true, c.SuperPanelShortcut: true}
+		for _, v := range c.FeatureShortcuts {
+			if v != "" {
+				used[v] = true
+			}
+		}
+		if c.FeatureShortcuts["screenshot.snip"] == "" && !used["F1"] {
+			c.FeatureShortcuts["screenshot.snip"] = "F1"
+		}
+		if c.FeatureShortcuts["screenshot.pin_clipboard"] == "" && !used["F2"] {
+			c.FeatureShortcuts["screenshot.pin_clipboard"] = "F2"
+		}
+		if c.PinnedSuperPanel != nil {
+			delete(c.PinnedSuperPanel, "screenshot.studio")
+			c.PinnedSuperPanel["screenshot.snip"] = true
+			c.PinnedSuperPanel["screenshot.pin_clipboard"] = true
+		}
+		c.ConfigVersion = 6
 	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"

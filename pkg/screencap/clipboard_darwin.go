@@ -4,6 +4,7 @@ package screencap
 
 import (
 	"context"
+	"errors"
 	"image"
 	"os"
 	"os/exec"
@@ -57,4 +58,12 @@ func writeFileToClipboardNative(absPath string, primaryFallback func(...string) 
 		"--", absPath,
 	)
 	return cmd.Run()
+}
+
+func readImageFromClipboardNative() ([]byte, error) {
+	return nil, errors.New("no image in clipboard")
+}
+
+func readTextFromClipboardNative() (string, error) {
+	return "", errors.New("no text in clipboard")
 }

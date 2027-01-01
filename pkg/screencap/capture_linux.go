@@ -10,21 +10,22 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 )
 
-// ProbeCaptureBackends reports which Linux screen capture tools are installed.
+// ProbeCaptureBackends reports which Linux screen capture backends are available.
 func ProbeCaptureBackends() []BackendInfo {
 	candidates := []struct {
 		name   string
 		detail string
 	}{
 		{"grim", "Wayland (wlroots) native capture"},
-		{"slurp", "Wayland interactive region selector"},
 		{"spectacle", "KDE Plasma Wayland/X11 capture"},
-		{"gnome-screenshot", "GNOME Wayland/X11 capture"},
+		{"gdbus", "GNOME Shell / XDG Portal D-Bus capture"},
+		{"gnome-screenshot", "GNOME Wayland/X11 CLI capture"},
 		{"maim", "X11 fast region/window capture"},
 		{"scrot", "X11 lightweight capture"},
 		{"import", "ImageMagick X11 capture"},
@@ -45,14 +46,25 @@ func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, stri
 	isWayland := isWaylandSession()
 
 	if isWayland {
+		// 1. wlroots compositors (Hyprland, Sway, River, Niri)
 		if img, err := captureWithGrim(ctx, opts); err == nil {
 			return img, "grim", img.Bounds(), nil
 		}
+		// 2. KDE Plasma 5 / 6 Wayland
 		if img, err := captureWithSpectacle(ctx, opts); err == nil {
 			return img, "spectacle", img.Bounds(), nil
 		}
+		// 3. GNOME 42+ Wayland built-in Shell D-Bus screenshot (works without gnome-screenshot CLI)
+		if img, err := captureWithGnomeShellDBus(ctx, opts); err == nil {
+			return img, "gnome-shell-dbus", img.Bounds(), nil
+		}
+		// 4. Legacy/installed gnome-screenshot CLI
 		if img, err := captureWithGnomeScreenshot(ctx, opts); err == nil {
 			return img, "gnome-screenshot", img.Bounds(), nil
+		}
+		// 5. Universal Wayland XDG Desktop Portal Screenshot (KDE/GNOME/Cosmic/wlroots fallback)
+		if img, err := captureWithXDGPortal(ctx, opts); err == nil {
+			return img, "xdg-desktop-portal", img.Bounds(), nil
 		}
 	}
 
@@ -74,10 +86,13 @@ func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, stri
 		}
 	}
 
-	return nil, "", image.Rectangle{}, errors.New("no Linux screen capture tool found (install grim+slurp for Wayland, or maim/scrot/spectacle/gnome-screenshot)")
+	return nil, "", image.Rectangle{}, errors.New("no Linux screen capture backend succeeded (install grim on Hyprland/Sway, spectacle on KDE, or xdg-desktop-portal)")
 }
 
 func decodeToNRGBA(data []byte) (*image.NRGBA, error) {
+	if len(data) == 0 {
+		return nil, errors.New("empty screenshot payload")
+	}
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -95,30 +110,68 @@ func createTempPNGPath(prefix string) (string, func(), error) {
 	return name, func() { _ = os.Remove(name) }, nil
 }
 
+func cropForDisplayBounds(img *image.NRGBA, opts CaptureOptions) *image.NRGBA {
+	if img == nil || !opts.MultiDisplay || opts.DisplayBounds.Empty() || opts.Mode != ModeFullScreen {
+		return img
+	}
+	sf := opts.ScaleFactor
+	if sf <= 0 {
+		sf = 1.0
+	}
+	db := opts.DisplayBounds
+	phys := image.Rect(
+		int(float64(db.Min.X)*sf),
+		int(float64(db.Min.Y)*sf),
+		int(float64(db.Max.X)*sf),
+		int(float64(db.Max.Y)*sf),
+	)
+	if inter := phys.Intersect(img.Bounds()); inter.Dx() >= 64 && inter.Dy() >= 64 && inter != img.Bounds() {
+		return Crop(img, inter)
+	}
+	return img
+}
+
 func captureWithGrim(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
 	bin, err := exec.LookPath("grim")
 	if err != nil {
 		return nil, err
 	}
-	args := []string{}
+	baseArgs := []string{}
 	if opts.IncludeCursor {
-		args = append(args, "-c")
+		baseArgs = append(baseArgs, "-c")
 	}
 	if opts.Mode == ModeRegion {
 		if !opts.Region.Empty() {
 			r := opts.Region.Canon()
-			args = append(args, "-g", fmt.Sprintf("%d,%d %dx%d", r.Min.X, r.Min.Y, r.Dx(), r.Dy()))
+			args := append(append([]string{}, baseArgs...), "-g", fmt.Sprintf("%d,%d %dx%d", r.Min.X, r.Min.Y, r.Dx(), r.Dy()), "-")
+			if out, err := exec.CommandContext(ctx, bin, args...).Output(); err == nil {
+				return decodeToNRGBA(out)
+			}
 		} else if slurpBin, err := exec.LookPath("slurp"); err == nil {
 			geomBytes, err := exec.CommandContext(ctx, slurpBin).Output()
 			if err != nil {
 				return nil, err
 			}
 			if geom := strings.TrimSpace(string(geomBytes)); geom != "" {
-				args = append(args, "-g", geom)
+				args := append(append([]string{}, baseArgs...), "-g", geom, "-")
+				out, err := exec.CommandContext(ctx, bin, args...).Output()
+				if err != nil {
+					return nil, err
+				}
+				return decodeToNRGBA(out)
 			}
 		}
 	}
-	args = append(args, "-")
+	if opts.Mode == ModeFullScreen && !opts.DisplayBounds.Empty() {
+		db := opts.DisplayBounds.Canon()
+		args := append(append([]string{}, baseArgs...), "-g", fmt.Sprintf("%d,%d %dx%d", db.Min.X, db.Min.Y, db.Dx(), db.Dy()), "-")
+		if out, err := exec.CommandContext(ctx, bin, args...).Output(); err == nil {
+			if img, decErr := decodeToNRGBA(out); decErr == nil {
+				return img, nil
+			}
+		}
+	}
+	args := append(baseArgs, "-")
 	out, err := exec.CommandContext(ctx, bin, args...).Output()
 	if err != nil {
 		return nil, err
@@ -143,6 +196,9 @@ func captureWithSpectacle(ctx context.Context, opts CaptureOptions) (*image.NRGB
 		args = append(args, "-a")
 	case opts.Mode == ModeRegion && opts.Region.Empty():
 		args = append(args, "-r")
+	case opts.Mode == ModeFullScreen && opts.MultiDisplay:
+		// -m captures the screen currently containing the mouse pointer on multi-monitor KDE Plasma.
+		args = append(args, "-m")
 	default:
 		args = append(args, "-f")
 	}
@@ -153,8 +209,8 @@ func captureWithSpectacle(ctx context.Context, opts CaptureOptions) (*image.NRGB
 		return nil, err
 	}
 	data, err := os.ReadFile(tmp)
-	if err != nil {
-		return nil, err
+	if err != nil || len(data) == 0 {
+		return nil, errors.New("spectacle wrote no output")
 	}
 	img, err := decodeToNRGBA(data)
 	if err != nil {
@@ -164,6 +220,127 @@ func captureWithSpectacle(ctx context.Context, opts CaptureOptions) (*image.NRGB
 		img = Crop(img, opts.Region)
 	}
 	return img, nil
+}
+
+func captureWithGnomeShellDBus(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
+	bin, err := exec.LookPath("gdbus")
+	if err != nil {
+		return nil, err
+	}
+	tmp, cleanup, err := createTempPNGPath("myl4uncher-cap-gnomeshell")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	incCur := "false"
+	if opts.IncludeCursor {
+		incCur = "true"
+	}
+	var args []string
+	if opts.Mode == ModeActiveWindow {
+		args = []string{
+			"call", "--session",
+			"--dest", "org.gnome.Shell.Screenshot",
+			"--object-path", "/org/gnome/Shell/Screenshot",
+			"--method", "org.gnome.Shell.Screenshot.ScreenshotWindow",
+			"true", incCur, "false", tmp,
+		}
+	} else if (opts.Mode == ModeRegion && !opts.Region.Empty()) || (opts.Mode == ModeFullScreen && opts.MultiDisplay && !opts.DisplayBounds.Empty()) {
+		r := opts.Region.Canon()
+		if opts.Mode == ModeFullScreen {
+			r = opts.DisplayBounds.Canon()
+		}
+		args = []string{
+			"call", "--session",
+			"--dest", "org.gnome.Shell.Screenshot",
+			"--object-path", "/org/gnome/Shell/Screenshot",
+			"--method", "org.gnome.Shell.Screenshot.ScreenshotArea",
+			fmt.Sprintf("%d", r.Min.X), fmt.Sprintf("%d", r.Min.Y),
+			fmt.Sprintf("%d", r.Dx()), fmt.Sprintf("%d", r.Dy()),
+			"false", tmp,
+		}
+	} else {
+		args = []string{
+			"call", "--session",
+			"--dest", "org.gnome.Shell.Screenshot",
+			"--object-path", "/org/gnome/Shell/Screenshot",
+			"--method", "org.gnome.Shell.Screenshot.Screenshot",
+			incCur, "false", tmp,
+		}
+	}
+	if err := exec.CommandContext(ctx, bin, args...).Run(); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(tmp)
+	if err != nil || len(data) == 0 {
+		return nil, errors.New("gnome-shell screenshot returned empty file")
+	}
+	return decodeToNRGBA(data)
+}
+
+const xdgPortalPyScript = `
+import sys, gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+loop = GLib.MainLoop()
+uri_out = []
+
+def on_resp(conn, sender, path, iface, sig, params):
+    code, res = params.unpack()
+    if code == 0 and 'uri' in res:
+        uri_out.append(res['uri'])
+    loop.quit()
+
+sub = bus.signal_subscribe(
+    'org.freedesktop.portal.Desktop',
+    'org.freedesktop.portal.Request',
+    'Response',
+    None, None, Gio.DBusSignalFlags.NONE, on_resp
+)
+GLib.timeout_add(3500, lambda: (loop.quit(), False)[1])
+bus.call_sync(
+    'org.freedesktop.portal.Desktop',
+    '/org/freedesktop/portal/desktop',
+    'org.freedesktop.portal.Screenshot',
+    'Screenshot',
+    GLib.Variant('(sa{sv})', ('', {'interactive': GLib.Variant('b', False)})),
+    GLib.VariantType('(o)'),
+    Gio.DBusCallFlags.NONE, 3000, None
+)
+loop.run()
+bus.signal_unsubscribe(sub)
+if not uri_out:
+    sys.exit(1)
+print(uri_out[0])
+`
+
+func captureWithXDGPortal(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		return nil, err
+	}
+	out, err := exec.CommandContext(ctx, py, "-c", xdgPortalPyScript).Output()
+	if err != nil {
+		return nil, err
+	}
+	rawURI := strings.TrimSpace(string(out))
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Scheme != "file" || u.Path == "" {
+		return nil, errors.New("invalid portal screenshot URI")
+	}
+	defer os.Remove(u.Path)
+	data, err := os.ReadFile(u.Path)
+	if err != nil {
+		return nil, err
+	}
+	img, err := decodeToNRGBA(data)
+	if err != nil {
+		return nil, err
+	}
+	return cropForDisplayBounds(img, opts), nil
 }
 
 func captureWithGnomeScreenshot(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
@@ -199,9 +376,9 @@ func captureWithGnomeScreenshot(ctx context.Context, opts CaptureOptions) (*imag
 		return nil, err
 	}
 	if opts.Mode == ModeRegion && !opts.Region.Empty() {
-		img = Crop(img, opts.Region)
+		return Crop(img, opts.Region), nil
 	}
-	return img, nil
+	return cropForDisplayBounds(img, opts), nil
 }
 
 func captureWithMaim(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
@@ -220,6 +397,9 @@ func captureWithMaim(ctx context.Context, opts CaptureOptions) (*image.NRGBA, er
 		} else {
 			args = append(args, "-s")
 		}
+	} else if opts.Mode == ModeFullScreen && opts.MultiDisplay && !opts.DisplayBounds.Empty() {
+		db := opts.DisplayBounds.Canon()
+		args = append(args, "-g", fmt.Sprintf("%dx%d+%d+%d", db.Dx(), db.Dy(), db.Min.X, db.Min.Y))
 	} else if opts.Mode == ModeActiveWindow {
 		if xdo, err := exec.LookPath("xdotool"); err == nil {
 			if wid, err := exec.CommandContext(ctx, xdo, "getactivewindow").Output(); err == nil {
@@ -266,9 +446,9 @@ func captureWithScrot(ctx context.Context, opts CaptureOptions) (*image.NRGBA, e
 		return nil, err
 	}
 	if opts.Mode == ModeRegion && !opts.Region.Empty() {
-		img = Crop(img, opts.Region)
+		return Crop(img, opts.Region), nil
 	}
-	return img, nil
+	return cropForDisplayBounds(img, opts), nil
 }
 
 func captureWithImport(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
@@ -286,7 +466,7 @@ func captureWithImport(ctx context.Context, opts CaptureOptions) (*image.NRGBA, 
 		return nil, err
 	}
 	if opts.Mode == ModeRegion && !opts.Region.Empty() {
-		img = Crop(img, opts.Region)
+		return Crop(img, opts.Region), nil
 	}
-	return img, nil
+	return cropForDisplayBounds(img, opts), nil
 }

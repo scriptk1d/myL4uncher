@@ -84,3 +84,47 @@ func writeFileToClipboardNative(absPath string, primaryFallback func(...string) 
 	}
 	return errors.New("clipboard file write failed on Linux (install wl-clipboard for Wayland or xclip for X11)")
 }
+
+func readImageFromClipboardNative() ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if isWaylandSession() {
+		if bin, err := exec.LookPath("wl-paste"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "--type", "image/png")
+			cmd.Stdin = nil
+			if out, err := cmd.Output(); err == nil && len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+	if bin, err := exec.LookPath("xclip"); err == nil {
+		cmd := exec.CommandContext(ctx, bin, "-selection", "clipboard", "-t", "image/png", "-o")
+		cmd.Stdin = nil
+		if out, err := cmd.Output(); err == nil && len(out) > 0 {
+			return out, nil
+		}
+	}
+	return nil, errors.New("no image in Linux clipboard")
+}
+
+func readTextFromClipboardNative() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if isWaylandSession() {
+		if bin, err := exec.LookPath("wl-paste"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "--no-newline")
+			cmd.Stdin = nil
+			if out, err := cmd.Output(); err == nil && len(out) > 0 {
+				return string(out), nil
+			}
+		}
+	}
+	if bin, err := exec.LookPath("xclip"); err == nil {
+		cmd := exec.CommandContext(ctx, bin, "-selection", "clipboard", "-o")
+		cmd.Stdin = nil
+		if out, err := cmd.Output(); err == nil && len(out) > 0 {
+			return string(out), nil
+		}
+	}
+	return "", errors.New("no text in Linux clipboard")
+}

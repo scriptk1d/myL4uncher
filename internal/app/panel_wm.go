@@ -423,9 +423,28 @@ func (a *Application) ShowMainWithFeature(featureCode string, payload core.Paylo
 		a.OpenSettings()
 		return
 	}
-	if feat, _, _, ok := a.registry.LookupFeature(featureCode); ok && feat.Mode == core.ModeWindow {
-		a.OpenFeatureDetached(featureCode, payload)
-		return
+	if feat, _, prov, ok := a.registry.LookupFeature(featureCode); ok {
+		if feat.Mode == core.ModeInstantAction {
+			if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
+				a.hideMainPanel()
+			}
+			if payload.IsEmpty() && featureCode != "screenshot.snip" {
+				payload = a.readLiveClipboardPayload()
+			}
+			prov.ExecuteInstant(featureCode, "", payload, core.HostContext{
+				CopyText:     a.safeCopyText,
+				Toast:        func(string) {},
+				HideLauncher: a.hideMainPanel,
+				OpenSettings: a.OpenSettings,
+				OpenFeature:  a.ShowMainWithFeature,
+				OpenDetached: a.OpenFeatureDetached,
+			})
+			return
+		}
+		if feat.Mode == core.ModeWindow {
+			a.OpenFeatureDetached(featureCode, payload)
+			return
+		}
 	}
 	if a.panelWin == nil || a.panelWin.IsDestroyed() {
 		return

@@ -20,3 +20,11 @@ func writeFileToClipboardNative(absPath string, primaryFallback func(...string) 
 	}
 	return errors.New("clipboard file write is not supported on this platform")
 }
+
+func readImageFromClipboardNative() ([]byte, error) {
+	return nil, errors.New("no image in clipboard")
+}
+
+func readTextFromClipboardNative() (string, error) {
+	return "", errors.New("no text in clipboard")
+}

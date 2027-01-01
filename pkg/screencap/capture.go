@@ -43,7 +43,9 @@ const (
 // CaptureOptions configures a single screen capture or whiteboard creation request.
 type CaptureOptions struct {
 	Mode          CaptureMode
-	Region        image.Rectangle // Used when Mode == ModeRegion (empty means full screen then crop)
+	Region        image.Rectangle // Used when Mode == ModeRegion (empty means interactive or full screen)
+	DisplayBounds image.Rectangle // Optional target display bounds in logical DIPs for multi-monitor fullscreen snip
+	MultiDisplay  bool            // True when host has >1 active display
 	DelaySec      int             // 0..30 seconds countdown before capture
 	IncludeCursor bool            // Include OS mouse pointer when supported
 	CornerRadius  int             // Optional rounded corner radius in pixels (0 = sharp)
@@ -195,7 +197,15 @@ func Capture(ctx context.Context, opts CaptureOptions) (*CaptureResult, error) {
 	}
 	if opts.Mode == ModeRegion && !opts.Region.Empty() {
 		r := ConstrainRect(opts.Region, opts.AspectRatio)
-		if r.Dx() > 0 && r.Dy() > 0 && r != img.Bounds() {
+		// Only post-crop if the native backend returned the uncropped full desktop rather than the region itself.
+		alreadyCropped := img.Bounds().Dx() == opts.Region.Canon().Dx() && img.Bounds().Dy() == opts.Region.Canon().Dy()
+		if alreadyCropped {
+			if opts.AspectRatio != "" && opts.AspectRatio != RatioFree {
+				localR := ConstrainRect(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()), opts.AspectRatio)
+				img = Crop(img, localR)
+			}
+			region = r
+		} else if r.Dx() > 0 && r.Dy() > 0 && r.Intersect(img.Bounds()).Dx() > 0 && r.Intersect(img.Bounds()).Dy() > 0 {
 			img = Crop(img, r)
 			region = r
 		}

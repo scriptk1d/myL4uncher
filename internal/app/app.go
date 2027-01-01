@@ -165,7 +165,41 @@ func New() *Application {
 	registry.Register(fileshare.NewProvider())
 	registry.Register(nettopo.NewProvider())
 	shotProv := screenshot.NewProvider(cfgStore, dataDir)
-	shotProv.SetPinWindowHost(newPinWindowHost(shotProv.PinManager()))
+	pinHost := newPinWindowHost(shotProv.PinManager(), func() string {
+		return cfgStore.Get().ScreenshotSaveDir
+	})
+	shotProv.SetPinWindowHost(pinHost)
+	snipHost := newSnipOverlayHost(SnipHostDeps{
+		Pins:       shotProv.PinManager(),
+		History:    shotProv.HistoryStore(),
+		PinWindows: pinHost,
+		SaveDir: func() string {
+			return cfgStore.Get().ScreenshotSaveDir
+		},
+		PrepareDesktop: func() (desktop.Display, bool) {
+			hidAny := false
+			if a.superWin != nil && !a.superWin.IsDestroyed() && a.superWin.IsVisible() {
+				a.hideSuperPanel()
+				hidAny = true
+			}
+			if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
+				a.hideMainPanel()
+				hidAny = true
+			}
+			if hidAny {
+				time.Sleep(55 * time.Millisecond)
+			}
+			cursor := a.resolveCursorPoint(true)
+			displays := desktop.Screen.Displays()
+			disp := desktop.Screen.DisplayNearestPoint(cursor)
+			return disp, len(displays) > 1
+		},
+		CopyText: a.safeCopyText,
+		NotifyFallback: func(msg string) {
+			log.Printf("snip: %s", msg)
+		},
+	})
+	shotProv.SetSnipOverlayHost(snipHost)
 	registry.Register(shotProv)
 	recProv := screenrec.NewProvider(cfgStore, dataDir)
 	recProv.SetOverlayHost(newRecOverlayHost(recProv.LiveAnnotations()))
@@ -1020,11 +1054,16 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 	a.hkMu.Unlock()
 
 	zh := i18n.PeekZH()
-	labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelShot, labelRec, labelSet, labelLogin :=
-		"Toggle myL4uncher", "Open Super Panel", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Screenshot & Pin Studio", "Screen Recorder", "Settings…", "Start at Login"
+	a.hkMu.Lock()
+	snipKey := a.activeToolKeys["screenshot.snip"]
+	pinKey := a.activeToolKeys["screenshot.pin_clipboard"]
+	a.hkMu.Unlock()
+
+	labelToggle, labelSuper, labelSnip, labelPin, labelPinsMgr, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelRec, labelSet, labelLogin :=
+		"Toggle myL4uncher", "Open Super Panel", "Screen Snip & Annotate", "Pin Clipboard to Screen", "Pin Groups & Capture History…", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Screen Recorder", "Settings…", "Start at Login"
 	if zh {
-		labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelShot, labelRec, labelSet, labelLogin =
-			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "截图与贴图工作台", "屏幕录制工作台", "设置中心…", "开机自动启动"
+		labelToggle, labelSuper, labelSnip, labelPin, labelPinsMgr, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelRec, labelSet, labelLogin =
+			"呼出 / 隐藏搜索框", "打开超级面板", "屏幕框选截屏与标注", "贴图到屏幕", "贴图分组与截图历史…", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "屏幕录制工作台", "设置中心…", "开机自动启动"
 	}
 
 	return desktop.NewMenu([]*desktop.MenuItem{
@@ -1036,9 +1075,14 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 		{Label: labelCrypto, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("crypto.workbench", core.Payload{}) }},
 		{Label: labelKP, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("keepass.vault", core.Payload{}) }},
 		{Label: labelShare, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
-		{Label: labelTopo, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("nettopo.local", core.Payload{}) }},
-		{Label: labelShot, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.studio", core.Payload{}) }},
+		{Label: labelSnip, Accelerator: snipKey, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.snip", core.Payload{}) }},
+		{Label: labelPin, Accelerator: pinKey, Click: func(*desktop.MenuItem, *desktop.Window) {
+			a.ShowMainWithFeature("screenshot.pin_clipboard", a.readLiveClipboardPayload())
+		}},
+		{Label: labelPinsMgr, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.studio", core.Payload{}) }},
 		{Label: labelRec, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenrec.studio", core.Payload{}) }},
+		desktop.Separator(),
+		{Label: labelTopo, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("nettopo.local", core.Payload{}) }},
 		desktop.Separator(),
 		{Label: labelSet, Accelerator: "CmdOrCtrl+,", Click: func(*desktop.MenuItem, *desktop.Window) { a.OpenSettings() }},
 		{

@@ -15,21 +15,21 @@ var (
 	modGdi32  = syscall.NewLazyDLL("gdi32.dll")
 	modDwmAPI = syscall.NewLazyDLL("dwmapi.dll")
 
-	procGetDC                   = modUser32.NewProc("GetDC")
-	procReleaseDC               = modUser32.NewProc("ReleaseDC")
-	procGetSystemMetrics        = modUser32.NewProc("GetSystemMetrics")
-	procGetForegroundWindow     = modUser32.NewProc("GetForegroundWindow")
-	procGetWindowRect           = modUser32.NewProc("GetWindowRect")
-	procGetCursorInfo           = modUser32.NewProc("GetCursorInfo")
-	procDrawIconEx              = modUser32.NewProc("DrawIconEx")
-	procDwmGetWindowAttribute   = modDwmAPI.NewProc("DwmGetWindowAttribute")
-	procCreateCompatibleDC      = modGdi32.NewProc("CreateCompatibleDC")
-	procCreateCompatibleBitmap  = modGdi32.NewProc("CreateCompatibleBitmap")
-	procSelectObject            = modGdi32.NewProc("SelectObject")
-	procBitBlt                  = modGdi32.NewProc("BitBlt")
-	procGetDIBits               = modGdi32.NewProc("GetDIBits")
-	procDeleteObject            = modGdi32.NewProc("DeleteObject")
-	procDeleteDC                = modGdi32.NewProc("DeleteDC")
+	procGetDC                  = modUser32.NewProc("GetDC")
+	procReleaseDC              = modUser32.NewProc("ReleaseDC")
+	procGetSystemMetrics       = modUser32.NewProc("GetSystemMetrics")
+	procGetForegroundWindow    = modUser32.NewProc("GetForegroundWindow")
+	procGetWindowRect          = modUser32.NewProc("GetWindowRect")
+	procGetCursorInfo          = modUser32.NewProc("GetCursorInfo")
+	procDrawIconEx             = modUser32.NewProc("DrawIconEx")
+	procDwmGetWindowAttribute  = modDwmAPI.NewProc("DwmGetWindowAttribute")
+	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
+	procCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
+	procSelectObject           = modGdi32.NewProc("SelectObject")
+	procBitBlt                 = modGdi32.NewProc("BitBlt")
+	procGetDIBits              = modGdi32.NewProc("GetDIBits")
+	procDeleteObject           = modGdi32.NewProc("DeleteObject")
+	procDeleteDC               = modGdi32.NewProc("DeleteDC")
 )
 
 const (
@@ -126,6 +126,16 @@ func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, stri
 					rect = r
 				}
 			}
+		}
+	} else if opts.Mode == ModeFullScreen && !opts.DisplayBounds.Empty() {
+		sf := opts.ScaleFactor
+		if sf <= 0 {
+			sf = 1.0
+		}
+		db := opts.DisplayBounds.Canon()
+		r := image.Rect(int(float64(db.Min.X)*sf), int(float64(db.Min.Y)*sf), int(float64(db.Max.X)*sf), int(float64(db.Max.Y)*sf)).Intersect(rect)
+		if r.Dx() > 0 && r.Dy() > 0 {
+			rect = r
 		}
 	} else if opts.Mode == ModeRegion && !opts.Region.Empty() {
 		r := opts.Region.Canon().Intersect(rect)

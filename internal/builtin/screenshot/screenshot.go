@@ -35,15 +35,22 @@ type PinWindowHost interface {
 	SyncAllPins(items []*screencap.PinItem)
 }
 
-// Provider exposes Screenshot, Annotation, and Pin-to-Screen built-in features.
+// SnipOverlayHost abstracts the F1 full-screen frozen screen-mask snip & direct annotation overlay.
+type SnipOverlayHost interface {
+	StartSnip()
+	PinActiveSelection() bool
+}
+
+// Provider exposes Screenshot, Screen-Mask Snip (F1), and Pin-to-Screen (F2) built-in features.
 type Provider struct {
 	cfgStore *store.ConfigStore
 	history  *screencap.HistoryStore
 	pins     *screencap.PinManager
 
-	mu      sync.Mutex
-	pinHost PinWindowHost
-	lastOpt screencap.CaptureOptions
+	mu       sync.Mutex
+	pinHost  PinWindowHost
+	snipHost SnipOverlayHost
+	lastOpt  screencap.CaptureOptions
 }
 
 // NewProvider initializes the Screenshot & Pin Studio provider with persistent history and pin manager.
@@ -82,9 +89,21 @@ func (p *Provider) SetPinWindowHost(h PinWindowHost) {
 	p.mu.Unlock()
 }
 
+// SetSnipOverlayHost binds the full-screen F1 snip & direct on-screen annotation overlay host.
+func (p *Provider) SetSnipOverlayHost(h SnipOverlayHost) {
+	p.mu.Lock()
+	p.snipHost = h
+	p.mu.Unlock()
+}
+
 // PinManager returns the shared pin manager so host windows can observe or mutate pin state.
 func (p *Provider) PinManager() *screencap.PinManager {
 	return p.pins
+}
+
+// HistoryStore returns the shared capture history store.
+func (p *Provider) HistoryStore() *screencap.HistoryStore {
+	return p.history
 }
 
 // Manifest declares Screenshot & Pin Studio, Pin Clipboard, and Editable Color Card features.
@@ -98,34 +117,47 @@ func (p *Provider) Manifest() core.ToolManifest {
 		Icon:          uikit.IconCamera,
 		Features: []core.FeatureSpec{
 			{
-				Code:       "screenshot.studio",
-				Title:      "Screenshot & Annotation Studio",
-				TitleZH:    "截图与标注工作台",
-				Subtitle:   "Capture screen/window/region/whiteboard, annotate with 15 tools, extract text, and pin floating windows",
-				SubtitleZH: "支持全屏/窗口/区域/白板截屏、15 种专业标注、取色放大镜、阴影边框导出与置顶贴图",
-				Keywords:   []string{"screenshot", "snip", "capture", "annotate", "pin", "whiteboard", "ocr", "jietu", "tietu", "截图", "截屏", "标注", "贴图", "白板"},
-				Mode:       core.ModeWindow,
+				Code:       "screenshot.snip",
+				Title:      "Screen Snip & Annotate (F1)",
+				TitleZH:    "屏幕框选截屏与标注 (F1)",
+				Subtitle:   "Freeze screen mask to auto-pick windows or drag regions, annotate directly on screen, press F2 to pin or Enter to copy",
+				SubtitleZH: "全屏遮罩自动识别窗口或自由框选，直接在屏幕上绘制标注，按 F2 原位贴图、Enter 复制到剪贴板",
+				Keywords:   []string{"screenshot", "snip", "capture", "f1", "jietu", "截图", "截屏", "框选截图", "区域截屏"},
+				Mode:       core.ModeInstantAction,
 				SuperPanel: true,
 				Triggers: []core.TriggerRule{
-					{Kind: core.TriggerKeyword, Keyword: "screenshot"},
 					{Kind: core.TriggerKeyword, Keyword: "snip"},
+					{Kind: core.TriggerKeyword, Keyword: "screenshot"},
 					{Kind: core.TriggerKeyword, Keyword: "capture"},
 					{Kind: core.TriggerKeyword, Keyword: "jietu"},
-					{Kind: core.TriggerImage, Priority: 58},
 				},
 			},
 			{
 				Code:       "screenshot.pin_clipboard",
-				Title:      "Pin Clipboard to Screen",
-				TitleZH:    "剪贴板内容置顶贴图",
-				Subtitle:   "Pin the current clipboard image, text, or color directly as a floating always-on-top card",
-				SubtitleZH: "一键将当前剪贴板中的图片、文本或颜色值转为置顶浮窗贴图",
-				Keywords:   []string{"pin", "paste", "float", "tietu", "贴图", "置顶贴图", "悬浮图"},
-				Mode:       core.ModeWindow,
+				Title:      "Pin to Screen (F2)",
+				TitleZH:    "置顶贴图到屏幕 (F2)",
+				Subtitle:   "Pin active F1 snip selection or clipboard image, hex color, or text directly onto the desktop",
+				SubtitleZH: "将当前框选区域或剪贴板中的图片、颜色、文本一键贴为无边框置顶桌面贴纸",
+				Keywords:   []string{"pin", "paste", "sticker", "f2", "tietu", "贴图", "置顶贴图", "剪贴板贴图"},
+				Mode:       core.ModeInstantAction,
 				SuperPanel: true,
 				Triggers: []core.TriggerRule{
 					{Kind: core.TriggerKeyword, Keyword: "pin"},
 					{Kind: core.TriggerKeyword, Keyword: "tietu"},
+				},
+			},
+			{
+				Code:       "screenshot.studio",
+				Title:      "Pin Groups & Capture History",
+				TitleZH:    "贴图分组与截图历史管理",
+				Subtitle:   "Manage floating pin groups, un-ghost click-through pins, replay capture history, whiteboard, and OCR/QR",
+				SubtitleZH: "管理悬浮贴图分组、恢复穿透贴图、重放历史截图、白板绘图标注与文字/二维码识别",
+				Keywords:   []string{"pins", "screenshot history", "whiteboard", "ocr", "贴图管理", "截图历史", "白板"},
+				Mode:       core.ModeWindow,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "pins"},
+					{Kind: core.TriggerImage, Priority: 58},
 				},
 			},
 			{
@@ -148,8 +180,86 @@ func (p *Provider) Manifest() core.ToolManifest {
 // DynamicCandidates is unused for Screenshot & Pin Studio.
 func (p *Provider) DynamicCandidates(string, core.Payload) []core.Candidate { return nil }
 
-// ExecuteInstant is unused for Screenshot & Pin Studio.
-func (p *Provider) ExecuteInstant(string, string, core.Payload, core.HostContext) bool { return false }
+// ExecuteInstant handles immediate F1 screen-mask snip and F2 desktop pin actions without opening a studio window.
+func (p *Provider) ExecuteInstant(featureCode, _ string, payload core.Payload, hostCtx core.HostContext) bool {
+	p.mu.Lock()
+	snipH := p.snipHost
+	pinH := p.pinHost
+	p.mu.Unlock()
+
+	switch featureCode {
+	case "screenshot.snip":
+		if hostCtx.HideLauncher != nil {
+			hostCtx.HideLauncher()
+		}
+		if snipH != nil {
+			snipH.StartSnip()
+			return true
+		}
+		return false
+
+	case "screenshot.pin_clipboard":
+		// 1. If F1 Snip Mask is currently open, F2 pins the active selection 1:1 in place!
+		if snipH != nil && snipH.PinActiveSelection() {
+			return true
+		}
+		if hostCtx.HideLauncher != nil {
+			hostCtx.HideLauncher()
+		}
+		return p.pinPayloadOrLiveClipboard(payload, pinH)
+	}
+	return false
+}
+
+func (p *Provider) pinPayloadOrLiveClipboard(payload core.Payload, pinH PinWindowHost) bool {
+	spawn := func(it *screencap.PinItem) bool {
+		if it == nil {
+			return false
+		}
+		if pinH != nil {
+			pinH.OpenOrSyncPin(it)
+		}
+		return true
+	}
+
+	// 1. Image bytes already in payload
+	if len(payload.ImagePNG) > 0 {
+		if src, _, err := image.Decode(bytes.NewReader(payload.ImagePNG)); err == nil {
+			img := screencap.ToNRGBA(src)
+			return spawn(p.pins.AddImagePin(fmt.Sprintf("%dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
+		}
+	}
+
+	// 2. Wayland / X11 background clipboard read fallback (wl-paste / xclip when app has no focused surface)
+	if rawPNG, err := screencap.ReadImageFromClipboard(nil); err == nil && len(rawPNG) > 0 {
+		if src, _, err := image.Decode(bytes.NewReader(rawPNG)); err == nil {
+			img := screencap.ToNRGBA(src)
+			return spawn(p.pins.AddImagePin(fmt.Sprintf("%dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
+		}
+	}
+
+	// 3. Text or Hex Color in payload or live clipboard
+	txt := strings.TrimSpace(payload.Text)
+	if txt == "" {
+		if liveTxt, err := screencap.ReadTextFromClipboard(nil); err == nil {
+			txt = strings.TrimSpace(liveTxt)
+		}
+	}
+	if txt != "" {
+		if strings.HasPrefix(txt, "#") && (len(txt) == 4 || len(txt) == 7) {
+			return spawn(p.pins.AddColorCardPin(parseHexColor(txt)))
+		}
+		return spawn(p.pins.AddTextPin(txt, true))
+	}
+
+	// 4. Fallback to most recent capture in history so F2 always pins something useful right after a capture
+	if entries := p.history.List(); len(entries) > 0 {
+		if img, err := p.history.LoadImage(entries[0]); err == nil && img != nil {
+			return spawn(p.pins.AddImagePin(fmt.Sprintf("%dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
+		}
+	}
+	return false
+}
 
 // OpenSession opens the Screenshot & Pin Studio workbench session.
 func (p *Provider) OpenSession(ctx core.SessionContext) core.ToolSession {
@@ -211,6 +321,7 @@ type screenshotSession struct {
 	dragMoveID int
 	dragLastPt screencap.PointF
 	lastCanvas ui.Rect
+	repaintFn  func()
 
 	uiMu  sync.Mutex
 	uiCtx *ui.Context
@@ -657,7 +768,7 @@ func (ss *screenshotSession) applyCrop() {
 
 func (ss *screenshotSession) handleCanvasPointer(ev ui.PointerEvent) {
 	imgPt := ss.screenToImage(ui.Point{X: ev.X, Y: ev.Y})
-	if ss.magnifierOnSig.Peek() {
+	if ss.magnifierOnSig.Peek() && !ss.dragging {
 		ss.bmpMu.Lock()
 		img := ss.cachedImg
 		ss.bmpMu.Unlock()
@@ -756,7 +867,9 @@ func (ss *screenshotSession) handleCanvasPointer(ev ui.PointerEvent) {
 		if ss.dragTool == screencap.ToolPencil || ss.dragTool == screencap.ToolPolyline {
 			ss.dragPoints = append(ss.dragPoints, imgPt)
 		}
-		ss.revSig.Set(ss.revSig.Peek() + 1)
+		if ss.repaintFn != nil {
+			ss.repaintFn()
+		}
 	case ui.PointerCancel:
 		ss.dragging = false
 		ss.dragMoveID = 0
@@ -917,7 +1030,17 @@ func (ss *screenshotSession) Render() {
 						OnClick:        func() { ss.runCapture(mode) },
 					})
 				}
-				capBtn(i18n.T("全屏截屏", "Full Screen"), screencap.ModeFullScreen, true)
+				uikit.PrimaryButtonSM(i18n.T("屏幕框选截屏 (F1)", "Screen Snip (F1)"), func() {
+					ss.prov.mu.Lock()
+					h := ss.prov.snipHost
+					ss.prov.mu.Unlock()
+					if h != nil {
+						h.StartSnip()
+					} else {
+						ss.runCapture(screencap.ModeFullScreen)
+					}
+				})
+				capBtn(i18n.T("全屏底图", "Full Screen"), screencap.ModeFullScreen, false)
 				capBtn(i18n.T("活动窗口", "Active Window"), screencap.ModeActiveWindow, false)
 				capBtn(i18n.T("区域截屏", "Region"), screencap.ModeRegion, false)
 				capBtn(i18n.T("白板", "Whiteboard"), screencap.ModeWhiteboard, false)
@@ -1180,7 +1303,8 @@ func (ss *screenshotSession) Render() {
 					})
 
 					// Interactive Annotation Canvas
-					ui.Box().
+					var studioCanvasEl ui.Element
+					studioCanvasEl = ui.Box().
 						Label("Screenshot Annotation Canvas").
 						OnPointer(ss.handleCanvasPointer).
 						Draw(func(p *ui.Painter, r ui.Rect) {
@@ -1229,6 +1353,7 @@ func (ss *screenshotSession) Render() {
 							}
 						}).
 						Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(320), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0))
+					ss.repaintFn = func() { studioCanvasEl.Repaint() }
 
 					// Bottom Color Picker & Status HUD
 					ui.Row().Style(

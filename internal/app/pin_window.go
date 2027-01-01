@@ -1,8 +1,10 @@
 package app
 
 import (
+	"fmt"
 	"sync"
 
+	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 	"github.com/scriptk1d/nothing/desktop"
@@ -11,25 +13,50 @@ import (
 )
 
 type floatingPin struct {
-	id     string
-	win    *desktop.Window
-	revSig *ui.Signal[uint64]
-	bmpMu  sync.Mutex
-	bmp    *ui.Bitmap
+	id       string
+	winTitle string
+	win      *desktop.Window
+	revSig   *ui.Signal[uint64]
+	hoverSig *ui.Signal[bool]
+	bmpMu    sync.Mutex
+	bmp      *ui.Bitmap
 }
 
-// pinWindowHost manages native frameless always-on-top OS windows for pinned screenshots and cards.
+// pinWindowHost manages native 1:1 frameless always-on-top desktop stickers for F2 pinned captures.
 type pinWindowHost struct {
-	pm   *screencap.PinManager
-	mu   sync.Mutex
-	wins map[string]*floatingPin
+	pm      *screencap.PinManager
+	saveDir func() string
+	mu      sync.Mutex
+	wins    map[string]*floatingPin
 }
 
-func newPinWindowHost(pm *screencap.PinManager) *pinWindowHost {
-	return &pinWindowHost{
-		pm:   pm,
-		wins: map[string]*floatingPin{},
+func newPinWindowHost(pm *screencap.PinManager, saveDir ...func() string) *pinWindowHost {
+	var sd func() string
+	if len(saveDir) > 0 {
+		sd = saveDir[0]
 	}
+	return &pinWindowHost{
+		pm:      pm,
+		saveDir: sd,
+		wins:    map[string]*floatingPin{},
+	}
+}
+
+func computePinLogicalSize(item *screencap.PinItem, effBoundsW, effBoundsH int) (int, int) {
+	w, h := effBoundsW, effBoundsH
+	if item.LogicalW > 0 && item.LogicalH > 0 && !item.ThumbnailMode {
+		zoom := item.ZoomPct
+		if zoom <= 0 {
+			zoom = 100
+		}
+		lw, lh := item.LogicalW, item.LogicalH
+		if item.RotationSteps%2 != 0 {
+			lw, lh = lh, lw
+		}
+		w = (lw * zoom) / 100
+		h = (lh * zoom) / 100
+	}
+	return max(48, min(2560, w)), max(36, min(1600, h))
 }
 
 func (h *pinWindowHost) mutatePin(id string, fn func(*screencap.PinItem)) {
@@ -67,6 +94,18 @@ func (h *pinWindowHost) copyPinImage(id string) {
 	}
 }
 
+func (h *pinWindowHost) savePinImage(id string) {
+	it := h.pm.Get(id)
+	if it == nil {
+		return
+	}
+	dir := ""
+	if h.saveDir != nil {
+		dir = h.saveDir()
+	}
+	_, _ = screencap.SaveImage(it.EffectiveImage(), dir, "Pin_{date}_{time}_{w}x{h}", "png")
+}
+
 func (h *pinWindowHost) cycleAlphaBG(id string) {
 	h.mutatePin(id, func(p *screencap.PinItem) {
 		switch p.AlphaBgMode {
@@ -82,110 +121,155 @@ func (h *pinWindowHost) cycleAlphaBG(id string) {
 	})
 }
 
-// buildPinView constructs the reactive floating pin window view for a pin ID.
+// buildPinView constructs the 1:1 borderless sticker view with hover-revealed corner controls and context menu.
 func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
+	if fp.hoverSig == nil {
+		fp.hoverSig = ui.NewSignal(false)
+	}
 	return func() {
-		ui.Dynamic(func() {
-			_ = fp.revSig.Get()
-			cur := h.pm.Get(id)
-			if cur == nil {
-				return
-			}
-			ui.Column().
-				Focusable().
-				OnKey(func(ev ui.KeyEvent) bool {
-					modPrimary := ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0
-					if modPrimary && ev.Key == ui.KeyC {
-						h.copyPinImage(id)
-						return true
-					}
-					switch ev.Key {
-					case ui.KeyEscape:
+		uikit.ApplyRootSurface(ui.Current(), false)
+		ui.Box().
+			Focusable().
+			AutoFocus().
+			OnHover(func(inside bool) {
+				fp.hoverSig.Set(inside)
+			}).
+			OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+					h.ClosePin(id)
+				}
+			}).
+			OnKey(func(ev ui.KeyEvent) bool {
+				modPrimary := ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0
+				if modPrimary && ev.Key == ui.KeyC {
+					h.copyPinImage(id)
+					return true
+				}
+				if modPrimary && ev.Key == ui.KeyS {
+					h.savePinImage(id)
+					return true
+				}
+				switch ev.Key {
+				case ui.KeyEscape, ui.KeyW:
+					if ev.Key == ui.KeyEscape || modPrimary {
 						h.ClosePin(id)
 						return true
-					case ui.Key1:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 3) % 4 })
-						return true
-					case ui.Key2:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
-						return true
-					case ui.Key3:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
-						return true
-					case ui.Key4:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.FlipV = !p.FlipV })
-						return true
-					case ui.KeyG:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
-						return true
-					case ui.KeyI:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
-						return true
-					case ui.KeyT:
-						h.mutatePin(id, func(p *screencap.PinItem) { p.ThumbnailMode = !p.ThumbnailMode })
-						return true
-					case ui.KeyA:
-						h.cycleAlphaBG(id)
-						return true
 					}
-					return false
-				}).
-				OnScroll(func(se ui.ScrollEvent) bool {
-					if se.DY == 0 {
-						return false
-					}
-					modPrimary := se.Mods&ui.Ctrl != 0 || se.Mods&ui.Cmd != 0
-					if modPrimary {
-						delta := 0.10
-						if se.DY > 0 {
-							delta = -0.10
-						}
-						h.mutatePin(id, func(p *screencap.PinItem) { p.Opacity += delta })
-						return true
-					}
-					delta := 15
-					if se.DY > 0 {
-						delta = -15
-					}
-					h.mutatePin(id, func(p *screencap.PinItem) { p.ZoomPct += delta })
+				case ui.Key1:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 3) % 4 })
 					return true
-				}).
-				Style(uikit.PageFill, s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0)).
-				Children(func() {
-					// Compact draggable industrial title strip
-					ui.Row().DragWindow().Style(
-						s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(28), s.Padding(2, 6), s.Gap(4), s.Align(s.Center),
-						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0),
-					).Children(func() {
-						ui.Text(cur.Title).Style(s.FontSize(11), s.FontWeight(s.Semibold))
-						ui.Box().Style(s.Grow(1))
-						uikit.ChipButton("⧉", "", false, func() { h.copyPinImage(id) })
-						uikit.ChipButton("▦", "", cur.AlphaBgMode != screencap.AlphaBgCheckerboard, func() { h.cycleAlphaBG(id) })
-						uikit.ChipButton("↻", "", false, func() {
-							h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
-						})
-						uikit.ChipButton("-", "", false, func() {
-							h.mutatePin(id, func(p *screencap.PinItem) { p.Opacity -= 0.15 })
-						})
-						uikit.ChipButton("+", "", false, func() {
-							h.mutatePin(id, func(p *screencap.PinItem) { p.Opacity += 0.15 })
-						})
-						uikit.ChipButton("×", "", false, func() {
-							h.ClosePin(id)
-						})
+				case ui.Key2:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+					return true
+				case ui.Key3:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
+					return true
+				case ui.Key4:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.FlipV = !p.FlipV })
+					return true
+				case ui.KeyG:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
+					return true
+				case ui.KeyI:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
+					return true
+				case ui.KeyT:
+					h.mutatePin(id, func(p *screencap.PinItem) { p.ThumbnailMode = !p.ThumbnailMode })
+					return true
+				case ui.KeyA:
+					h.cycleAlphaBG(id)
+					return true
+				}
+				return false
+			}).
+			OnScroll(func(se ui.ScrollEvent) bool {
+				if se.DY == 0 {
+					return false
+				}
+				modPrimary := se.Mods&ui.Ctrl != 0 || se.Mods&ui.Cmd != 0
+				if modPrimary {
+					delta := 0.10
+					if se.DY > 0 {
+						delta = -0.10
+					}
+					h.mutatePin(id, func(p *screencap.PinItem) { p.Opacity += delta })
+					return true
+				}
+				delta := 10
+				if se.DY > 0 {
+					delta = -10
+				}
+				h.mutatePin(id, func(p *screencap.PinItem) { p.ZoomPct += delta })
+				return true
+			}).
+			ContextMenu(func(m *ui.Menu) {
+				uikit.StyleMenu(m)
+				cur := h.pm.Get(id)
+				m.Item(i18n.T("复制贴图 (Ctrl+C)", "Copy Image (Ctrl+C)")).OnClick(func() { h.copyPinImage(id) })
+				m.Item(i18n.T("另存为 PNG (Ctrl+S)", "Save PNG (Ctrl+S)")).OnClick(func() { h.savePinImage(id) })
+				m.Separator()
+				m.Item(i18n.T("顺时针旋转 90° (2)", "Rotate 90° CW (2)")).OnClick(func() {
+					h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+				})
+				m.Item(i18n.T("水平镜像 (3)", "Flip Horizontal (3)")).OnClick(func() {
+					h.mutatePin(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
+				})
+				m.Item(i18n.T("灰度开关 (G)", "Toggle Grayscale (G)")).OnClick(func() {
+					h.mutatePin(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
+				})
+				m.Item(i18n.T("反色开关 (I)", "Invert Colors (I)")).OnClick(func() {
+					h.mutatePin(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
+				})
+				m.Item(i18n.T("缩略图折叠 (T)", "Thumbnail Mode (T)")).OnClick(func() {
+					h.mutatePin(id, func(p *screencap.PinItem) { p.ThumbnailMode = !p.ThumbnailMode })
+				})
+				m.Item(i18n.T("切换透明底色 (A)", "Cycle Alpha Background (A)")).OnClick(func() { h.cycleAlphaBG(id) })
+				if cur != nil {
+					m.Item(i18n.T("鼠标穿透（可在贴图管理恢复）", "Ghost Click-Through")).OnClick(func() {
+						h.mutatePin(id, func(p *screencap.PinItem) { p.ClickThrough = !p.ClickThrough })
 					})
-
-					// Pinned bitmap surface
-					ui.Box().Draw(func(p *ui.Painter, r ui.Rect) {
+				}
+				m.Separator()
+				m.Item(i18n.T("关闭贴图 (Esc / 双击)", "Close Pin (Esc / Double-Click)")).OnClick(func() { h.ClosePin(id) })
+			}).
+			Style(uikit.PageFill, s.Position(s.Relative), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0)).
+			Children(func() {
+				// 1:1 full-bleed draggable pinned image surface (no permanent title bar shifting coordinates)
+				ui.Box().
+					Draw(func(p *ui.Painter, r ui.Rect) {
 						fp.bmpMu.Lock()
 						b := fp.bmp
 						fp.bmpMu.Unlock()
 						if b != nil {
-							p.Image(b, r, ui.Contain)
+							p.Image(b, r, ui.FillBox)
 						}
-					}).DragWindow().Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Palette.Background), s.Radius(0))
+					}).
+					DragWindow().
+					Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Radius(0))
+
+				// Hover-only compact corner control pill
+				ui.Dynamic(func() {
+					_ = fp.revSig.Get()
+					if !fp.hoverSig.Get() {
+						return
+					}
+					cur := h.pm.Get(id)
+					if cur == nil {
+						return
+					}
+					ui.Row().Style(
+						s.Position(s.Absolute), s.Right(4), s.Top(4),
+						s.Direction(s.Horizontal), s.Padding(2, 4), s.Gap(2), s.Align(s.Center),
+						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+					).Children(func() {
+						uikit.ChipButton("⧉", i18n.T("复制", "Copy"), false, func() { h.copyPinImage(id) })
+						uikit.ChipButton("↻", i18n.T("旋转", "Rotate"), false, func() {
+							h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+						})
+						uikit.ChipButton("×", i18n.T("关闭 (Esc)", "Close"), false, func() { h.ClosePin(id) })
+					})
 				})
-		})
+			})
 	}
 }
 
@@ -199,8 +283,7 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 
 	eff := item.EffectiveImage()
 	bmp := ui.NewBitmap(eff)
-	w := max(160, min(960, eff.Bounds().Dx()))
-	hgt := max(100, min(720, eff.Bounds().Dy()+28))
+	w, hgt := computePinLogicalSize(item, eff.Bounds().Dx(), eff.Bounds().Dy())
 
 	if exists && fp != nil && fp.win != nil {
 		fp.bmpMu.Lock()
@@ -211,6 +294,13 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		fp.win.SetOpacity(item.Opacity)
 		fp.win.SetIgnoreMouseEvents(item.ClickThrough)
 		fp.win.SetSize(w, hgt)
+		if desktop.NeedsWaylandCompositorMove() && fp.winTitle != "" {
+			if item.HasScreenPos {
+				desktop.UpdateWaylandPanelPosition(fp.winTitle, item.ScreenX, item.ScreenY, w, hgt, item.AlwaysOnTop)
+			} else {
+				desktop.SetWaylandWindowKeepAbove(fp.winTitle, item.AlwaysOnTop)
+			}
+		}
 		if item.Visible {
 			fp.win.Show()
 		} else {
@@ -219,24 +309,60 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		return
 	}
 
+	winTitle := fmt.Sprintf("myL4uncher Pin [%s]", item.ID)
 	revSig := ui.NewSignal[uint64](1)
 	fp = &floatingPin{
-		id:     item.ID,
-		revSig: revSig,
-		bmp:    bmp,
+		id:       item.ID,
+		winTitle: winTitle,
+		revSig:   revSig,
+		hoverSig: ui.NewSignal(false),
+		bmp:      bmp,
 	}
 
 	id := item.ID
-	view := h.buildPinView(id, fp)
+	sx, sy := item.ScreenX, item.ScreenY
+	if !item.HasScreenPos {
+		pt := desktop.Screen.CursorScreenPoint()
+		if desktop.IsWaylandSession() && pt.X == 0 && pt.Y == 0 {
+			if wx, wy, ok := desktop.QueryWaylandCursorPosFresh(); ok {
+				pt = desktop.Point{X: wx, Y: wy}
+			}
+		}
+		disp := desktop.Screen.DisplayNearestPoint(pt)
+		sx = pt.X - w/2
+		sy = pt.Y - hgt/2
+		if disp.WorkArea.Width > 0 && disp.WorkArea.Height > 0 {
+			sx = max(disp.WorkArea.X+8, min(sx, disp.WorkArea.X+max(8, disp.WorkArea.Width-w-8)))
+			sy = max(disp.WorkArea.Y+8, min(sy, disp.WorkArea.Y+max(8, disp.WorkArea.Height-hgt-8)))
+		}
+		h.pm.Update(id, func(p *screencap.PinItem) {
+			p.ScreenX = sx
+			p.ScreenY = sy
+			p.HasScreenPos = true
+		})
+	}
+
+	if desktop.NeedsWaylandCompositorMove() {
+		desktop.EnsureWaylandPanelRule(winTitle, sx, sy, w, hgt, item.AlwaysOnTop)
+		desktop.OnWaylandPanelDragged(winTitle, func(nx, ny int) {
+			h.pm.Update(id, func(p *screencap.PinItem) {
+				p.ScreenX = nx
+				p.ScreenY = ny
+				p.HasScreenPos = true
+			})
+		})
+	}
 
 	win := desktop.NewWindow(desktop.WindowOptions{
-		Title:       item.Title,
-		Width:       w,
-		Height:      hgt,
-		Frameless:   true,
-		AlwaysOnTop: item.AlwaysOnTop,
-		SkipTaskbar: true,
-		Content:     ui.View(view),
+		Title:          winTitle,
+		Width:          w,
+		Height:         hgt,
+		UseContentSize: true,
+		Position:       &desktop.Point{X: sx, Y: sy},
+		Frameless:      true,
+		AlwaysOnTop:    item.AlwaysOnTop,
+		SkipTaskbar:    true,
+		Content:        ui.View(h.buildPinView(id, fp)),
 	})
 	if win == nil {
 		return

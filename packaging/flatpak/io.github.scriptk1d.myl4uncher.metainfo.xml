@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.6.1" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.6.1</url>
+      <description>
+        <p>Rewrote screenshot and pin-to-screen around direct F1 full-screen mask snipping and F2 1:1 borderless desktop stickers: automatic window hover snapping across Wayland (KDE KWin, Hyprland, Sway), X11, Windows, and macOS, live pixel magnifier loupe, 8-handle region resizing, direct in-place on-screen annotations without pointer-capture loss, 5-tier Wayland capture fallback including GNOME Shell D-Bus and XDG Desktop Portal, and Wayland background clipboard reading.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2027-01-01">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.6.0</url>
       <description>

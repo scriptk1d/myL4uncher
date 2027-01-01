@@ -79,12 +79,12 @@ func EncodeCF_DIB(img *image.NRGBA) []byte {
 		buf[off+1] = byte(v >> 8)
 	}
 
-	putU32(0, hdrSize)            // biSize
-	putU32(4, uint32(int32(w)))   // biWidth
-	putU32(8, uint32(int32(h)))   // biHeight (positive = bottom-up DIB, most compatible)
-	putU16(12, 1)                 // biPlanes
-	putU16(14, 32)                // biBitCount
-	putU32(16, 0)                 // biCompression = BI_RGB
+	putU32(0, hdrSize)             // biSize
+	putU32(4, uint32(int32(w)))    // biWidth
+	putU32(8, uint32(int32(h)))    // biHeight (positive = bottom-up DIB, most compatible)
+	putU16(12, 1)                  // biPlanes
+	putU16(14, 32)                 // biBitCount
+	putU32(16, 0)                  // biCompression = BI_RGB
 	putU32(20, uint32(pixelBytes)) // biSizeImage
 
 	dst := hdrSize
@@ -111,4 +111,26 @@ func EncodeCF_DIB(img *image.NRGBA) []byte {
 		}
 	}
 	return buf
+}
+
+// ReadImageFromClipboard reads PNG image bytes from the OS clipboard, falling back to
+// wl-paste / xclip on Linux Wayland/X11 when the app is unfocused in the background (e.g. global F2 pin).
+func ReadImageFromClipboard(primaryReader func() ([]byte, error)) ([]byte, error) {
+	if primaryReader != nil {
+		if data, err := primaryReader(); err == nil && len(data) > 0 {
+			return data, nil
+		}
+	}
+	return readImageFromClipboardNative()
+}
+
+// ReadTextFromClipboard reads plain text from the OS clipboard, falling back to
+// wl-paste / xclip on Linux Wayland/X11 when the app has no focused surface.
+func ReadTextFromClipboard(primaryReader func() (string, error)) (string, error) {
+	if primaryReader != nil {
+		if txt, err := primaryReader(); err == nil && strings.TrimSpace(txt) != "" {
+			return txt, nil
+		}
+	}
+	return readTextFromClipboardNative()
 }

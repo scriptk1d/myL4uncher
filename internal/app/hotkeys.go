@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/nothing/desktop"
@@ -51,8 +52,23 @@ func (a *Application) onSuperHotkeyPressed() {
 	a.ToggleSuperPanel()
 }
 
+func toolShortcutDescription(featureCode string) string {
+	switch featureCode {
+	case "screenshot.snip":
+		return "Screen Snip & Annotate (F1)"
+	case "screenshot.pin_clipboard":
+		return "Pin Screenshot or Clipboard to Screen (F2)"
+	default:
+		return toolShortcutDescription(featureCode)
+	}
+}
+
 func (a *Application) onToolHotkeyPressed(featureCode string) {
 	if a.hkPausedAtomic.Load() {
+		return
+	}
+	if featureCode == "screenshot.snip" {
+		a.ShowMainWithFeature(featureCode, core.Payload{})
 		return
 	}
 	a.ShowMainWithFeature(featureCode, a.readLiveClipboardPayload())
@@ -188,7 +204,7 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		cCopy := code
 		opts := desktop.GlobalShortcutOptions{
 			ID:          toolShortcutID(cCopy),
-			Description: "Open myL4uncher tool: " + cCopy,
+			Description: toolShortcutDescription(cCopy),
 		}
 		if err := desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
 			a.onToolHotkeyPressed(cCopy)
@@ -236,7 +252,7 @@ func (a *Application) pauseHotkeys(paused bool) {
 		if acc != "" {
 			opts := desktop.GlobalShortcutOptions{
 				ID:          toolShortcutID(cCopy),
-				Description: "Open myL4uncher tool: " + cCopy,
+				Description: toolShortcutDescription(cCopy),
 			}
 			_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
 				a.onToolHotkeyPressed(cCopy)
@@ -362,7 +378,7 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	}
 	opts := desktop.GlobalShortcutOptions{
 		ID:          scID,
-		Description: "Open myL4uncher tool: " + featureCode,
+		Description: toolShortcutDescription(featureCode),
 	}
 	if live {
 		if err := desktop.GlobalShortcut.RegisterWith(accel, opts, func() {
@@ -459,7 +475,7 @@ func (a *Application) recoverAfterSystemResume(reason string) {
 		cCopy := code
 		opts := desktop.GlobalShortcutOptions{
 			ID:          toolShortcutID(cCopy),
-			Description: "Open myL4uncher tool: " + cCopy,
+			Description: toolShortcutDescription(cCopy),
 		}
 		_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
 			a.onToolHotkeyPressed(cCopy)

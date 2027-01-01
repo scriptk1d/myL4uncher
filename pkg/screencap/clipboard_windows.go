@@ -22,9 +22,9 @@ var (
 	procSetClipboardData         = modUser32.NewProc("SetClipboardData")
 	procRegisterClipboardFormatW = modUser32.NewProc("RegisterClipboardFormatW")
 
-	procGlobalAlloc  = modKernel32.NewProc("GlobalAlloc")
-	procGlobalLock   = modKernel32.NewProc("GlobalLock")
-	procGlobalUnlock = modKernel32.NewProc("GlobalUnlock")
+	procGlobalAlloc   = modKernel32.NewProc("GlobalAlloc")
+	procGlobalLock    = modKernel32.NewProc("GlobalLock")
+	procGlobalUnlock  = modKernel32.NewProc("GlobalUnlock")
 	procGlobalFree    = modKernel32.NewProc("GlobalFree")
 	procRtlMoveMemory = modKernel32.NewProc("RtlMoveMemory")
 )
@@ -148,4 +148,12 @@ func writeFileToClipboardNative(absPath string, primaryFallback func(...string) 
 		return err
 	}
 	return nil
+}
+
+func readImageFromClipboardNative() ([]byte, error) {
+	return nil, errors.New("no image in clipboard")
+}
+
+func readTextFromClipboardNative() (string, error) {
+	return "", errors.New("no text in clipboard")
 }
