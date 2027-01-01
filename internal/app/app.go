@@ -9,9 +9,11 @@ import (
 	"log"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,9 +54,10 @@ type Application struct {
 	registry   *core.Registry
 	appsProv   *apps.Provider
 	shotProv   *screenshot.Provider
-	pinHost    *pinWindowHost
-	snipHost   *snipOverlayHost
-	hotCorners *hotCornerMonitor
+	pinHost         *pinWindowHost
+	snipHost        *snipOverlayHost
+	screenRecClient *SupervisedScreenRecClient
+	hotCorners      *hotCornerMonitor
 
 	panelWin          *desktop.Window
 	panelPres         *desktop.PanelPresenter
@@ -228,9 +231,9 @@ func newApplication(applyOSTheme bool) *Application {
 	shotProv.SetSnipOverlayHost(snipHost)
 	registry.Register(shotProv)
 	recProv := screenrec.NewProvider(cfgStore, dataDir)
-	recOverlay := newRecOverlayHost(recProv.LiveAnnotations())
-	recProv.SetOverlayHost(recOverlay)
-	recProv.SetHUDHost(newRecHudHost(recProv.Recorder(), recOverlay))
+	recClient := newSupervisedScreenRecClient(recProv.History(), recProv.LiveAnnotations(), cfgStore)
+	a.screenRecClient = recClient
+	recProv.SetController(recClient)
 	recProv.SetRegionPicker(func(onPicked func(image.Rectangle)) {
 		snipHost.StartSnipWithOptions(SnipLaunchOptions{
 			Mode:           screencap.ModeFullScreen,
@@ -511,6 +514,9 @@ func (a *Application) Ready() {
 		}
 		if a.snipHost != nil {
 			a.snipHost.Shutdown()
+		}
+		if a.screenRecClient != nil {
+			a.screenRecClient.Shutdown()
 		}
 		desktop.CleanupWaylandPlacement()
 		_ = a.cfgStore.Flush()
@@ -1078,11 +1084,11 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 	pinKey := a.activeToolKeys["screenshot.pin_clipboard"]
 	a.hkMu.Unlock()
 
-	labelToggle, labelSuper, labelSnip, labelPin, labelPinsMgr, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelRec, labelSet, labelLogin :=
-		"Toggle myL4uncher", "Open Super Panel", "Screen Snip & Annotate", "Pin Clipboard to Screen", "Pin Groups & Capture History…", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Screen Recorder", "Settings…", "Start at Login"
+	labelToggle, labelSuper, labelSnip, labelWinSnip, labelPin, labelPinsMgr, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelRec, labelSet, labelLogin, labelRestart :=
+		"Toggle myL4uncher", "Open Super Panel", "Screen Snip & Annotate", "Capture Active Window", "Pin Clipboard to Screen", "Pin Groups & Capture History…", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Screen Recorder", "Settings…", "Start at Login", "Restart myL4uncher"
 	if zh {
-		labelToggle, labelSuper, labelSnip, labelPin, labelPinsMgr, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelRec, labelSet, labelLogin =
-			"呼出 / 隐藏搜索框", "打开超级面板", "屏幕框选截屏与标注", "贴图到屏幕", "贴图分组与截图历史…", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "屏幕录制工作台", "设置中心…", "开机自动启动"
+		labelToggle, labelSuper, labelSnip, labelWinSnip, labelPin, labelPinsMgr, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelRec, labelSet, labelLogin, labelRestart =
+			"呼出 / 隐藏搜索框", "打开超级面板", "屏幕框选截屏与标注", "截取活动窗口", "贴图到屏幕", "贴图分组与截图历史…", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "屏幕录制工作台", "设置中心…", "开机自动启动", "重启应用"
 	}
 
 	return desktop.NewMenu([]*desktop.MenuItem{
@@ -1095,6 +1101,11 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 		{Label: labelKP, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("keepass.vault", core.Payload{}) }},
 		{Label: labelShare, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
 		{Label: labelSnip, Accelerator: snipKey, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.snip", core.Payload{}) }},
+		{Label: labelWinSnip, Click: func(*desktop.MenuItem, *desktop.Window) {
+			if a.snipHost != nil {
+				a.snipHost.StartActiveWindowSnip()
+			}
+		}},
 		{Label: labelPin, Accelerator: pinKey, Click: func(*desktop.MenuItem, *desktop.Window) {
 			if a.snipHost != nil && a.snipHost.IsActive() {
 				a.ShowMainWithFeature("screenshot.pin_clipboard", core.Payload{})
@@ -1119,8 +1130,79 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 			},
 		},
 		desktop.Separator(),
+		{Label: labelRestart, Click: func(*desktop.MenuItem, *desktop.Window) { a.RestartApp() }},
 		{Role: desktop.RoleQuit},
 	})
+}
+
+const relaunchWaitPIDFlag = "--relaunch-wait-pid"
+
+// StripInternalLaunchArgs strips internal relaunch/worker flags before CLI parsing.
+func StripInternalLaunchArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == relaunchWaitPIDFlag {
+			i++
+			continue
+		}
+		if strings.HasPrefix(args[i], relaunchWaitPIDFlag+"=") {
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
+}
+
+// WaitForRelaunchParent waits briefly for the previous process to exit when restarted from the tray.
+func WaitForRelaunchParent(args []string) bool {
+	var raw string
+	for i := 0; i < len(args); i++ {
+		if args[i] == relaunchWaitPIDFlag && i+1 < len(args) {
+			raw = args[i+1]
+			break
+		}
+		if strings.HasPrefix(args[i], relaunchWaitPIDFlag+"=") {
+			raw = strings.TrimPrefix(args[i], relaunchWaitPIDFlag+"=")
+			break
+		}
+	}
+	if raw == "" {
+		return false
+	}
+	time.Sleep(350 * time.Millisecond)
+	return true
+}
+
+// RestartApp flushes persistent state, launches a fresh instance waiting for lock release, and quits cleanly.
+func (a *Application) RestartApp() {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		log.Printf("restart: resolve executable failed: %v", err)
+		return
+	}
+	if a.hotCorners != nil {
+		a.hotCorners.Stop()
+	}
+	if a.snipHost != nil {
+		a.snipHost.Shutdown()
+	}
+	if a.screenRecClient != nil {
+		a.screenRecClient.Shutdown()
+	}
+	_ = a.cfgStore.Flush()
+	a.frecency.Flush()
+	a.clipStore.Flush()
+	a.noteStore.Flush()
+
+	cmd := exec.Command(exe, relaunchWaitPIDFlag, strconv.Itoa(os.Getpid()))
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		log.Printf("restart: spawn failed: %v", err)
+		return
+	}
+	desktop.App.Quit()
 }
 
 func (a *Application) refreshTrayMenu() {

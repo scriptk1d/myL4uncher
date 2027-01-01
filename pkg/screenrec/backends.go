@@ -387,133 +387,13 @@ func hasLinuxPulseAudio() bool {
 }
 
 func hasGStreamerPipeWire() bool {
-	if runtime.GOOS != "linux" || !isWaylandEnv() {
-		return false
-	}
-	if _, ok := lookupBin("python3"); !ok {
-		return false
-	}
-	gst, ok := lookupBin("gst-launch-1.0")
-	if !ok {
-		return false
-	}
-	inspect, ok := lookupBin("gst-inspect-1.0")
-	if !ok {
-		return gst != ""
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, inspect, "pipewiresrc").Run() == nil
+	return hasNativePortalPipeWire()
 }
 
-// buildPortalPipeWireScript generates a self-contained Python helper that negotiates an
-// XDG Desktop Portal ScreenCast session (works on KDE Plasma, GNOME, Hyprland, Sway, Cosmic, and Flatpak)
-// and launches gst-launch-1.0 against the PipeWire file descriptor until SIGINT/SIGTERM/EOF.
-const portalPipeWirePyScript = `
-import os, sys, signal, subprocess, threading, json
-
-out_path = sys.argv[1]
-fmt = sys.argv[2]
-fps = int(sys.argv[3])
-cursor_mode = 2 if sys.argv[4] == "1" else 1
-
-try:
-    import dbus
-    from dbus.mainloop.glib import DBusGMainLoop
-    from gi.repository import GLib
-except Exception as exc:
-    sys.stderr.write("Missing python3-dbus / PyGObject for XDG Portal ScreenCast: %s\n" % exc)
-    sys.exit(2)
-
-DBusGMainLoop(set_as_default=True)
-bus = dbus.SessionBus()
-portal = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
-sc = dbus.Interface(portal, "org.freedesktop.portal.ScreenCast")
-sender = bus.get_unique_name()[1:].replace(".", "_")
-loop = GLib.MainLoop()
-state = {"session": None, "node_id": None, "error": None}
-token_n = [0]
-
-def next_req():
-    token_n[0] += 1
-    tok = "myl4rec_%d_%d" % (os.getpid(), token_n[0])
-    return tok, "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, tok)
-
-def call_req(fn, *args, **kwargs):
-    tok, req_path = next_req()
-    opts = dict(kwargs)
-    opts["handle_token"] = tok
-    res_holder = {}
-    def on_resp(code, results):
-        res_holder["code"] = int(code)
-        res_holder["results"] = results
-        loop.quit()
-    sig = bus.add_signal_receiver(on_resp, signal_name="Response", dbus_interface="org.freedesktop.portal.Request", path=req_path)
-    try:
-        fn(*args, dbus.Dictionary(opts, signature="sv"))
-        loop.run()
-    finally:
-        sig.remove()
-    if res_holder.get("code", 1) != 0:
-        raise RuntimeError("Portal ScreenCast request canceled or failed (code=%s)" % res_holder.get("code"))
-    return res_holder.get("results", {})
-
-try:
-    st_tok = "myl4sess_%d" % os.getpid()
-    r1 = call_req(sc.CreateSession, session_handle_token=st_tok)
-    sess = str(r1["session_handle"])
-    state["session"] = sess
-    call_req(sc.SelectSources, dbus.ObjectPath(sess),
-             types=dbus.UInt32(1 | 2),
-             multiple=dbus.Boolean(False),
-             cursor_mode=dbus.UInt32(cursor_mode))
-    r3 = call_req(sc.Start, dbus.ObjectPath(sess), "")
-    streams = r3.get("streams", [])
-    if not streams:
-        raise RuntimeError("No PipeWire streams returned by portal")
-    node_id = int(streams[0][0])
-    pw_fd_obj = sc.OpenPipeWireRemote(dbus.ObjectPath(sess), dbus.Dictionary({}, signature="sv"))
-    pw_fd = pw_fd_obj.take()
-except Exception as exc:
-    sys.stderr.write(str(exc) + "\n")
-    sys.exit(1)
-
-if fmt == "webm":
-    enc_pipeline = ["vp8enc", "deadline=1", "cpu-used=4", "!", "webmmux"]
-else:
-    enc_pipeline = ["x264enc", "speed-preset=ultrafast", "tune=zerolatency", "!", "video/x-h264,profile=baseline", "!", "mp4mux"]
-
-cmd = [
-    "gst-launch-1.0", "-e",
-    "pipewiresrc", "fd=%d" % pw_fd, "path=%d" % node_id, "do-timestamp=true", "!",
-    "videoconvert", "!", "videorate", "!",
-    "video/x-raw,framerate=%d/1" % max(5, min(60, fps)), "!",
-] + enc_pipeline + ["!", "filesink", "location=" + out_path]
-
-proc = subprocess.Popen(cmd, pass_fds=(pw_fd,))
-
-def stop_child(*_args):
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)
-
-signal.signal(signal.SIGINT, stop_child)
-signal.signal(signal.SIGTERM, stop_child)
-
-def watch_stdin():
-    try:
-        sys.stdin.read()
-    except Exception:
-        pass
-    stop_child()
-
-threading.Thread(target=watch_stdin, daemon=True).start()
-rc = proc.wait()
-try:
-    os.close(pw_fd)
-except Exception:
-    pass
-sys.exit(rc)
-`
+// IsWaylandPortalAvailable reports whether native Wayland XDG Portal ScreenCast + PipeWire recording is ready.
+func IsWaylandPortalAvailable() bool {
+	return hasNativePortalPipeWire()
+}
 
 // validateRecordedOutput verifies the finalized file exists and is non-empty.
 func validateRecordedOutput(outPath string, fallbackErr error, stderrSummary string) error {

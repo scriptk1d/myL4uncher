@@ -115,10 +115,16 @@ type Annotation struct {
 	Filled         bool           `json:"filled"`
 	Text           string         `json:"text,omitempty"`
 	FontScale      int            `json:"font_scale"`
+	FontSizePx     float64        `json:"font_size_px,omitempty"`
+	FontFamily     string         `json:"font_family,omitempty"`
+	TextBold       bool           `json:"text_bold,omitempty"`
+	TextItalic     bool           `json:"text_italic,omitempty"`
 	StepNumber     int            `json:"step_number"`
 	MosaicSize     int            `json:"mosaic_size"`
 	BlurRadius     int            `json:"blur_radius"`
 	MagnifyZoom    float64        `json:"magnify_zoom"`
+	MagnifyOffsetX float64        `json:"magnify_offset_x,omitempty"`
+	MagnifyOffsetY float64        `json:"magnify_offset_y,omitempty"`
 	RotationDeg    float64        `json:"rotation_deg"`
 }
 
@@ -537,6 +543,18 @@ func (d *Document) SetEndpointNoUndo(id, idx int, pt PointF) bool {
 	return false
 }
 
+// PanMagnifyNoUndo shifts the sampled viewport offset of a ToolMagnify annotation during an active pan gesture.
+func (d *Document) PanMagnifyNoUndo(id int, dx, dy float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id && d.Annotations[i].Tool == ToolMagnify {
+			d.Annotations[i].MagnifyOffsetX += dx
+			d.Annotations[i].MagnifyOffsetY += dy
+			return true
+		}
+	}
+	return false
+}
+
 // RotateBy rotates a non-line annotation by deltaDeg degrees.
 func (d *Document) RotateBy(id int, deltaDeg float64) bool {
 	for i := range d.Annotations {
@@ -678,7 +696,7 @@ func AnnotationBounds(a Annotation) (float64, float64, float64, float64) {
 		return a.X - r, a.Y - r, a.X + r, a.Y + r
 	}
 	if a.Tool == ToolText {
-		tw, th := measureRichText(a.Text, a.FontScale)
+		tw, th := measureRichTextForAnnotation(a)
 		return a.X, a.Y, a.X + float64(tw), a.Y + float64(th)
 	}
 	return normBox(a.X, a.Y, a.W, a.H)

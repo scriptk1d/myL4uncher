@@ -60,6 +60,7 @@ const (
 	gestureResizeAnn
 	gestureRotateAnn
 	gestureDragEndpoint
+	gesturePanMagnify
 	gestureDrawAnn
 	gesturePolyline
 )
@@ -204,6 +205,18 @@ func (h *snipOverlayHost) buildWarmView() func() {
 					_ = ss.toolbarSig.Get()
 					ss.renderFloatingOverlays()
 				})
+
+				// Dedicated reactive island for the on-spot floating text input so toolbar/status
+				// redraws never unmount GtkIMContext or break Wayland IME (Fcitx5/IBus) composition.
+				ui.Dynamic(func() {
+					_ = h.warmRevSig.Get()
+					ss := h.currentActive()
+					if ss == nil {
+						return
+					}
+					_ = ss.textEditSig.Get()
+					ss.renderFloatingTextEditor()
+				})
 			})
 	}
 }
@@ -235,10 +248,11 @@ func (h *snipOverlayHost) ensureWarmWindow(db image.Rectangle) *desktop.Window {
 		Frameless:      true,
 		FullScreen:     true,
 		AlwaysOnTop:    true,
-		SkipTaskbar:    true,
-		DisableShadow:  true,
-		Hidden:         true,
-		Content:        ui.View(h.buildWarmView()),
+		// Keep a normal XDG Toplevel on Wayland so KWin/GNOME binds zwp_text_input_v3 IME (Fcitx5/IBus).
+		SkipTaskbar:   !desktop.IsWaylandSession(),
+		DisableShadow: true,
+		Hidden:        true,
+		Content:       ui.View(h.buildWarmView()),
 	})
 	if win == nil {
 		return nil
@@ -407,15 +421,25 @@ func (h *snipOverlayHost) currentConfig() store.Config {
 // & UI element hierarchy, and opens the full-screen interactive overlay (or runs AutoAction headlessly).
 func (h *snipOverlayHost) StartSnipWithOptions(opts SnipLaunchOptions) {
 	h.mu.Lock()
-	if existing := h.active; existing != nil {
-		h.mu.Unlock()
-		if existing.win != nil {
-			existing.win.Focus()
-		}
-		return
-	}
 	if h.capturing {
 		h.mu.Unlock()
+		return
+	}
+	if existing := h.active; existing != nil {
+		// Re-pressing F1 while snipping must cleanly hide the current overlay, wait for compositor unmap,
+		// and capture a brand-new desktop frame instead of stacking overlays on top of each other.
+		if h.delayCancel != nil {
+			h.delayCancel()
+			h.delayCancel = nil
+		}
+		h.mu.Unlock()
+		existing.closeOverlay()
+		time.AfterFunc(95*time.Millisecond, func() {
+			desktop.RunOnMain(func() {
+				defer safeRecover("snipOverlayHost.relaunch")
+				h.StartSnipWithOptions(opts)
+			})
+		})
 		return
 	}
 	// Cancel any prior pending delay timer before starting a new countdown or immediate capture (C04).
@@ -675,6 +699,9 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 			}
 			sess.win = win
 			sess.bindRepaint(func() { h.warmCanvasEl.Repaint() })
+			sess.focusCanvasFn = func() {
+				h.warmCanvasEl.Focus()
+			}
 			h.mu.Lock()
 			h.active = sess
 			movedDisp := h.warmDisp != db
@@ -847,24 +874,43 @@ type snipOverlaySession struct {
 	editingTextAnnID int // >0 when double-click re-editing an existing ToolText annotation
 
 	// Active tool & contextual style state
-	activeTool   screencap.ToolKind
-	penSlot      int // 0..PenCount-1 (1..5 tips)
-	pattern      screencap.StrokePattern
-	filled       bool
-	arrowStyle   screencap.ArrowStyle
-	arrowDir     screencap.ArrowDirection
-	brushShapes  map[screencap.ToolKind]screencap.BrushShape
-	outlineWidth int
-	outlineColor color.NRGBA
-	fillColor    color.NRGBA
-	magnifyZoom  float64
-	mosaicSize   int
-	blurRadius   int
+	activeTool     screencap.ToolKind
+	penSlot        int // 0..PenCount-1 (1..5 quick preset tips)
+	strokeWidthDIP float64
+	brushDiamDIP   float64
+	textFontDIP    float64
+	numberDiamDIP  float64
+	fontFamily     string
+	fontOptions    []screencap.FontOption
+	textBold       bool
+	textItalic     bool
+	exportFormat   string
+	exportQuality  int
+	pattern        screencap.StrokePattern
+	filled         bool
+	arrowStyle     screencap.ArrowStyle
+	arrowDir       screencap.ArrowDirection
+	brushShapes    map[screencap.ToolKind]screencap.BrushShape
+	outlineWidth   int
+	outlineColor   color.NRGBA
+	fillColor      color.NRGBA
+	magnifyZoom    float64
+	mosaicSize     int
+	blurRadius     int
+
+	// Automatic background QR/barcode detection for the active selection
+	autoQRMu    sync.Mutex
+	autoQRText  string
+	autoQRGen   uint64
+	autoQRTimer *time.Timer
 
 	// Inline popovers: floating text box, dimension editor, palette editor, OCR/QR result card
 	textEditing    bool
 	textPosDIP     ui.Point
 	textDraftSig   *ui.Signal[string]
+	textEditSig    *ui.Signal[uint64]
+	textInputEl    ui.Element
+	focusCanvasFn  func()
 	dimEditing     bool
 	dimWSig        *ui.Signal[string]
 	dimHSig        *ui.Signal[string]
@@ -903,14 +949,16 @@ func (ss *snipOverlaySession) setBrushShapeFor(t screencap.ToolKind, sh screenca
 }
 
 func (ss *snipOverlaySession) brushDiameterDIP(t screencap.ToolKind) float64 {
-	pw := ss.penWidthDIP()
 	switch t {
 	case screencap.ToolPencil:
-		return max(2, pw)
+		return max(1.0, ss.penWidthDIP())
 	case screencap.ToolEraser, screencap.ToolMarker, screencap.ToolMosaic, screencap.ToolBlur:
-		return max(12, pw*4.0)
+		if ss.brushDiamDIP > 0 {
+			return ss.brushDiamDIP
+		}
+		return max(12, ss.penWidthDIP()*4.0)
 	default:
-		return max(2, pw)
+		return max(1.0, ss.penWidthDIP())
 	}
 }
 
@@ -928,6 +976,9 @@ func newSnipOverlaySession(
 	cornerRad := 0
 	shadowOn := false
 	incCur := false
+	fontFam := "Auto"
+	exportFmt := "png"
+	exportQual := 100
 	if host != nil && host.deps.ConfigStore != nil {
 		sc := host.deps.ConfigStore.Get().Screenshot
 		if sc.Palette != nil {
@@ -940,8 +991,21 @@ func newSnipOverlaySession(
 		cornerRad = sc.CornerRadius
 		shadowOn = sc.ShadowEnabled
 		incCur = sc.IncludeCursor
+		if strings.TrimSpace(sc.TextFontFamily) != "" {
+			fontFam = strings.TrimSpace(sc.TextFontFamily)
+		}
+		if strings.TrimSpace(sc.QuickSaveFormat) != "" {
+			exportFmt = strings.ToLower(strings.TrimSpace(sc.QuickSaveFormat))
+		}
+		if sc.ExportQuality >= 50 && sc.ExportQuality <= 100 {
+			exportQual = sc.ExportQuality
+		}
 	}
 	pal.Normalize()
+	initPen := pal.ActivePenSize()
+	if initPen < 1 {
+		initPen = 3
+	}
 
 	rendered := doc.Base
 	if rendered == nil || len(doc.Annotations) > 0 {
@@ -970,6 +1034,13 @@ func newSnipOverlaySession(
 		swatchDragFrom: -1,
 		activeTool:     screencap.ToolSelect,
 		penSlot:        pal.ActiveSlot,
+		strokeWidthDIP: initPen,
+		brushDiamDIP:   max(16, initPen*5.0),
+		textFontDIP:    22,
+		numberDiamDIP:  22,
+		fontFamily:     fontFam,
+		exportFormat:   exportFmt,
+		exportQuality:  exportQual,
 		pattern:        screencap.PatternSolid,
 		arrowStyle:     screencap.ArrowClassic,
 		arrowDir:       screencap.ArrowForward,
@@ -980,20 +1051,21 @@ func newSnipOverlaySession(
 			screencap.ToolBlur:    screencap.BrushFreehand,
 			screencap.ToolMagnify: screencap.BrushEllipse,
 		},
-		outlineWidth:   1,
-		outlineColor:   color.NRGBA{R: 0, G: 0, B: 0, A: 235},
-		fillColor:      color.NRGBA{R: 18, G: 22, B: 32, A: 225},
-		magnifyZoom:    2.5,
-		mosaicSize:     12,
-		blurRadius:     7,
-		textDraftSig:   ui.NewSignal(""),
-		dimWSig:        ui.NewSignal(""),
-		dimHSig:        ui.NewSignal(""),
-		dimRadiusSig:   ui.NewSignal(strconv.Itoa(cornerRad)),
-		palHexSig:      ui.NewSignal("#38BDF8"),
-		palJSONSig:     ui.NewSignal(""),
-		extractResSig:  ui.NewSignal(""),
-		toolbarSig:     ui.NewSignal[uint64](1),
+		outlineWidth:  1,
+		outlineColor:  color.NRGBA{R: 0, G: 0, B: 0, A: 235},
+		fillColor:     color.NRGBA{R: 18, G: 22, B: 32, A: 225},
+		magnifyZoom:   2.5,
+		mosaicSize:    12,
+		blurRadius:    7,
+		textDraftSig:  ui.NewSignal(""),
+		textEditSig:   ui.NewSignal[uint64](1),
+		dimWSig:       ui.NewSignal(""),
+		dimHSig:       ui.NewSignal(""),
+		dimRadiusSig:  ui.NewSignal(strconv.Itoa(cornerRad)),
+		palHexSig:     ui.NewSignal("#38BDF8"),
+		palJSONSig:    ui.NewSignal(""),
+		extractResSig: ui.NewSignal(""),
+		toolbarSig:    ui.NewSignal[uint64](1),
 	}
 	if ss.colorFormat == "" {
 		ss.colorFormat = "hex"
@@ -1023,6 +1095,387 @@ func (ss *snipOverlaySession) requestRepaint() {
 
 func (ss *snipOverlaySession) bumpToolbar() {
 	ss.toolbarSig.Set(ss.toolbarSig.Peek() + 1)
+}
+
+func (ss *snipOverlaySession) bumpTextEditor() {
+	if ss.textEditSig != nil {
+		ss.textEditSig.Set(ss.textEditSig.Peek() + 1)
+	}
+}
+
+func (ss *snipOverlaySession) openTextEditor(pos ui.Point, editID int, initial string) {
+	ss.editingTextAnnID = editID
+	ss.textPosDIP = pos
+	ss.textEditing = true
+	ss.textDraftSig.Set(initial)
+	ss.bumpTextEditor()
+}
+
+func (ss *snipOverlaySession) cancelTextEditor() {
+	if !ss.textEditing {
+		return
+	}
+	ss.textEditing = false
+	ss.editingTextAnnID = 0
+	ss.textDraftSig.Set("")
+	ss.bumpTextEditor()
+	if ss.focusCanvasFn != nil {
+		ss.focusCanvasFn()
+	}
+}
+
+func (ss *snipOverlaySession) currentAutoQR() string {
+	ss.autoQRMu.Lock()
+	defer ss.autoQRMu.Unlock()
+	return ss.autoQRText
+}
+
+func (ss *snipOverlaySession) stopAutoQRScan() {
+	ss.autoQRMu.Lock()
+	ss.autoQRGen++
+	if ss.autoQRTimer != nil {
+		ss.autoQRTimer.Stop()
+		ss.autoQRTimer = nil
+	}
+	ss.autoQRText = ""
+	ss.autoQRMu.Unlock()
+}
+
+// scheduleAutoQRScan debounces a fast pure-Go QR/barcode scan on the current locked selection
+// so recognized QR codes appear automatically in the dimmed-area top info bar without blocking UI.
+func (ss *snipOverlaySession) scheduleAutoQRScan() {
+	if !ss.selLocked || ss.doc == nil || ss.doc.Base == nil {
+		ss.stopAutoQRScan()
+		return
+	}
+	imgRect := ss.dipRectToImageRect(ss.selRect)
+	if imgRect.Dx() < 24 || imgRect.Dy() < 24 {
+		ss.stopAutoQRScan()
+		return
+	}
+	ss.autoQRMu.Lock()
+	ss.autoQRGen++
+	gen := ss.autoQRGen
+	if ss.autoQRTimer != nil {
+		ss.autoQRTimer.Stop()
+	}
+	crop := screencap.Crop(ss.doc.Base, imgRect)
+	ss.autoQRTimer = time.AfterFunc(160*time.Millisecond, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		res, err := screencap.DecodeBarcode(ctx, crop)
+		found := ""
+		if err == nil {
+			found = strings.TrimSpace(res.Text)
+		}
+		ss.autoQRMu.Lock()
+		if ss.autoQRGen != gen {
+			ss.autoQRMu.Unlock()
+			return
+		}
+		changed := ss.autoQRText != found
+		ss.autoQRText = found
+		ss.autoQRMu.Unlock()
+		if !changed {
+			return
+		}
+		apply := func() {
+			ss.bumpToolbar()
+		}
+		if ss.win != nil && !ss.win.IsDestroyed() {
+			ss.win.Update(apply)
+		} else {
+			apply()
+		}
+	})
+	ss.autoQRMu.Unlock()
+}
+
+func (ss *snipOverlaySession) effectiveFontFamily() string {
+	f := strings.TrimSpace(ss.fontFamily)
+	if f == "" || strings.EqualFold(f, "auto") {
+		return ""
+	}
+	return f
+}
+
+func (ss *snipOverlaySession) displayFontLabel() string {
+	f := strings.TrimSpace(ss.fontFamily)
+	if f == "" || strings.EqualFold(f, "auto") {
+		return i18n.T("自动字体", "Auto")
+	}
+	runes := []rune(f)
+	if len(runes) > 12 {
+		return string(runes[:12]) + "…"
+	}
+	return f
+}
+
+func (ss *snipOverlaySession) cycleFontFamily(step int) {
+	if len(ss.fontOptions) == 0 {
+		ss.fontOptions = screencap.ListSystemFonts()
+	}
+	if len(ss.fontOptions) == 0 {
+		return
+	}
+	cur := strings.TrimSpace(ss.fontFamily)
+	idx := 0
+	for i, opt := range ss.fontOptions {
+		if strings.EqualFold(opt.Name, cur) || (i == 0 && (cur == "" || strings.EqualFold(cur, "auto"))) {
+			idx = i
+			break
+		}
+	}
+	next := (idx + step) % len(ss.fontOptions)
+	if next < 0 {
+		next += len(ss.fontOptions)
+	}
+	ss.fontFamily = ss.fontOptions[next].Name
+	if ss.host != nil && ss.host.deps.ConfigStore != nil {
+		fam := ss.fontFamily
+		_ = ss.host.deps.ConfigStore.Update(func(c *store.Config) {
+			c.Screenshot.TextFontFamily = fam
+		})
+	}
+	ss.applyStyleToSelectedAnnotation()
+	ss.statusBanner = fmt.Sprintf("%s %s", i18n.T("字体", "Font"), ss.displayFontLabel())
+	ss.requestRepaint()
+	ss.bumpToolbar()
+}
+
+type exportQualityPreset struct {
+	Format  string
+	Quality int
+	Label   string
+}
+
+var snipQualityPresets = []exportQualityPreset{
+	{Format: "png", Quality: 100, Label: "PNG 无损"},
+	{Format: "jpg", Quality: 95, Label: "JPG 95%"},
+	{Format: "jpg", Quality: 85, Label: "JPG 85%"},
+	{Format: "jpg", Quality: 70, Label: "JPG 70%"},
+}
+
+func (ss *snipOverlaySession) exportQualityLabel() string {
+	ext := strings.ToLower(strings.TrimSpace(ss.exportFormat))
+	if ext == "jpg" || ext == "jpeg" {
+		q := ss.exportQuality
+		if q < 50 || q > 100 {
+			q = 92
+		}
+		return fmt.Sprintf("JPG %d%%", q)
+	}
+	return i18n.T("PNG 无损", "PNG Lossless")
+}
+
+func (ss *snipOverlaySession) cycleExportQuality() {
+	ext := strings.ToLower(strings.TrimSpace(ss.exportFormat))
+	curIdx := 0
+	for i, p := range snipQualityPresets {
+		if p.Format == ext && (p.Format == "png" || p.Quality == ss.exportQuality) {
+			curIdx = i
+			break
+		}
+	}
+	next := snipQualityPresets[(curIdx+1)%len(snipQualityPresets)]
+	ss.exportFormat = next.Format
+	ss.exportQuality = next.Quality
+	if ss.host != nil && ss.host.deps.ConfigStore != nil {
+		_ = ss.host.deps.ConfigStore.Update(func(c *store.Config) {
+			c.Screenshot.QuickSaveFormat = next.Format
+			c.Screenshot.ExportQuality = next.Quality
+		})
+	}
+	ss.statusBanner = fmt.Sprintf("%s %s", i18n.T("画质", "Quality"), ss.exportQualityLabel())
+	ss.requestRepaint()
+	ss.bumpToolbar()
+}
+
+func (ss *snipOverlaySession) selectPenSlot(slot int) {
+	cnt := ss.pal.EffectivePenCount()
+	slot = clampInt(slot, 0, cnt-1)
+	ss.penSlot = slot
+	ss.pal.ActiveSlot = slot
+	sz := ss.pal.ActivePenSize()
+	if sz < 1 {
+		sz = 2
+	}
+	ss.strokeWidthDIP = sz
+	ss.brushDiamDIP = max(10, sz*5.0)
+	ss.textFontDIP = float64(14 + slot*5)
+	ss.numberDiamDIP = float64(18 + slot*4)
+	ss.magnifyZoom = math.Round((1.5+float64(slot)*0.75)*10) / 10
+	ss.mosaicSize = 6 + slot*4
+	ss.blurRadius = 3 + slot*3
+	ss.persistPalette()
+	ss.applyStyleToSelectedAnnotation()
+}
+
+func (ss *snipOverlaySession) activeParamTool() screencap.ToolKind {
+	if sel := ss.doc.Selected(); sel != nil {
+		return sel.Tool
+	}
+	return ss.activeTool
+}
+
+func (ss *snipOverlaySession) syncStyleFromSelected() {
+	sel := ss.doc.Selected()
+	if sel == nil {
+		return
+	}
+	sx, _ := ss.imageScale()
+	if sx <= 0 {
+		sx = 1
+	}
+	switch sel.Tool {
+	case screencap.ToolMagnify:
+		if sel.MagnifyZoom >= 1.1 {
+			ss.magnifyZoom = math.Round(sel.MagnifyZoom*10) / 10
+		}
+	case screencap.ToolText:
+		if sel.FontSizePx > 0 {
+			ss.textFontDIP = math.Round(sel.FontSizePx / sx)
+		}
+		if sel.FontFamily != "" {
+			ss.fontFamily = sel.FontFamily
+		} else {
+			ss.fontFamily = "Auto"
+		}
+		ss.textBold = sel.TextBold
+		ss.textItalic = sel.TextItalic
+	case screencap.ToolNumber:
+		if sel.StrokeWidth > 0 {
+			ss.numberDiamDIP = math.Round(sel.StrokeWidth / sx)
+		}
+	case screencap.ToolMosaic:
+		if sel.MosaicSize > 0 {
+			ss.mosaicSize = clampInt(int(math.Round(float64(sel.MosaicSize)/sx)), 4, 48)
+		}
+		if sel.StrokeWidth > 0 {
+			ss.brushDiamDIP = max(8, math.Round(sel.StrokeWidth/sx))
+		}
+	case screencap.ToolBlur:
+		if sel.BlurRadius > 0 {
+			ss.blurRadius = clampInt(int(math.Round(float64(sel.BlurRadius)/sx)), 2, 36)
+		}
+		if sel.StrokeWidth > 0 {
+			ss.brushDiamDIP = max(8, math.Round(sel.StrokeWidth/sx))
+		}
+	case screencap.ToolMarker, screencap.ToolEraser:
+		if sel.StrokeWidth > 0 {
+			ss.brushDiamDIP = max(8, math.Round(sel.StrokeWidth/sx))
+		}
+	default:
+		if sel.StrokeWidth > 0 {
+			ss.strokeWidthDIP = max(1, math.Round((sel.StrokeWidth/sx)*2)/2)
+		}
+	}
+}
+
+// adjustActiveParam steplessly adjusts the active or selected annotation's size/zoom/intensity in place.
+func (ss *snipOverlaySession) adjustActiveParam(stepSign int) bool {
+	if stepSign == 0 {
+		return false
+	}
+	t := ss.activeParamTool()
+	if t == screencap.ToolSelect {
+		return false
+	}
+	dir := 1.0
+	if stepSign < 0 {
+		dir = -1.0
+	}
+	switch t {
+	case screencap.ToolMagnify:
+		next := math.Round((ss.magnifyZoom+dir*0.2)*10) / 10
+		next = max(1.2, min(8.0, next))
+		if next == ss.magnifyZoom {
+			return false
+		}
+		ss.magnifyZoom = next
+		ss.statusBanner = fmt.Sprintf("%s %.1f×", i18n.T("放大倍率", "Magnify"), ss.magnifyZoom)
+	case screencap.ToolText:
+		next := max(10.0, min(120.0, ss.textFontDIP+dir*2.0))
+		if next == ss.textFontDIP {
+			return false
+		}
+		ss.textFontDIP = next
+		ss.statusBanner = fmt.Sprintf("%s %.0fpx", i18n.T("字号", "Font"), ss.textFontDIP)
+	case screencap.ToolNumber:
+		next := max(14.0, min(72.0, ss.numberDiamDIP+dir*2.0))
+		if next == ss.numberDiamDIP {
+			return false
+		}
+		ss.numberDiamDIP = next
+		ss.statusBanner = fmt.Sprintf("%s Ø%.0fpx", i18n.T("序号尺寸", "Badge"), ss.numberDiamDIP)
+	case screencap.ToolMosaic:
+		nextM := clampInt(ss.mosaicSize+stepSign*2, 4, 48)
+		nextB := max(8.0, min(120.0, ss.brushDiamDIP+dir*4.0))
+		if nextM == ss.mosaicSize && nextB == ss.brushDiamDIP {
+			return false
+		}
+		ss.mosaicSize = nextM
+		ss.brushDiamDIP = nextB
+		ss.statusBanner = fmt.Sprintf("%s %dpx · %s %.0fpx", i18n.T("马赛克", "Mosaic"), ss.mosaicSize, i18n.T("笔刷", "Brush"), ss.brushDiamDIP)
+	case screencap.ToolBlur:
+		nextR := clampInt(ss.blurRadius+stepSign*2, 2, 36)
+		nextB := max(8.0, min(120.0, ss.brushDiamDIP+dir*4.0))
+		if nextR == ss.blurRadius && nextB == ss.brushDiamDIP {
+			return false
+		}
+		ss.blurRadius = nextR
+		ss.brushDiamDIP = nextB
+		ss.statusBanner = fmt.Sprintf("%s %dpx · %s %.0fpx", i18n.T("模糊", "Blur"), ss.blurRadius, i18n.T("笔刷", "Brush"), ss.brushDiamDIP)
+	case screencap.ToolMarker, screencap.ToolEraser:
+		nextB := max(8.0, min(120.0, ss.brushDiamDIP+dir*4.0))
+		if nextB == ss.brushDiamDIP {
+			return false
+		}
+		ss.brushDiamDIP = nextB
+		ss.statusBanner = fmt.Sprintf("%s %.0fpx", i18n.T("笔刷", "Brush"), ss.brushDiamDIP)
+	default:
+		step := 1.0
+		if ss.strokeWidthDIP < 6 || (ss.strokeWidthDIP == 6 && dir < 0) {
+			step = 0.5
+		}
+		nextW := math.Round((ss.strokeWidthDIP+dir*step)*2) / 2
+		nextW = max(1.0, min(48.0, nextW))
+		if nextW == ss.strokeWidthDIP {
+			return false
+		}
+		ss.strokeWidthDIP = nextW
+		ss.statusBanner = fmt.Sprintf("%s %s", i18n.T("线宽", "Width"), formatCompactDIP(ss.strokeWidthDIP))
+	}
+	ss.applyStyleToSelectedAnnotation()
+	ss.requestRepaint()
+	ss.bumpToolbar()
+	return true
+}
+
+func formatCompactDIP(v float64) string {
+	if math.Abs(v-math.Round(v)) < 0.05 {
+		return fmt.Sprintf("%.0fpx", math.Round(v))
+	}
+	return fmt.Sprintf("%.1fpx", v)
+}
+
+func (ss *snipOverlaySession) activeParamLabel() string {
+	switch ss.activeParamTool() {
+	case screencap.ToolMagnify:
+		return fmt.Sprintf("%.1f×", ss.magnifyZoom)
+	case screencap.ToolText:
+		return fmt.Sprintf("%.0fpx", ss.textFontDIP)
+	case screencap.ToolNumber:
+		return fmt.Sprintf("Ø%.0f", ss.numberDiamDIP)
+	case screencap.ToolMosaic:
+		return fmt.Sprintf("%dpx", ss.mosaicSize)
+	case screencap.ToolBlur:
+		return fmt.Sprintf("%dpx", ss.blurRadius)
+	case screencap.ToolMarker, screencap.ToolEraser:
+		return fmt.Sprintf("%.0fpx", ss.brushDiamDIP)
+	default:
+		return formatCompactDIP(ss.penWidthDIP())
+	}
 }
 
 func (ss *snipOverlaySession) rebuildRenderedBitmap() {
@@ -1363,7 +1816,7 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 	if ss.isFreehandPaintTool(updated.Tool) && updated.Tool != screencap.ToolPencil {
 		updated.StrokeWidth = max(6, ss.brushDiameterDIP(updated.Tool)*sx)
 	} else {
-		updated.StrokeWidth = max(1.5, ss.penWidthDIP()*sx)
+		updated.StrokeWidth = max(1.0, ss.penWidthDIP()*sx)
 	}
 	updated.Pattern = ss.pattern
 	updated.Filled = ss.filled
@@ -1373,11 +1826,22 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 	updated.ArrowStyle = ss.arrowStyle
 	updated.ArrowDirection = ss.arrowDir
 	updated.BrushShape = ss.brushShapeFor(updated.Tool)
-	if updated.Tool == screencap.ToolText {
+	switch updated.Tool {
+	case screencap.ToolText:
+		updated.FontSizePx = max(10, ss.textFontDIP) * sx
+		updated.FontFamily = ss.effectiveFontFamily()
+		updated.TextBold = ss.textBold
+		updated.TextItalic = ss.textItalic
 		updated.FontScale = max(2, int(math.Round(float64(ss.penSlot+2)*sx)))
-	} else if updated.Tool == screencap.ToolNumber {
-		updated.StrokeWidth = float64(18+ss.penSlot*4) * sx
+	case screencap.ToolNumber:
+		updated.StrokeWidth = max(14, ss.numberDiamDIP) * sx
 		updated.FontScale = max(1, int(math.Round(float64(ss.penSlot+1)*sx)))
+	case screencap.ToolMagnify:
+		updated.MagnifyZoom = ss.magnifyZoom
+	case screencap.ToolMosaic:
+		updated.MosaicSize = max(4, int(math.Round(float64(ss.mosaicSize)*sx)))
+	case screencap.ToolBlur:
+		updated.BlurRadius = max(2, int(math.Round(float64(ss.blurRadius)*sx)))
 	}
 	if ss.doc.Update(updated) {
 		ss.rebuildRenderedBitmap()
@@ -1394,10 +1858,17 @@ func (ss *snipOverlaySession) commitPendingText() bool {
 	ss.textEditing = false
 	ss.editingTextAnnID = 0
 	ss.textDraftSig.Set("")
+	ss.bumpTextEditor()
+	if ss.focusCanvasFn != nil {
+		ss.focusCanvasFn()
+	}
 	if txt == "" {
 		return true
 	}
 	sx, _ := ss.imageScale()
+	if sx <= 0 {
+		sx = 1
+	}
 	col := ss.pal.ColorForTool(screencap.ToolText)
 	if editID > 0 {
 		for _, a := range ss.doc.Annotations {
@@ -1408,6 +1879,10 @@ func (ss *snipOverlaySession) commitPendingText() bool {
 				a.FillColor = screencap.FromNRGBA(ss.fillColor)
 				a.OutlineColor = screencap.FromNRGBA(ss.outlineColor)
 				a.OutlineWidth = float64(ss.outlineWidth) * sx
+				a.FontSizePx = max(10, ss.textFontDIP) * sx
+				a.FontFamily = ss.effectiveFontFamily()
+				a.TextBold = ss.textBold
+				a.TextItalic = ss.textItalic
 				ss.doc.Update(a)
 				ss.rebuildRenderedBitmap()
 				return true
@@ -1426,6 +1901,10 @@ func (ss *snipOverlaySession) commitPendingText() bool {
 		OutlineColor: screencap.FromNRGBA(ss.outlineColor),
 		OutlineWidth: float64(ss.outlineWidth) * sx,
 		FontScale:    max(2, int(math.Round(float64(ss.penSlot+2)*sx))),
+		FontSizePx:   max(10, ss.textFontDIP) * sx,
+		FontFamily:   ss.effectiveFontFamily(),
+		TextBold:     ss.textBold,
+		TextItalic:   ss.textItalic,
 	})
 	ss.rebuildRenderedBitmap()
 	return true
@@ -1450,7 +1929,7 @@ func (ss *snipOverlaySession) commitActivePolyline() bool {
 		Tool:        screencap.ToolPolyline,
 		Points:      pts,
 		Color:       screencap.FromNRGBA(col),
-		StrokeWidth: max(1.5, ss.penWidthDIP()*sx),
+		StrokeWidth: max(1.0, ss.penWidthDIP()*sx),
 		Pattern:     ss.pattern,
 	})
 	ss.rebuildRenderedBitmap()
@@ -1487,23 +1966,14 @@ func (ss *snipOverlaySession) onCanvasScroll(se ui.ScrollEvent) bool {
 		return true
 	}
 
-	// 3. When a drawing tool is active or an annotation is selected, scroll cycles pen tip slots (1..PenCount).
+	// 3. Stepless in-place parameter adjustment for any active tool or selected annotation
+	// (magnifier zoom, text font size, step badge diameter, brush width, stroke thickness).
 	if ss.activeTool != screencap.ToolSelect || ss.doc.SelectedID != 0 {
-		cnt := ss.pal.EffectivePenCount()
-		next := ss.penSlot
-		if se.DY < 0 {
-			next = min(cnt-1, next+1)
-		} else {
-			next = max(0, next-1)
+		stepSign := 1
+		if se.DY > 0 {
+			stepSign = -1
 		}
-		if next != ss.penSlot {
-			ss.penSlot = next
-			ss.pal.ActiveSlot = next
-			ss.persistPalette()
-			ss.applyStyleToSelectedAnnotation()
-			ss.bumpToolbar()
-			return true
-		}
+		return ss.adjustActiveParam(stepSign)
 	}
 	return false
 }
@@ -1522,9 +1992,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				return true
 			}
 			if ss.textEditing {
-				ss.textEditing = false
-				ss.editingTextAnnID = 0
-				ss.textDraftSig.Set("")
+				ss.cancelTextEditor()
 				return true
 			}
 			if ss.dimEditing || ss.palEditing {
@@ -1586,11 +2054,9 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			imgPt := ss.dipToImage(ev.X, ev.Y)
 			if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit != 0 {
 				ss.doc.SelectedID = hit
+				ss.syncStyleFromSelected()
 				if sel := ss.doc.Selected(); sel != nil && sel.Tool == screencap.ToolText {
-					ss.editingTextAnnID = sel.ID
-					ss.textEditing = true
-					ss.textPosDIP = ss.imageToDIP(screencap.PointF{X: sel.X, Y: sel.Y})
-					ss.textDraftSig.Set(sel.Text)
+					ss.openTextEditor(ss.imageToDIP(screencap.PointF{X: sel.X, Y: sel.Y}), sel.ID, sel.Text)
 					return true
 				}
 			}
@@ -1653,14 +2119,31 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			return true
 		}
 
-		// 3. Inside locked selection: move selected annotation, select/move, or draw new annotation directly on screen.
+		// 3. Inside locked selection: pan magnifier viewport, move selected annotation, select/move, or draw new annotation directly on screen.
 		if rectContains(ss.selRect, ev.X, ev.Y) {
 			imgPt := ss.dipToImage(ev.X, ev.Y)
+			chooseAnnGesture := func(hit int) snipGesture {
+				sel := ss.doc.Selected()
+				if sel != nil && sel.ID == hit && sel.Tool == screencap.ToolMagnify && ev.Mods&ui.Alt == 0 {
+					if annBox, ok := ss.selectedAnnDIPBox(); ok {
+						const rimMargin = float32(10)
+						inInterior := annBox.W > rimMargin*2+8 && annBox.H > rimMargin*2+8 &&
+							ev.X > annBox.X+rimMargin && ev.X < annBox.X+annBox.W-rimMargin &&
+							ev.Y > annBox.Y+rimMargin && ev.Y < annBox.Y+annBox.H-rimMargin
+						if inInterior {
+							return gesturePanMagnify
+						}
+					}
+				}
+				return gestureMoveAnn
+			}
+
 			if ss.activeTool == screencap.ToolSelect {
 				if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit != 0 {
 					ss.doc.SelectedID = hit
+					ss.syncStyleFromSelected()
 					ss.doc.BeginEdit()
-					ss.gesture = gestureMoveAnn
+					ss.gesture = chooseAnnGesture(hit)
 					ss.dragAnnID = hit
 					ss.lastMoveImg = imgPt
 					return true
@@ -1672,11 +2155,12 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				return true
 			}
 
-			// Allow direct dragging of the currently selected shape/arrow/text even while a drawing tool is active.
+			// Allow direct dragging/panning of the currently selected shape/arrow/magnifier/text even while a drawing tool is active.
 			if ss.doc.SelectedID != 0 && !ss.isFreehandPaintTool(ss.activeTool) && ss.activeTool != screencap.ToolNumber {
 				if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit == ss.doc.SelectedID {
+					ss.syncStyleFromSelected()
 					ss.doc.BeginEdit()
-					ss.gesture = gestureMoveAnn
+					ss.gesture = chooseAnnGesture(hit)
 					ss.dragAnnID = hit
 					ss.lastMoveImg = imgPt
 					return true
@@ -1693,7 +2177,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					X:           imgPt.X,
 					Y:           imgPt.Y,
 					Color:       screencap.FromNRGBA(ss.pal.ColorForTool(screencap.ToolNumber)),
-					StrokeWidth: float64(18+ss.penSlot*4) * sx,
+					StrokeWidth: max(14, ss.numberDiamDIP) * sx,
 					FontScale:   max(1, int(math.Round(float64(ss.penSlot+1)*sx))),
 				})
 				ss.rebuildRenderedBitmap()
@@ -1701,10 +2185,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			}
 
 			if ss.activeTool == screencap.ToolText {
-				ss.editingTextAnnID = 0
-				ss.textEditing = true
-				ss.textPosDIP = ui.Point{X: ev.X, Y: ev.Y}
-				ss.textDraftSig.Set("")
+				ss.openTextEditor(ui.Point{X: ev.X, Y: ev.Y}, 0, "")
 				return true
 			}
 
@@ -1768,6 +2249,23 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			dy := imgPt.Y - ss.lastMoveImg.Y
 			if dx != 0 || dy != 0 {
 				ss.doc.MoveByNoUndo(ss.dragAnnID, dx, dy)
+				ss.lastMoveImg = imgPt
+				ss.rebuildRenderedBitmap()
+			}
+		case gesturePanMagnify:
+			imgPt := ss.dipToImage(ev.X, ev.Y)
+			dx := imgPt.X - ss.lastMoveImg.X
+			dy := imgPt.Y - ss.lastMoveImg.Y
+			if dx != 0 || dy != 0 {
+				zoom := ss.magnifyZoom
+				if sel := ss.doc.Selected(); sel != nil && sel.ID == ss.dragAnnID && sel.MagnifyZoom >= 1.15 {
+					zoom = sel.MagnifyZoom
+				}
+				if zoom < 1.15 {
+					zoom = 2.0
+				}
+				// Pan source opposite to pointer drag so magnified pixels follow the hand 1:1.
+				ss.doc.PanMagnifyNoUndo(ss.dragAnnID, -dx/zoom, -dy/zoom)
 				ss.lastMoveImg = imgPt
 				ss.rebuildRenderedBitmap()
 			}
@@ -1899,8 +2397,14 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					ss.selLocked = true
 				}
 			}
+			if ss.selLocked {
+				ss.scheduleAutoQRScan()
+			}
 			return true
-		case gestureMoveSel, gestureResizeSel, gestureMoveAnn, gestureResizeAnn, gestureRotateAnn, gestureDragEndpoint:
+		case gestureMoveSel, gestureResizeSel:
+			ss.scheduleAutoQRScan()
+			return true
+		case gestureMoveAnn, gestureResizeAnn, gestureRotateAnn, gestureDragEndpoint, gesturePanMagnify:
 			return true
 		case gestureDrawAnn:
 			ss.commitDrawnAnnotation()
@@ -1911,6 +2415,9 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 }
 
 func (ss *snipOverlaySession) penWidthDIP() float64 {
+	if ss.strokeWidthDIP >= 1 {
+		return ss.strokeWidthDIP
+	}
 	ss.pal.ActiveSlot = clampInt(ss.penSlot, 0, ss.pal.EffectivePenCount()-1)
 	return ss.pal.ActivePenSize()
 }
@@ -1935,8 +2442,8 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 			Color:       screencap.FromNRGBA(col),
 			StrokeWidth: max(6, ss.brushDiameterDIP(t)*sx),
 			BrushShape:  screencap.BrushFreehand,
-			MosaicSize:  max(6, int(math.Round(float64(ss.mosaicSize)*sx))),
-			BlurRadius:  max(4, int(math.Round(float64(ss.blurRadius)*sx))),
+			MosaicSize:  max(4, int(math.Round(float64(ss.mosaicSize)*sx))),
+			BlurRadius:  max(2, int(math.Round(float64(ss.blurRadius)*sx))),
 		})
 		// Freehand brush & eraser strokes should not leave a distracting selection box while painting.
 		ss.doc.SelectedID = 0
@@ -1959,7 +2466,7 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 		Color:          screencap.FromNRGBA(col),
 		FillColor:      screencap.FromNRGBA(ss.fillColor),
 		OutlineColor:   screencap.FromNRGBA(ss.outlineColor),
-		StrokeWidth:    max(1.5, ss.penWidthDIP()*sx),
+		StrokeWidth:    max(1.0, ss.penWidthDIP()*sx),
 		OutlineWidth:   float64(ss.outlineWidth) * sx,
 		CornerRadius:   14 * sx,
 		Pattern:        ss.pattern,
@@ -1967,8 +2474,8 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 		ArrowDirection: ss.arrowDir,
 		BrushShape:     sh,
 		Filled:         ss.filled,
-		MosaicSize:     max(6, int(math.Round(float64(ss.mosaicSize)*sx))),
-		BlurRadius:     max(4, int(math.Round(float64(ss.blurRadius)*sx))),
+		MosaicSize:     max(4, int(math.Round(float64(ss.mosaicSize)*sx))),
+		BlurRadius:     max(2, int(math.Round(float64(ss.blurRadius)*sx))),
 		MagnifyZoom:    ss.magnifyZoom,
 	}
 	if t == screencap.ToolLine || t == screencap.ToolArrow {
@@ -1988,16 +2495,11 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 	modPrimary := ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0
 
 	if ss.textEditing {
-		if ev.Key == ui.KeyEnter {
-			ss.commitPendingText()
-			return true, true
-		}
 		if ev.Key == ui.KeyEscape {
-			ss.textEditing = false
-			ss.editingTextAnnID = 0
-			ss.textDraftSig.Set("")
+			ss.cancelTextEditor()
 			return true, true
 		}
+		// Let ui.TextInput and the system IME (Fcitx5/IBus) handle all text, navigation, and Enter events natively.
 		return false, false
 	}
 
@@ -2062,7 +2564,7 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 		}
 	}
 
-	// Precision 1 physical px / 10 physical px keyboard cursor & selection movement (Arrow keys + WASD when unlocked).
+	// Precision 1 physical px keyboard cursor & selection movement + Ctrl+Arrow 4-edge fine adjustment.
 	sx, sy := ss.imageScale()
 	if sx <= 0 {
 		sx = 1
@@ -2070,16 +2572,15 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 	if sy <= 0 {
 		sy = 1
 	}
-	physMult := 1.0
-	if modPrimary {
-		physMult = 10.0
-	}
-	stepX := float32(physMult / sx)
-	stepY := float32(physMult / sy)
+	stepX := float32(1.0 / sx)
+	stepY := float32(1.0 / sy)
 	nudge := func(dirX, dirY float32) bool {
-		dx := dirX * stepX
-		dy := dirY * stepY
 		if !ss.selLocked {
+			mult := float32(1.0)
+			if modPrimary {
+				mult = 10.0
+			}
+			dx, dy := dirX*stepX*mult, dirY*stepY*mult
 			ss.mouseX = max(0, min(ss.canvasW-stepX, ss.mouseX+dx))
 			ss.mouseY = max(0, min(ss.canvasH-stepY, ss.mouseY+dy))
 			ss.hasMouse = true
@@ -2087,11 +2588,46 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 			return true
 		}
 		if ss.doc.SelectedID != 0 && !ss.isFreehandPaintTool(ss.activeTool) {
-			ss.doc.MoveBy(ss.doc.SelectedID, float64(dirX)*physMult, float64(dirY)*physMult)
+			mult := 1.0
+			if modPrimary {
+				mult = 10.0
+			}
+			ss.doc.MoveBy(ss.doc.SelectedID, float64(dirX)*mult, float64(dirY)*mult)
 			ss.rebuildRenderedBitmap()
 			return true
 		}
-		if ev.Mods&ui.Shift != 0 {
+		dx, dy := dirX*stepX, dirY*stepY
+		if modPrimary {
+			// Ctrl + Arrow adjusts the matching edge outward by 1 physical px;
+			// Ctrl + Shift + Arrow pulls that edge inward by 1 physical px.
+			inward := ev.Mods&ui.Shift != 0
+			switch {
+			case dirX < 0: // Left edge
+				delta := -stepX
+				if inward {
+					delta = stepX
+				}
+				ss.selRect = applyHandleResizeWithRatio(ss.selRect, handleW, delta, 0, ss.canvasW, ss.canvasH, ss.aspectRatio)
+			case dirX > 0: // Right edge
+				delta := stepX
+				if inward {
+					delta = -stepX
+				}
+				ss.selRect = applyHandleResizeWithRatio(ss.selRect, handleE, delta, 0, ss.canvasW, ss.canvasH, ss.aspectRatio)
+			case dirY < 0: // Top edge
+				delta := -stepY
+				if inward {
+					delta = stepY
+				}
+				ss.selRect = applyHandleResizeWithRatio(ss.selRect, handleN, 0, delta, ss.canvasW, ss.canvasH, ss.aspectRatio)
+			case dirY > 0: // Bottom edge
+				delta := stepY
+				if inward {
+					delta = -stepY
+				}
+				ss.selRect = applyHandleResizeWithRatio(ss.selRect, handleS, 0, delta, ss.canvasW, ss.canvasH, ss.aspectRatio)
+			}
+		} else if ev.Mods&ui.Shift != 0 {
 			ss.selRect = applyHandleResizeWithRatio(ss.selRect, handleSE, dx, dy, ss.canvasW, ss.canvasH, ss.aspectRatio)
 		} else if ev.Mods&ui.Alt != 0 {
 			ss.selRect = applyHandleResizeWithRatio(ss.selRect, handleNW, dx, dy, ss.canvasW, ss.canvasH, ss.aspectRatio)
@@ -2099,6 +2635,7 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 			ss.selRect.X = max(0, min(ss.canvasW-ss.selRect.W, ss.selRect.X+dx))
 			ss.selRect.Y = max(0, min(ss.canvasH-ss.selRect.H, ss.selRect.Y+dy))
 		}
+		ss.scheduleAutoQRScan()
 		return true
 	}
 
@@ -2139,6 +2676,18 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 		}
 		ss.closeOverlay()
 		return true, false
+	case ui.KeyF1:
+		if ss.host != nil {
+			ss.host.StartSnip()
+		}
+		return true, false
+	case ui.KeySpace:
+		if !ss.selLocked {
+			ss.selRect = ss.effectiveTargetDIP()
+			ss.selLocked = true
+			ss.scheduleAutoQRScan()
+			return true, true
+		}
 	case ui.KeyEnter:
 		if ss.gesture == gesturePolyline {
 			ss.commitActivePolyline()
@@ -2180,6 +2729,14 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 			ss.rebuildRenderedBitmap()
 			return true, true
 		}
+	case ui.KeyMinus:
+		if ss.selLocked && ss.adjustActiveParam(-1) {
+			return true, true
+		}
+	case ui.KeyEqual:
+		if ss.selLocked && ss.adjustActiveParam(1) {
+			return true, true
+		}
 	case ui.KeyComma:
 		ss.stepHistoryReplay(1)
 		return true, true
@@ -2207,10 +2764,7 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 	case ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5:
 		slot := int(ev.Key - ui.Key1)
 		if slot < ss.pal.EffectivePenCount() {
-			ss.penSlot = slot
-			ss.pal.ActiveSlot = slot
-			ss.persistPalette()
-			ss.applyStyleToSelectedAnnotation()
+			ss.selectPenSlot(slot)
 			return true, true
 		}
 	case ui.KeyC:
@@ -2510,8 +3064,12 @@ func (ss *snipOverlaySession) maybeAutoSave(img *image.NRGBA) {
 	}
 	tpl := cfg.Screenshot.AutoSaveTemplate
 	fmtStr := cfg.Screenshot.AutoSaveFormat
+	qual := ss.exportQuality
+	if qual < 50 || qual > 100 {
+		qual = cfg.Screenshot.ExportQuality
+	}
 	go func(copyImg *image.NRGBA) {
-		_, _ = screencap.SaveImage(copyImg, dir, tpl, fmtStr)
+		_, _ = screencap.SaveImageWithQuality(copyImg, dir, tpl, fmtStr, qual)
 	}(screencap.CloneNRGBA(img))
 }
 
@@ -2575,7 +3133,7 @@ func (ss *snipOverlaySession) CommitCapture(dest CaptureDestination) error {
 	case DestCopyFile:
 		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
 		tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-		outPath, err := screencap.SaveImage(cropped, tmpDir, "Capture_{date}_{time}_{w}x{h}", "png")
+		outPath, err := screencap.SaveImageWithQuality(cropped, tmpDir, "Capture_{date}_{time}_{w}x{h}", ss.exportFormat, ss.exportQuality)
 		if err != nil {
 			ss.statusBanner = i18n.T("保存临时文件失败: ", "Temp save failed: ") + err.Error()
 			ss.requestRepaint()
@@ -2633,18 +3191,22 @@ func (ss *snipOverlaySession) CommitCapture(dest CaptureDestination) error {
 		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
 		var outPath string
 		var err error
+		qual := ss.exportQuality
 		if ss.cliOutputPath != "" {
 			dir := filepath.Dir(ss.cliOutputPath)
 			base := strings.TrimSuffix(filepath.Base(ss.cliOutputPath), filepath.Ext(ss.cliOutputPath))
 			ext := strings.TrimPrefix(filepath.Ext(ss.cliOutputPath), ".")
 			if ext == "" {
+				ext = ss.exportFormat
+			}
+			if ext == "" {
 				ext = "png"
 			}
-			outPath, err = screencap.SaveImage(cropped, dir, base, ext)
+			outPath, err = screencap.SaveImageWithQuality(cropped, dir, base, ext, qual)
 		} else {
 			dir := ""
 			tpl := "Capture_{date}_{time}_{w}x{h}"
-			fmtStr := "png"
+			fmtStr := ss.exportFormat
 			if ss.host != nil {
 				if ss.host.deps.SaveDir != nil {
 					dir = ss.host.deps.SaveDir()
@@ -2652,10 +3214,15 @@ func (ss *snipOverlaySession) CommitCapture(dest CaptureDestination) error {
 				if ss.host.deps.ConfigStore != nil {
 					sc := ss.host.deps.ConfigStore.Get().Screenshot
 					tpl = sc.QuickSaveTemplate
-					fmtStr = sc.QuickSaveFormat
+					if fmtStr == "" {
+						fmtStr = sc.QuickSaveFormat
+					}
 				}
 			}
-			outPath, err = screencap.SaveImage(cropped, dir, tpl, fmtStr)
+			if fmtStr == "" {
+				fmtStr = "png"
+			}
+			outPath, err = screencap.SaveImageWithQuality(cropped, dir, tpl, fmtStr, qual)
 		}
 		if err != nil {
 			// Do not mark saved or pollute history when writing fails (C12/C28).
@@ -2751,6 +3318,11 @@ func (ss *snipOverlaySession) commitManualSaveAsAsync() {
 	cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
 	hideOverlay := true
 	defaultDir := ""
+	defaultExt := ss.exportFormat
+	if defaultExt != "jpg" && defaultExt != "jpeg" {
+		defaultExt = "png"
+	}
+	qual := ss.exportQuality
 	if ss.host != nil {
 		if ss.host.deps.SaveDir != nil {
 			defaultDir = ss.host.deps.SaveDir()
@@ -2763,7 +3335,7 @@ func (ss *snipOverlaySession) commitManualSaveAsAsync() {
 		ss.win.Hide()
 	}
 	go func() {
-		defaultName := fmt.Sprintf("Capture_%s.png", time.Now().Format("20060102_150405"))
+		defaultName := fmt.Sprintf("Capture_%s.%s", time.Now().Format("20060102_150405"), defaultExt)
 		defaultPath := defaultName
 		if defaultDir != "" {
 			defaultPath = filepath.Join(defaultDir, defaultName)
@@ -2778,9 +3350,9 @@ func (ss *snipOverlaySession) commitManualSaveAsAsync() {
 			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(chosen)), ".")
 			base := strings.TrimSuffix(filepath.Base(chosen), filepath.Ext(chosen))
 			if ext == "" {
-				ext = "png"
+				ext = defaultExt
 			}
-			if _, saveErr := screencap.SaveImage(cropped, dir, base, ext); saveErr == nil {
+			if _, saveErr := screencap.SaveImageWithQuality(cropped, dir, base, ext, qual); saveErr == nil {
 				savedOK = true
 			}
 		}
@@ -2882,6 +3454,7 @@ func (ss *snipOverlaySession) runQuickQR() {
 }
 
 func (ss *snipOverlaySession) closeOverlay() {
+	ss.stopAutoQRScan()
 	var isWarm bool
 	var warmRev *ui.Signal[uint64]
 	var w *desktop.Window
@@ -2989,6 +3562,27 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 		} else if annBox, ok := ss.selectedAnnDIPBox(); ok {
 			scrBox := ui.Rect{X: r.X + annBox.X, Y: r.Y + annBox.Y, W: annBox.W, H: annBox.H}
 			p.StrokeDashed(scrBox, accent, 0, 1.5)
+			if sel.Tool == screencap.ToolMagnify {
+				// Draw dashed sampled source viewport indicator + pan center guide (click inside lens to pan).
+				zoom := sel.MagnifyZoom
+				if zoom < 1.15 {
+					zoom = 2.0
+				}
+				x0, y0, x1, y1 := screencap.AnnotationBounds(*sel)
+				srcCX := (x0+x1)*0.5 + sel.MagnifyOffsetX
+				srcCY := (y0+y1)*0.5 + sel.MagnifyOffsetY
+				srcHW := (x1 - x0) * 0.5 / zoom
+				srcHH := (y1 - y0) * 0.5 / zoom
+				sp0 := ss.imageToDIP(screencap.PointF{X: srcCX - srcHW, Y: srcCY - srcHH})
+				sp1 := ss.imageToDIP(screencap.PointF{X: srcCX + srcHW, Y: srcCY + srcHH})
+				srcScr := ui.Rect{X: r.X + sp0.X, Y: r.Y + sp0.Y, W: max(6, sp1.X-sp0.X), H: max(6, sp1.Y-sp0.Y)}
+				p.StrokeDashed(srcScr, s.RGBA(140, 148, 165, 0.85), 0, 1.0)
+				// Subtle center pan crosshair inside the magnifier frame
+				mcx := scrBox.X + scrBox.W*0.5
+				mcy := scrBox.Y + scrBox.H*0.5
+				p.Line(mcx-7, mcy, mcx+7, mcy, 1.2, s.RGBA(255, 255, 255, 0.85))
+				p.Line(mcx, mcy-7, mcx, mcy+7, 1.2, s.RGBA(255, 255, 255, 0.85))
+			}
 			for _, pt := range [][2]float32{
 				{scrBox.X, scrBox.Y},
 				{scrBox.X + scrBox.W*0.5, scrBox.Y},
@@ -3028,52 +3622,55 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 		ss.drawBrushCursor(p, r)
 	}
 
-	// 5. Top-Left Size, Unit, Element Hierarchy & Status Badge on Target
-	imgR := ss.dipRectToImageRect(target)
-	dimText := screencap.FormatDimension(imgR.Dx(), imgR.Dy(), ss.sizeUnit, ss.dispScale)
-	if ss.cornerRadius > 0 {
-		dimText += fmt.Sprintf(" · R%d", ss.cornerRadius)
-	}
-	if ss.aspectRatio != screencap.RatioFree {
-		dimText += " · " + string(ss.aspectRatio)
-	}
-	if !ss.selLocked {
-		if len(ss.hoverStack) > 0 {
-			el := ss.hoverStack[clampInt(ss.hoverDepth, 0, len(ss.hoverStack)-1)]
-			if el.Title != "" {
-				title := el.Title
+	// 5. Top-Left Size, Unit & Element Hierarchy Badge (shown while hovering or actively dragging selection;
+	// once locked & idle, renderSelectionInfoBar draws the interactive dimmed-area bar outside the capture box).
+	if !ss.selLocked || (ss.gesture != gestureNone && ss.gesture != gesturePolyline) {
+		imgR := ss.dipRectToImageRect(target)
+		dimText := screencap.FormatDimension(imgR.Dx(), imgR.Dy(), ss.sizeUnit, ss.dispScale)
+		if ss.cornerRadius > 0 {
+			dimText += fmt.Sprintf(" · R%d", ss.cornerRadius)
+		}
+		if ss.aspectRatio != screencap.RatioFree {
+			dimText += " · " + string(ss.aspectRatio)
+		}
+		if !ss.selLocked {
+			if len(ss.hoverStack) > 0 {
+				el := ss.hoverStack[clampInt(ss.hoverDepth, 0, len(ss.hoverStack)-1)]
+				if el.Title != "" {
+					title := el.Title
+					if len([]rune(title)) > 24 {
+						title = string([]rune(title)[:24]) + "…"
+					}
+					dimText += " · " + title
+				}
+				if len(ss.hoverStack) > 1 {
+					dimText += fmt.Sprintf(" [%d/%d Tab/滚轮]", ss.hoverDepth+1, len(ss.hoverStack))
+				}
+			} else if ss.hasHoverWin && ss.hoverWin.Title != "" {
+				title := ss.hoverWin.Title
 				if len([]rune(title)) > 24 {
 					title = string([]rune(title)[:24]) + "…"
 				}
 				dimText += " · " + title
 			}
-			if len(ss.hoverStack) > 1 {
-				dimText += fmt.Sprintf(" [%d/%d Tab/滚轮]", ss.hoverDepth+1, len(ss.hoverStack))
-			}
-		} else if ss.hasHoverWin && ss.hoverWin.Title != "" {
-			title := ss.hoverWin.Title
-			if len([]rune(title)) > 24 {
-				title = string([]rune(title)[:24]) + "…"
-			}
-			dimText += " · " + title
 		}
-	}
-	if ss.statusBanner != "" {
-		dimText += " · " + ss.statusBanner
-	}
-	lblLayout := p.ShapeText(dimText, s.Of(s.FontSize(11), s.FontWeight(s.Semibold)), 640)
-	if lblLayout != nil {
-		bw := lblLayout.Width + 14
-		bh := float32(22)
-		bx := max(r.X+4, min(targetScr.X, r.X+r.W-bw-4))
-		by := targetScr.Y - bh - 4
-		if by < r.Y+4 {
-			by = targetScr.Y + 4
+		if ss.statusBanner != "" {
+			dimText += " · " + ss.statusBanner
 		}
-		badgeR := ui.Rect{X: bx, Y: by, W: bw, H: bh}
-		p.Fill(badgeR, s.RGB(18, 20, 28), 0)
-		p.Border(badgeR, accent, 1, 0)
-		p.Text(lblLayout, bx+7, by+4, s.RGB(245, 247, 250))
+		lblLayout := p.ShapeText(dimText, s.Of(s.FontSize(11), s.FontWeight(s.Semibold)), 640)
+		if lblLayout != nil {
+			bw := lblLayout.Width + 14
+			bh := float32(22)
+			bx := max(r.X+4, min(targetScr.X, r.X+r.W-bw-4))
+			by := targetScr.Y - bh - 4
+			if by < r.Y+4 {
+				by = targetScr.Y + 4
+			}
+			badgeR := ui.Rect{X: bx, Y: by, W: bw, H: bh}
+			p.Fill(badgeR, s.RGB(18, 20, 28), 0)
+			p.Border(badgeR, accent, 1, 0)
+			p.Text(lblLayout, bx+7, by+4, s.RGB(245, 247, 250))
+		}
 	}
 
 	// 6. Customizable / Hideable Pixel Magnifier Loupe

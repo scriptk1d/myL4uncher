@@ -12,8 +12,13 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 {
-		if cmd, ok := app.ParseCLICommand(os.Args[1:]); ok && cmd.Action == "help" {
+	if app.IsScreenRecWorkerArgs(os.Args[1:]) {
+		os.Exit(app.RunScreenRecWorker(os.Args[1:]))
+	}
+	relaunching := app.WaitForRelaunchParent(os.Args[1:])
+	filteredArgs := app.StripInternalLaunchArgs(os.Args[1:])
+	if len(filteredArgs) > 0 {
+		if cmd, ok := app.ParseCLICommand(filteredArgs); ok && cmd.Action == "help" {
 			fmt.Println(app.CLIUsageText())
 			return
 		}
@@ -30,7 +35,14 @@ func main() {
 
 	desktop.App.SetName("myL4uncher")
 	_ = desktop.ApplyTransparentCanvasGTKCSS()
-	if !desktop.App.RequestSingleInstanceLock() {
+	locked := desktop.App.RequestSingleInstanceLock()
+	if !locked && relaunching {
+		for i := 0; i < 30 && !locked; i++ {
+			time.Sleep(100 * time.Millisecond)
+			locked = desktop.App.RequestSingleInstanceLock()
+		}
+	}
+	if !locked {
 		return
 	}
 
@@ -45,8 +57,8 @@ func main() {
 	})
 	desktop.App.WhenReady(func() {
 		launcher.Ready()
-		if len(os.Args) > 1 {
-			launcher.HandleStartupArgs(os.Args[1:])
+		if len(filteredArgs) > 0 {
+			launcher.HandleStartupArgs(filteredArgs)
 		}
 	})
 

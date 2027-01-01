@@ -519,9 +519,19 @@ func EncodePNG(img image.Image) ([]byte, error) {
 
 // SaveImage writes img atomically to dir using nameTemplate (supporting {date}, {time}, {w}, {h})
 // and format ("png" or "jpg"). Transparent images saved as JPEG are composited over white.
+// SaveImage atomically writes img to dir using nameTemplate and format ("png" or "jpg").
 func SaveImage(img image.Image, dir, nameTemplate, format string) (string, error) {
+	return SaveImageWithQuality(img, dir, nameTemplate, format, 92)
+}
+
+// SaveImageWithQuality atomically writes img to dir with selectable JPEG compression quality (50..100).
+// PNG exports are always lossless.
+func SaveImageWithQuality(img image.Image, dir, nameTemplate, format string, jpegQuality int) (string, error) {
 	if img == nil {
 		return "", fmt.Errorf("nil image")
+	}
+	if jpegQuality < 50 || jpegQuality > 100 {
+		jpegQuality = 92
 	}
 	if strings.TrimSpace(dir) == "" {
 		home, _ := os.UserHomeDir()
@@ -565,7 +575,7 @@ func SaveImage(img image.Image, dir, nameTemplate, format string) (string, error
 	if ext == "jpg" || ext == "jpeg" {
 		// Opaque formats cannot store alpha; flatten transparent areas onto white cleanly (C16/C23).
 		flat := CompositeAlphaBackground(ToNRGBA(img), AlphaBgWhite)
-		if err := jpeg.Encode(tmp, flat, &jpeg.Options{Quality: 92}); err != nil {
+		if err := jpeg.Encode(tmp, flat, &jpeg.Options{Quality: jpegQuality}); err != nil {
 			cleanupTmp()
 			return "", err
 		}

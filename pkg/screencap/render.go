@@ -490,6 +490,56 @@ func applyBlurRegion(dst *image.NRGBA, a Annotation) {
 	}
 }
 
+func cubicWeight(t float64) float64 {
+	t = math.Abs(t)
+	if t <= 1.0 {
+		return (1.5*t-2.5)*t*t + 1.0
+	}
+	if t < 2.0 {
+		return ((-0.5*t+2.5)*t-4.0)*t + 2.0
+	}
+	return 0
+}
+
+// sampleBicubicNRGBA performs Catmull-Rom bicubic resampling for smooth, anti-aliased magnification.
+func sampleBicubicNRGBA(img *image.NRGBA, fx, fy float64) color.NRGBA {
+	b := img.Bounds()
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	dx := fx - float64(x0)
+	dy := fy - float64(y0)
+
+	var wx, wy [4]float64
+	for i := 0; i < 4; i++ {
+		wx[i] = cubicWeight(float64(i-1) - dx)
+		wy[i] = cubicWeight(float64(i-1) - dy)
+	}
+	var sr, sg, sb, sa, sw float64
+	for j := 0; j < 4; j++ {
+		py := clampInt(y0+j-1, b.Min.Y, b.Max.Y-1)
+		wRow := wy[j]
+		for i := 0; i < 4; i++ {
+			px := clampInt(x0+i-1, b.Min.X, b.Max.X-1)
+			w := wRow * wx[i]
+			off := img.PixOffset(px, py)
+			sr += float64(img.Pix[off+0]) * w
+			sg += float64(img.Pix[off+1]) * w
+			sb += float64(img.Pix[off+2]) * w
+			sa += float64(img.Pix[off+3]) * w
+			sw += w
+		}
+	}
+	if sw == 0 {
+		return img.NRGBAAt(clampInt(x0, b.Min.X, b.Max.X-1), clampInt(y0, b.Min.Y, b.Max.Y-1))
+	}
+	return color.NRGBA{
+		R: uint8(clampInt(int(math.Round(sr/sw)), 0, 255)),
+		G: uint8(clampInt(int(math.Round(sg/sw)), 0, 255)),
+		B: uint8(clampInt(int(math.Round(sb/sw)), 0, 255)),
+		A: uint8(clampInt(int(math.Round(sa/sw)), 0, 255)),
+	}
+}
+
 func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
 	if orig == nil {
 		return
@@ -501,8 +551,11 @@ func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
 		return
 	}
 	zoom := a.MagnifyZoom
-	if zoom < 1.5 {
+	if zoom < 1.15 {
 		zoom = 2.0
+	}
+	if zoom > 10.0 {
+		zoom = 10.0
 	}
 	mx0, my0, mx1, my1 := maskBounds(a)
 	b := dst.Bounds()
@@ -510,16 +563,16 @@ func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
 	maxX := clampInt(int(math.Ceil(mx1)), b.Min.X, b.Max.X-1)
 	minY := clampInt(int(math.Floor(my0)), b.Min.Y, b.Max.Y-1)
 	maxY := clampInt(int(math.Ceil(my1)), b.Min.Y, b.Max.Y-1)
+	srcCX := cx + a.MagnifyOffsetX
+	srcCY := cy + a.MagnifyOffsetY
 	for y := minY; y <= maxY; y++ {
+		sy := srcCY + (float64(y)-cy)/zoom
 		for x := minX; x <= maxX; x++ {
 			if !pointInAnnotationMask(a, x, y) {
 				continue
 			}
-			sx := int(math.Round(cx + (float64(x)-cx)/zoom))
-			sy := int(math.Round(cy + (float64(y)-cy)/zoom))
-			sx = clampInt(sx, orig.Bounds().Min.X, orig.Bounds().Max.X-1)
-			sy = clampInt(sy, orig.Bounds().Min.Y, orig.Bounds().Max.Y-1)
-			dst.SetNRGBA(x, y, orig.NRGBAAt(sx, sy))
+			sx := srcCX + (float64(x)-cx)/zoom
+			dst.SetNRGBA(x, y, sampleBicubicNRGBA(orig, sx, sy))
 		}
 	}
 	// Draw crisp loupe rim.

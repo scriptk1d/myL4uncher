@@ -3,6 +3,8 @@ package app
 import (
 	"fmt"
 	"image/color"
+	"log"
+	"runtime"
 	"sync"
 	"time"
 
@@ -16,6 +18,15 @@ import (
 	"github.com/scriptk1d/nothing/ui"
 )
 
+const recOverlayToolbarH = 36
+
+// safeRecover logs any unexpected Go panic in UI or worker callbacks without crashing the host process.
+func safeRecover(scope string) {
+	if r := recover(); r != nil {
+		log.Printf("myL4uncher recovered panic in %s: %v", scope, r)
+	}
+}
+
 // recOverlayHost manages an optional always-on-top frameless desktop annotation window
 // that lets users draw live arrows, boxes, freehand strokes, highlights, and step badges
 // directly over the desktop during GIF, MP4, or WebM screen recording.
@@ -24,6 +35,8 @@ type recOverlayHost struct {
 
 	mu              sync.Mutex
 	win             *desktop.Window
+	canvasReady     bool
+	canvasEl        ui.Element
 	revSig          *ui.Signal[uint64]
 	toolSig         *ui.Signal[screencap.ToolKind]
 	colorSig        *ui.Signal[color.NRGBA]
@@ -46,16 +59,57 @@ func newRecOverlayHost(layer *pkgrec.LiveAnnotationLayer) *recOverlayHost {
 	}
 }
 
+// Repaint requests a repaint of the live recording overlay window if open.
+func (h *recOverlayHost) Repaint() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	w := h.win
+	ready := h.canvasReady
+	el := h.canvasEl
+	h.mu.Unlock()
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	w.Update(func() {
+		defer safeRecover("recOverlayHost.Repaint")
+		if ready {
+			el.Repaint()
+		}
+		h.revSig.Set(h.revSig.Peek() + 1)
+	})
+}
+
+func (h *recOverlayHost) applyClickThrough(w *desktop.Window, enabled bool) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	defer safeRecover("recOverlayHost.applyClickThrough")
+	if enabled {
+		// Keep the top toolbar clickable while passing clicks on the drawing area through to desktop apps.
+		width := max(480, int(h.lastRect.W))
+		if width < 480 {
+			width = 960
+		}
+		w.SetInputRegion([]desktop.Rectangle{{X: 0, Y: 0, Width: width, Height: recOverlayToolbarH + 4}})
+		return
+	}
+	w.SetInputRegion(nil)
+}
+
 func (h *recOverlayHost) buildView() func() {
 	return func() {
+		defer safeRecover("recOverlayHost.buildView")
 		uikit.ApplyRootSurface(ui.Current(), true)
 		var canvasEl ui.Element
 		ui.Column().
 			Focusable().
 			AutoFocus().
 			OnKey(func(ev ui.KeyEvent) bool {
+				defer safeRecover("recOverlayHost.OnKey")
 				if (ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0) && ev.Key == ui.KeyZ {
-					if h.layer.Undo() {
+					if h.layer != nil && h.layer.Undo() {
 						canvasEl.Repaint()
 						h.revSig.Set(h.revSig.Peek() + 1)
 					}
@@ -67,10 +121,11 @@ func (h *recOverlayHost) buildView() func() {
 				}
 				return false
 			}).
-			Style(uikit.PageFill, s.BorderWidth(2), s.BorderColor(s.Palette.Accent), s.Radius(0)).
+			Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Transparent), s.BorderWidth(2), s.BorderColor(s.Palette.Accent), s.Radius(0)).
 			Children(func() {
 				// Floating solid opaque industrial annotation toolbar
 				ui.Dynamic(func() {
+					defer safeRecover("recOverlayHost.toolbar")
 					_ = i18n.LangSignal.Get()
 					_ = h.revSig.Get()
 					tool := h.toolSig.Get()
@@ -78,7 +133,7 @@ func (h *recOverlayHost) buildView() func() {
 					_ = h.colorSig.Get()
 
 					ui.Row().DragWindow().Style(
-						s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(34), s.Padding(4, 8), s.Gap(4), s.Align(s.Center),
+						s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(recOverlayToolbarH), s.Padding(4, 8), s.Gap(4), s.Align(s.Center),
 						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0),
 					).Children(func() {
 						ui.Text(i18n.T("录屏标注层", "Live Annotate")).Style(s.FontSize(11), s.FontWeight(s.Semibold))
@@ -113,13 +168,15 @@ func (h *recOverlayHost) buildView() func() {
 						}
 						ui.Box().Style(s.Grow(1))
 						uikit.ChipButton(i18n.T("撤销", "Undo"), "", false, func() {
-							if h.layer.Undo() {
+							if h.layer != nil && h.layer.Undo() {
 								canvasEl.Repaint()
 								h.revSig.Set(h.revSig.Peek() + 1)
 							}
 						})
 						uikit.ChipButton(i18n.T("清空", "Clear"), "", false, func() {
-							h.layer.Clear()
+							if h.layer != nil {
+								h.layer.Clear()
+							}
 							canvasEl.Repaint()
 							h.revSig.Set(h.revSig.Peek() + 1)
 						})
@@ -129,19 +186,18 @@ func (h *recOverlayHost) buildView() func() {
 							h.mu.Lock()
 							w := h.win
 							h.mu.Unlock()
-							if w != nil {
-								w.SetIgnoreMouseEvents(next)
-							}
+							h.applyClickThrough(w, next)
 						})
 						uikit.ChipButton("×", "", false, func() { h.Close() })
 					})
 				})
 
-				// Stable transparent live drawing canvas (never blocks desktop below or drops pointer capture)
+				// Stable transparent live drawing canvas rendered with zero-allocation pure vector ui.Painter
 				canvasEl = ui.Box().
 					Label("Live Recording Annotation Surface").
 					OnPointer(func(ev ui.PointerEvent) {
-						if h.lastRect.W <= 0 || h.lastRect.H <= 0 {
+						defer safeRecover("recOverlayHost.OnPointer")
+						if h.layer == nil || h.lastRect.W <= 0 || h.lastRect.H <= 0 {
 							return
 						}
 						tool := h.toolSig.Peek()
@@ -156,11 +212,12 @@ func (h *recOverlayHost) buildView() func() {
 							}
 							if tool == screencap.ToolNumber {
 								h.layer.AddNormalized(screencap.Annotation{
-									Tool:      screencap.ToolNumber,
-									X:         nx,
-									Y:         ny,
-									Color:     screencap.FromNRGBA(col),
-									FontScale: 2,
+									Tool:        screencap.ToolNumber,
+									X:           nx,
+									Y:           ny,
+									Color:       screencap.FromNRGBA(col),
+									StrokeWidth: 22,
+									FontScale:   2,
 								})
 								canvasEl.Repaint()
 								return
@@ -195,7 +252,7 @@ func (h *recOverlayHost) buildView() func() {
 								W:              h.dragCurr.X - h.dragStart.X,
 								H:              h.dragCurr.Y - h.dragStart.Y,
 								Color:          screencap.FromNRGBA(col),
-								StrokeWidth:    4,
+								StrokeWidth:    3.5,
 								ArrowStyle:     screencap.ArrowClassic,
 								ArrowDirection: screencap.ArrowForward,
 								BrushShape:     screencap.BrushRect,
@@ -211,72 +268,93 @@ func (h *recOverlayHost) buildView() func() {
 						}
 					}).
 					Draw(func(p *ui.Painter, r ui.Rect) {
+						defer safeRecover("recOverlayHost.Draw")
 						h.lastRect = r
-						w := max(1, int(r.W))
-						hgt := max(1, int(r.H))
-						base := screencap.NewTransparentWhiteboard(w, hgt)
-						comp := h.layer.CompositeOnto(base)
-						if bmp := ui.NewBitmap(comp); bmp != nil {
-							p.Image(bmp, r, ui.FillBox)
+						var items []screencap.Annotation
+						vis := true
+						if h.layer != nil {
+							items, vis, _ = h.layer.Snapshot()
 						}
-						if h.dragging {
-							x0 := r.X + float32(min(h.dragStart.X, h.dragCurr.X))*r.W
-							x1 := r.X + float32(max(h.dragStart.X, h.dragCurr.X))*r.W
-							y0 := r.Y + float32(min(h.dragStart.Y, h.dragCurr.Y))*r.H
-							y1 := r.Y + float32(max(h.dragStart.Y, h.dragCurr.Y))*r.H
-							if x1-x0 >= 2 && y1-y0 >= 2 {
-								p.Border(ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, s.Palette.Accent, 2, 0)
-							}
-						}
+						uikit.DrawNormalizedAnnotations(
+							p, r, items, vis,
+							h.dragging, h.toolSig.Peek(), h.colorSig.Peek(),
+							h.dragStart, h.dragCurr, h.dragPoints,
+						)
 					}).
-					Style(s.Width(s.Fill), s.Grow(1), s.Radius(0))
+					Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Transparent), s.Radius(0))
+
+				h.mu.Lock()
+				h.canvasEl = canvasEl
+				h.canvasReady = true
+				h.mu.Unlock()
 			})
 	}
 }
 
 // Toggle opens or closes the native always-on-top live recording annotation overlay window.
 func (h *recOverlayHost) Toggle() {
-	h.mu.Lock()
-	existing := h.win
-	h.mu.Unlock()
-	if existing != nil {
-		h.Close()
+	if h == nil {
 		return
 	}
-	win := desktop.NewWindow(desktop.WindowOptions{
-		Title:       "Live Recording Annotations",
-		Width:       960,
-		Height:      580,
-		Frameless:   true,
-		Transparent: true,
-		AlwaysOnTop: true,
-		SkipTaskbar: true,
-		Content:     ui.View(h.buildView()),
-	})
-	if win == nil {
-		return
-	}
-	win.SetVisibleOnAllWorkspaces(true)
-	win.OnClosed(func() {
+	desktop.RunOnMain(func() {
+		defer safeRecover("recOverlayHost.Toggle")
 		h.mu.Lock()
-		h.win = nil
+		existing := h.win
 		h.mu.Unlock()
+		if existing != nil && !existing.IsDestroyed() {
+			h.Close()
+			return
+		}
+		h.clickThroughSig.Set(false)
+		win := desktop.NewWindow(desktop.WindowOptions{
+			Title:         "Live Recording Annotations",
+			Width:         960,
+			Height:        580,
+			Frameless:     true,
+			Transparent:   true,
+			DisableShadow: true,
+			AlwaysOnTop:   true,
+			SkipTaskbar:   true,
+			Hidden:        true,
+			Content:       ui.View(h.buildView()),
+		})
+		if win == nil {
+			return
+		}
+		if runtime.GOOS != "linux" {
+			win.SetVisibleOnAllWorkspaces(true)
+		}
+		win.OnClosed(func() {
+			h.mu.Lock()
+			if h.win == win {
+				h.win = nil
+				h.canvasReady = false
+			}
+			h.mu.Unlock()
+		})
+		h.mu.Lock()
+		h.win = win
+		h.mu.Unlock()
+		win.Show()
 	})
-	h.mu.Lock()
-	h.win = win
-	h.mu.Unlock()
-	win.Show()
 }
 
 // Close closes the live recording overlay window if open.
 func (h *recOverlayHost) Close() {
-	h.mu.Lock()
-	w := h.win
-	h.win = nil
-	h.mu.Unlock()
-	if w != nil {
-		w.Close()
+	if h == nil {
+		return
 	}
+	desktop.RunOnMain(func() {
+		defer safeRecover("recOverlayHost.Close")
+		h.mu.Lock()
+		w := h.win
+		h.win = nil
+		h.canvasReady = false
+		h.mu.Unlock()
+		if w != nil && !w.IsDestroyed() {
+			w.Close()
+		}
+	})
 }
 
 // recHudHost renders a compact always-on-top floating recording HUD bar while recording is active,
@@ -299,35 +377,45 @@ func newRecHudHost(rec *pkgrec.Recorder, overlay *recOverlayHost) *recHudHost {
 }
 
 func (h *recHudHost) Sync(snap pkgrec.StatusSnapshot) {
-	h.snapSig.Set(snap)
-	if snap.State == pkgrec.StateIdle {
-		h.Close()
+	if h == nil {
 		return
 	}
-	h.ensureOpen()
+	desktop.RunOnMain(func() {
+		defer safeRecover("recHudHost.Sync")
+		h.snapSig.Set(snap)
+		if snap.State == pkgrec.StateIdle {
+			h.closeLockedMain()
+			return
+		}
+		h.ensureOpenMain()
+	})
 }
 
-func (h *recHudHost) ensureOpen() {
+func (h *recHudHost) ensureOpenMain() {
 	h.mu.Lock()
-	if h.win != nil {
+	if h.win != nil && !h.win.IsDestroyed() {
 		h.mu.Unlock()
 		return
 	}
 	h.mu.Unlock()
 
 	win := desktop.NewWindow(desktop.WindowOptions{
-		Title:       "myL4uncher Recording HUD",
-		Width:       470,
-		Height:      42,
-		Frameless:   true,
-		AlwaysOnTop: true,
-		SkipTaskbar: true,
-		Content:     ui.View(h.buildView()),
+		Title:         "myL4uncher Recording HUD",
+		Width:         470,
+		Height:        42,
+		Frameless:     true,
+		DisableShadow: true,
+		AlwaysOnTop:   true,
+		SkipTaskbar:   true,
+		Hidden:        true,
+		Content:       ui.View(h.buildView()),
 	})
 	if win == nil {
 		return
 	}
-	win.SetVisibleOnAllWorkspaces(true)
+	if runtime.GOOS != "linux" {
+		win.SetVisibleOnAllWorkspaces(true)
+	}
 	if disp := desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint()); disp.Bounds.Width > 0 {
 		x := disp.Bounds.X + max(0, (disp.Bounds.Width-470)/2)
 		y := disp.Bounds.Y + 14
@@ -335,7 +423,9 @@ func (h *recHudHost) ensureOpen() {
 	}
 	win.OnClosed(func() {
 		h.mu.Lock()
-		h.win = nil
+		if h.win == win {
+			h.win = nil
+		}
 		h.mu.Unlock()
 	})
 	h.mu.Lock()
@@ -344,20 +434,32 @@ func (h *recHudHost) ensureOpen() {
 	win.ShowInactive()
 }
 
-func (h *recHudHost) Close() {
+func (h *recHudHost) closeLockedMain() {
 	h.mu.Lock()
 	w := h.win
 	h.win = nil
 	h.mu.Unlock()
-	if w != nil {
+	if w != nil && !w.IsDestroyed() {
 		w.Close()
 	}
 }
 
+func (h *recHudHost) Close() {
+	if h == nil {
+		return
+	}
+	desktop.RunOnMain(func() {
+		defer safeRecover("recHudHost.Close")
+		h.closeLockedMain()
+	})
+}
+
 func (h *recHudHost) buildView() func() {
 	return func() {
+		defer safeRecover("recHudHost.buildView")
 		uikit.ApplyRootSurface(ui.Current(), false)
 		ui.Dynamic(func() {
+			defer safeRecover("recHudHost.dynamic")
 			_ = i18n.LangSignal.Get()
 			snap := h.snapSig.Get()
 			isFinalizing := snap.State == pkgrec.StateFinalizing
@@ -373,6 +475,9 @@ func (h *recHudHost) buildView() func() {
 				case pkgrec.StateCountdown:
 					label = fmt.Sprintf("%s %ds", i18n.T("倒计时", "In"), snap.CountdownLeft)
 					tone = components.ToneWarning
+				case pkgrec.StatePicking:
+					label = i18n.T("请选择录制窗口/屏幕…", "Select source in dialog…")
+					tone = components.ToneAccent
 				case pkgrec.StatePaused:
 					label = fmt.Sprintf("❚❚ %s", formatHudDuration(snap.Elapsed))
 					tone = components.ToneWarning
@@ -387,17 +492,39 @@ func (h *recHudHost) buildView() func() {
 				ui.Box().Style(s.Grow(1))
 				if snap.CanPauseResume && !isFinalizing {
 					if snap.State == pkgrec.StatePaused {
-						uikit.ChipButton(i18n.T("继续", "Resume"), "", false, func() { h.rec.Resume() })
+						uikit.ChipButton(i18n.T("继续", "Resume"), "", false, func() {
+							if h.rec != nil {
+								h.rec.Resume()
+							}
+						})
 					} else if snap.State == pkgrec.StateRecording {
-						uikit.ChipButton(i18n.T("暂停", "Pause"), "", false, func() { h.rec.Pause() })
+						uikit.ChipButton(i18n.T("暂停", "Pause"), "", false, func() {
+							if h.rec != nil {
+								h.rec.Pause()
+							}
+						})
 					}
 				}
 				if h.overlay != nil {
 					uikit.ChipButton(i18n.T("标注", "Draw"), "", false, func() { h.overlay.Toggle() })
 				}
 				if !isFinalizing {
-					uikit.PrimaryButtonSM(i18n.T("停止", "Stop"), func() { go h.rec.Stop() })
-					uikit.DangerButtonSM(i18n.T("取消", "Cancel"), func() { go h.rec.Cancel() })
+					uikit.PrimaryButtonSM(i18n.T("停止", "Stop"), func() {
+						if h.rec != nil {
+							go func() {
+								defer safeRecover("recHudHost.Stop")
+								h.rec.Stop()
+							}()
+						}
+					})
+					uikit.DangerButtonSM(i18n.T("取消", "Cancel"), func() {
+						if h.rec != nil {
+							go func() {
+								defer safeRecover("recHudHost.Cancel")
+								h.rec.Cancel()
+							}()
+						}
+					})
 				}
 			})
 		})

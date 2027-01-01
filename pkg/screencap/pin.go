@@ -177,12 +177,64 @@ func (p *PinItem) ExportImage(includeAlphaBg bool) *image.NRGBA {
 	return base
 }
 
-// DisplayImage computes the display-ready image (including display-only AlphaBgMode and Thumbnail/Zoom scaling).
-func (p *PinItem) DisplayImage() *image.NRGBA {
+// DisplayUnscaledImage computes the transformed display image (including display-only AlphaBgMode)
+// without CPU bilinear scaling, allowing the GPU compositor to scale the cached texture smoothly at 120 FPS.
+func (p *PinItem) DisplayUnscaledImage() *image.NRGBA {
 	base := p.ExportImage(false)
 	if p.AlphaBgMode != "" && p.AlphaBgMode != AlphaBgTransparent {
 		base = CompositeAlphaBackground(base, p.AlphaBgMode)
 	}
+	return base
+}
+
+// RenderCacheKey returns a lightweight signature of all pixel-affecting properties on p
+// so UI hosts skip pixel regeneration and GPU bitmap uploads when only zoom, opacity, or position changes.
+func (p *PinItem) RenderCacheKey() string {
+	if p == nil {
+		return ""
+	}
+	annCount := 0
+	if p.Doc != nil {
+		annCount = len(p.Doc.Annotations)
+	}
+	return fmt.Sprintf("%s|%s|%d|%d|%v|%v|%v|%v|%s|%d|%d,%d,%d,%d|%s",
+		p.Kind, p.CropRect.String(), p.RotationSteps, p.FrameIdx,
+		p.FlipH, p.FlipV, p.Grayscale, p.Inverted,
+		p.AlphaBgMode, annCount,
+		p.ColorCard.R, p.ColorCard.G, p.ColorCard.B, p.ColorCard.A, p.ColorFormat,
+	)
+}
+
+// HasTransparency reports whether img contains any non-opaque pixel (e.g. drop shadow, rounded corners, or transparent PNG).
+func HasTransparency(img *image.NRGBA) bool {
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	// Fast check on corners first (catches rounded corners and drop-shadow margins in O(1)).
+	corners := [][2]int{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}}
+	for _, c := range corners {
+		if img.NRGBAAt(b.Min.X+c[0], b.Min.Y+c[1]).A < 255 {
+			return true
+		}
+	}
+	// Strided scan across the rest of the image.
+	step := max(1, (w*h)/4096)
+	for i := 3; i < len(img.Pix); i += 4 * step {
+		if img.Pix[i] < 255 {
+			return true
+		}
+	}
+	return false
+}
+
+// DisplayImage computes the display-ready image (including display-only AlphaBgMode and Thumbnail/Zoom scaling).
+func (p *PinItem) DisplayImage() *image.NRGBA {
+	base := p.DisplayUnscaledImage()
 	if p.ThumbnailMode {
 		tw := p.ThumbnailW
 		th := p.ThumbnailH
@@ -377,7 +429,7 @@ func (m *PinManager) AddImagePin(title string, img *image.NRGBA) *PinItem {
 		AllWorkspaces: true,
 		Opacity:       1.0,
 		ZoomPct:       100,
-		AlphaBgMode:   AlphaBgCheckerboard,
+		AlphaBgMode:   AlphaBgTransparent,
 		Visible:       true,
 		CreatedAt:     time.Now(),
 	}
@@ -653,7 +705,7 @@ func (m *PinManager) AddImagePinAt(title string, img *image.NRGBA, screenX, scre
 		AllWorkspaces: true,
 		Opacity:       1.0,
 		ZoomPct:       100,
-		AlphaBgMode:   AlphaBgCheckerboard,
+		AlphaBgMode:   AlphaBgTransparent,
 		Visible:       true,
 		ScreenX:       screenX,
 		ScreenY:       screenY,
@@ -965,7 +1017,7 @@ func (m *PinManager) AddGIFPin(title string, data []byte) (*PinItem, error) {
 		AllWorkspaces: true,
 		Opacity:       1.0,
 		ZoomPct:       100,
-		AlphaBgMode:   AlphaBgCheckerboard,
+		AlphaBgMode:   AlphaBgTransparent,
 		Visible:       true,
 		CreatedAt:     time.Now(),
 	}

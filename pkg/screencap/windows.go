@@ -87,15 +87,20 @@ func HitTestWindow(windows []DetectedWindow, x, y int, displayW, displayH int) (
 // --- Pure-Go Parsers for Linux Wayland / X11 Compositors (Unit-Testable on All OSes) ---
 
 var (
-	reKWinGeom = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+([0-9]+(?:\.\d+)?)\s*x\s*([0-9]+(?:\.\d+)?)`)
-	reXWinLine = regexp.MustCompile(`^\s*(0x[0-9a-fA-F]+)\s+(?:"([^"]*)"|\(has no name\)).*?:\s+\([^\)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)`)
+	reKWinGeom      = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+([0-9]+(?:\.\d+)?)\s*x\s*([0-9]+(?:\.\d+)?)`)
+	reKWinGeom4     = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*([0-9]+(?:\.\d+)?)\s*,\s*([0-9]+(?:\.\d+)?)`)
+	reKWinPair      = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*[,xX]\s*(-?\d+(?:\.\d+)?)`)
+	reXWinLine      = regexp.MustCompile(`^\s*(0x[0-9a-fA-F]+)\s+(?:"([^"]*)"|\(has no name\)).*?:\s+\([^\)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)`)
 )
 
 // ParseKWinSupportInfo parses visible normal windows from `org.kde.KWin.supportInformation` output
 // across KDE Plasma 5 and KDE Plasma 6 Wayland/X11, returning frontmost-first order.
 func ParseKWinSupportInfo(dump string) []DetectedWindow {
-	// KWin supportInformation lists windows under "=== Windows ===" / "Client" blocks in stacking order (bottom-to-top).
+	// KWin supportInformation lists windows under "Windows" / "=== Windows ===" / "Client" blocks in stacking order (bottom-to-top).
 	idx := strings.Index(dump, "\nWindows\n")
+	if idx < 0 {
+		idx = strings.Index(dump, "=== Windows ===")
+	}
 	if idx < 0 {
 		idx = strings.Index(dump, "Screens\n")
 	}
@@ -106,6 +111,7 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 
 	type kwinBlock struct {
 		caption     string
+		resClass    string
 		x, y, w, h  int
 		hasPos      bool
 		hasSize     bool
@@ -115,6 +121,7 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 		deleted     bool
 		desktopWin  bool
 		dockWin     bool
+		popupWin    bool
 		pid         int
 		inWinRecord bool
 	}
@@ -125,8 +132,11 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 		if !cur.inWinRecord {
 			return
 		}
-		if !cur.minimized && !cur.hidden && !cur.deleted && !cur.desktopWin && !cur.dockWin &&
+		if !cur.minimized && !cur.hidden && !cur.deleted && !cur.desktopWin && !cur.dockWin && !cur.popupWin &&
 			((cur.hasPos && cur.hasSize) || cur.hasGeom) && cur.w >= 24 && cur.h >= 24 {
+			if cur.caption == "" {
+				cur.caption = cur.resClass
+			}
 			blocks = append(blocks, cur)
 		}
 		cur = kwinBlock{}
@@ -137,6 +147,9 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 		if err != nil {
 			return 0, false
 		}
+		if f < 0 {
+			return int(f - 0.5), true
+		}
 		return int(f + 0.5), true
 	}
 
@@ -146,9 +159,15 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 			continue
 		}
 		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "window ") || strings.HasPrefix(lower, "client ") || strings.HasPrefix(lower, "x11window ") || strings.HasPrefix(lower, "xdgtoplevelwindow ") {
+		if strings.HasPrefix(lower, "window ") || strings.HasPrefix(lower, "client ") ||
+			strings.HasPrefix(lower, "x11window") || strings.HasPrefix(lower, "xdgtoplevelwindow") ||
+			strings.HasPrefix(lower, "waylandwindow") || strings.HasPrefix(lower, "internalwindow") ||
+			strings.HasPrefix(lower, "kwin::") {
 			flush()
 			cur.inWinRecord = true
+			if strings.Contains(lower, "popup") || strings.Contains(lower, "layer") {
+				cur.popupWin = true
+			}
 			continue
 		}
 		colon := strings.IndexByte(line, ':')
@@ -163,7 +182,7 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 				flush()
 			}
 			cur.inWinRecord = true
-			cur.caption = val
+			cur.caption = strings.Trim(val, `"'`)
 			continue
 		}
 		if !cur.inWinRecord {
@@ -171,26 +190,34 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 		}
 
 		switch key {
+		case "resourceclass", "resource class", "desktopfilename", "desktop file name":
+			if cur.resClass == "" {
+				cur.resClass = strings.Trim(val, `"'`)
+			}
 		case "position", "pos":
-			parts := strings.Split(val, ",")
-			if len(parts) == 2 {
-				x, ok1 := parseFloatInt(parts[0])
-				y, ok2 := parseFloatInt(parts[1])
+			if m := reKWinPair.FindStringSubmatch(val); len(m) == 3 {
+				x, ok1 := parseFloatInt(m[1])
+				y, ok2 := parseFloatInt(m[2])
 				if ok1 && ok2 {
 					cur.x, cur.y, cur.hasPos = x, y, true
 				}
 			}
 		case "size":
-			parts := strings.Split(strings.ToLower(val), "x")
-			if len(parts) == 2 {
-				w, ok1 := parseFloatInt(parts[0])
-				h, ok2 := parseFloatInt(parts[1])
+			if m := reKWinPair.FindStringSubmatch(val); len(m) == 3 {
+				w, ok1 := parseFloatInt(m[1])
+				h, ok2 := parseFloatInt(m[2])
 				if ok1 && ok2 {
 					cur.w, cur.h, cur.hasSize = w, h, true
 				}
 			}
-		case "geometry", "framegeometry", "buffergeometry":
+		case "geometry", "framegeometry", "frame geometry", "buffergeometry", "clientgeometry":
 			if m := reKWinGeom.FindStringSubmatch(val); len(m) == 5 {
+				x, _ := parseFloatInt(m[1])
+				y, _ := parseFloatInt(m[2])
+				w, _ := parseFloatInt(m[3])
+				h, _ := parseFloatInt(m[4])
+				cur.x, cur.y, cur.w, cur.h, cur.hasGeom = x, y, w, h, true
+			} else if m := reKWinGeom4.FindStringSubmatch(val); len(m) == 5 {
 				x, _ := parseFloatInt(m[1])
 				y, _ := parseFloatInt(m[2])
 				w, _ := parseFloatInt(m[3])
@@ -199,14 +226,24 @@ func ParseKWinSupportInfo(dump string) []DetectedWindow {
 			}
 		case "minimized":
 			cur.minimized = strings.EqualFold(val, "true") || val == "1"
-		case "hidden", "is hidden":
-			cur.hidden = strings.EqualFold(val, "true") || val == "1"
+		case "hidden", "is hidden", "hiddenbyshowdesktop":
+			if strings.EqualFold(val, "true") || val == "1" {
+				cur.hidden = true
+			}
 		case "deleted", "zombie":
 			cur.deleted = strings.EqualFold(val, "true") || val == "1"
 		case "desktopwindow", "is desktop":
 			cur.desktopWin = strings.EqualFold(val, "true") || val == "1"
-		case "dock", "is dock":
+		case "dock", "is dock", "panel":
 			cur.dockWin = strings.EqualFold(val, "true") || val == "1"
+		case "windowtype", "window type":
+			lv := strings.ToLower(val)
+			if strings.Contains(lv, "desktop") {
+				cur.desktopWin = true
+			}
+			if strings.Contains(lv, "dock") || strings.Contains(lv, "panel") {
+				cur.dockWin = true
+			}
 		case "pid":
 			if p, err := strconv.Atoi(val); err == nil {
 				cur.pid = p

@@ -44,6 +44,7 @@ type RecordState string
 const (
 	StateIdle       RecordState = "idle"
 	StateCountdown  RecordState = "countdown"
+	StatePicking    RecordState = "picking"
 	StateRecording  RecordState = "recording"
 	StatePaused     RecordState = "paused"
 	StateFinalizing RecordState = "finalizing"
@@ -65,6 +66,8 @@ type RecordOptions struct {
 	RecordAudio   bool
 	OutputDir     string
 	NameTemplate  string
+	// BackendPreference optionally forces "portal-pipewire", "ffmpeg-pipe", or "builtin-gif" (empty = auto).
+	BackendPreference string
 	// FrameSource overrides frame acquisition for built-in GIF and ffmpeg-pipe recording (defaults to screencap.Capture).
 	FrameSource func(ctx context.Context, opts screencap.CaptureOptions) (*image.NRGBA, error)
 	// HasLiveAnnotations optionally reports whether live annotations are active so video encoders
@@ -126,6 +129,11 @@ func detectVideoBackend(format OutputFormat) (string, string) {
 	switch runtime.GOOS {
 	case "linux":
 		if isWaylandEnv() {
+			// On KDE/GNOME/Cosmic Wayland, prioritize native XDG Desktop Portal ScreenCast + PipeWire
+			// so the compositor presents its native Window/Monitor picker and streams GPU frames smoothly.
+			if hasGStreamerPipeWire() {
+				return "portal-pipewire", "Native Wayland XDG Portal + PipeWire (system window/screen picker)"
+			}
 			// wl-screenrec and wf-recorder require wlroots wlr-screencopy; never pick them on KDE/GNOME.
 			if isWlrootsWayland() {
 				if _, ok := lookupBin("wl-screenrec"); ok {
@@ -135,18 +143,13 @@ func detectVideoBackend(format OutputFormat) (string, string) {
 					return "wf-recorder", "Wayland wlroots screen recorder"
 				}
 			}
-			// On KDE/GNOME/Cosmic Wayland, prefer XDG Portal PipeWire when GStreamer pipewiresrc is ready,
-			// or frame-piped ffmpeg using native Wayland capture (spectacle/gnome-shell-dbus/grim).
 			if _, ok := lookupBin("ffmpeg"); ok && hasFastNonInteractiveCapture() {
 				return "ffmpeg-pipe", "Wayland frame-composited FFmpeg encoder"
-			}
-			if hasGStreamerPipeWire() {
-				return "portal-pipewire", "Wayland XDG Portal PipeWire recorder"
 			}
 			if _, ok := lookupBin("ffmpeg"); ok {
 				return "ffmpeg-pipe", "Wayland FFmpeg frame-pipe encoder"
 			}
-			return "", "Install ffmpeg (recommended) or gstreamer pipewiresrc for Wayland video recording"
+			return "", "Install gstreamer + gst-plugin-pipewire (recommended) or ffmpeg for Wayland video recording"
 		}
 		if _, ok := lookupBin("ffmpeg"); ok {
 			return "ffmpeg", "Cross-platform X11 video encoder"
@@ -173,6 +176,61 @@ func detectVideoBackend(format OutputFormat) (string, string) {
 		}
 		return "", "No external video encoder found"
 	}
+}
+
+func chooseRecordingBackend(opts RecordOptions, hasPortal, hasFFmpeg bool, detectedBackend, detectedDetail string) (string, string) {
+	liveAnn := opts.HasLiveAnnotations != nil && opts.HasLiveAnnotations()
+
+	// Custom frame source (e.g. unit tests or synthetic capture) always uses frame-piped backends.
+	if opts.FrameSource != nil {
+		if opts.Format == FormatGIF {
+			return "builtin-gif", ""
+		}
+		if hasFFmpeg {
+			return "ffmpeg-pipe", ""
+		}
+		return detectedBackend, detectedDetail
+	}
+
+	// Explicit user engine override.
+	switch strings.ToLower(strings.TrimSpace(opts.BackendPreference)) {
+	case "portal-pipewire":
+		if hasPortal && (opts.Format != FormatGIF || hasFFmpeg) {
+			return "portal-pipewire", ""
+		}
+	case "ffmpeg-pipe":
+		if hasFFmpeg && opts.Format != FormatGIF {
+			return "ffmpeg-pipe", ""
+		}
+	case "builtin-gif":
+		if opts.Format == FormatGIF {
+			return "builtin-gif", ""
+		}
+	}
+
+	// Live annotations need per-frame software compositing.
+	if liveAnn {
+		if opts.Format == FormatGIF {
+			return "builtin-gif", ""
+		}
+		if hasFFmpeg {
+			return "ffmpeg-pipe", ""
+		}
+	}
+
+	if opts.Format == FormatGIF {
+		// On Wayland, Window recording uses native Portal ScreenCast + PipeWire so the system window picker pops up!
+		if opts.Mode == screencap.ModeActiveWindow && hasPortal && hasFFmpeg {
+			return "portal-pipewire", ""
+		}
+		return "builtin-gif", ""
+	}
+
+	// Custom region crop routes through ffmpeg-pipe when Portal PipeWire would otherwise capture a whole screen/window.
+	if opts.Mode == screencap.ModeRegion && detectedBackend == "portal-pipewire" && hasFFmpeg {
+		return "ffmpeg-pipe", ""
+	}
+	return detectedBackend, detectedDetail
 }
 
 // Recorder coordinates screen recording lifecycle, countdown, pause/resume, stop, and cancellation.
@@ -303,26 +361,15 @@ func (r *Recorder) Start(opts RecordOptions) error {
 		opts.DelaySec = 30
 	}
 
-	var backend string
-	if opts.Format == FormatGIF {
-		backend = "builtin-gif"
-	} else {
-		var detail string
-		backend, detail = detectVideoBackend(opts.Format)
-		// Route through frame-composited ffmpeg-pipe when a custom FrameSource is provided
-		// or live annotations are active and ffmpeg is available.
-		if _, hasFFmpeg := lookupBin("ffmpeg"); hasFFmpeg {
-			if opts.FrameSource != nil || (opts.HasLiveAnnotations != nil && opts.HasLiveAnnotations()) {
-				backend = "ffmpeg-pipe"
-			}
-		}
-		if backend == "" {
-			r.lastErr = detail
-			snap := r.snapshotLocked()
-			r.mu.Unlock()
-			r.emitState(snap)
-			return errors.New(detail)
-		}
+	detectedBackend, detectedDetail := detectVideoBackend(opts.Format)
+	_, hasFFmpeg := lookupBin("ffmpeg")
+	backend, detail := chooseRecordingBackend(opts, hasGStreamerPipeWire(), hasFFmpeg, detectedBackend, detectedDetail)
+	if backend == "" {
+		r.lastErr = detail
+		snap := r.snapshotLocked()
+		r.mu.Unlock()
+		r.emitState(snap)
+		return errors.New(detail)
 	}
 
 	outPath, err := buildOutputPath(opts.OutputDir, opts.NameTemplate, opts.Format)
@@ -348,9 +395,12 @@ func (r *Recorder) Start(opts RecordOptions) error {
 	r.cancelFn = cancel
 	r.stopCh = make(chan struct{})
 	r.doneCh = make(chan struct{})
-	if opts.DelaySec > 0 {
+	switch {
+	case opts.DelaySec > 0:
 		r.state = StateCountdown
-	} else {
+	case backend == "portal-pipewire":
+		r.state = StatePicking
+	default:
 		r.state = StateRecording
 		r.startedAt = time.Now()
 	}
@@ -453,6 +503,10 @@ func (r *Recorder) Cancel() {
 
 func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, outPath string) {
 	defer func() {
+		var panicErr error
+		if rec := recover(); rec != nil {
+			panicErr = fmt.Errorf("screen recording recovered from internal panic: %v", rec)
+		}
 		r.mu.Lock()
 		done := r.doneCh
 		r.state = StateIdle
@@ -460,12 +514,19 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 		r.cancelFn = nil
 		r.stopCh = nil
 		r.doneCh = nil
+		if panicErr != nil {
+			r.lastErr = panicErr.Error()
+		}
+		onFin := r.onFinished
 		snap := r.snapshotLocked()
 		r.mu.Unlock()
 		if done != nil {
 			close(done)
 		}
 		r.emitState(snap)
+		if panicErr != nil && onFin != nil {
+			onFin(RecordingEntry{}, panicErr)
+		}
 	}()
 
 	// Countdown phase.
@@ -867,77 +928,43 @@ loop:
 }
 
 func (r *Recorder) recordPortalPipeWire(ctx context.Context, stopCh <-chan struct{}, opts RecordOptions, outPath string) (int, int, error) {
-	pyBin, ok := lookupBin("python3")
-	if !ok {
-		return 0, 0, errors.New("python3 is required for XDG Portal PipeWire ScreenCast")
+	w, h, err := r.recordPortalPipeWireNative(ctx, stopCh, opts, outPath)
+	if err == nil {
+		return w, h, nil
 	}
-	cursorArg := "0"
-	if opts.IncludeCursor {
-		cursorArg = "1"
-	}
-	cmd := exec.CommandContext(ctx, pyBin, "-c", portalPipeWirePyScript, outPath, string(opts.Format), fmt.Sprintf("%d", opts.FPS), cursorArg)
-	stderrBuf := newTailBuffer(4096)
-	cmd.Stderr = stderrBuf
-	stdin, _ := cmd.StdinPipe()
-	if err := cmd.Start(); err != nil {
+	// Never silently record when the user explicitly cancelled the system window/screen picker dialog.
+	if errors.Is(err, ErrPortalCancelled) || ctx.Err() != nil {
+		_ = os.Remove(outPath)
 		return 0, 0, err
 	}
-
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case err := <-waitCh:
-			if vErr := validateRecordedOutput(outPath, err, stderrBuf.LastSummary()); vErr != nil {
-				if _, hasFFmpeg := lookupBin("ffmpeg"); hasFFmpeg && ctx.Err() == nil {
-					r.mu.Lock()
-					r.backend = "ffmpeg-pipe"
-					r.canPause = true
-					r.mu.Unlock()
-					return r.recordFFmpegPipe(ctx, stopCh, opts, outPath)
-				}
-				return 0, 0, vErr
-			}
-			return opts.DisplayBounds.Dx(), opts.DisplayBounds.Dy(), nil
-		case <-ctx.Done():
-			if stdin != nil {
-				_ = stdin.Close()
-			}
-			_ = cmd.Process.Kill()
-			<-waitCh
-			return 0, 0, ctx.Err()
-		case <-stopCh:
-			r.mu.Lock()
-			r.state = StateFinalizing
-			snap := r.snapshotLocked()
-			r.mu.Unlock()
-			r.emitState(snap)
-			if stdin != nil {
-				_ = stdin.Close()
-			}
-			_ = cmd.Process.Signal(os.Interrupt)
-			var waitErr error
-			select {
-			case waitErr = <-waitCh:
-			case <-time.After(8 * time.Second):
-				_ = cmd.Process.Kill()
-				waitErr = <-waitCh
-			}
-			if vErr := validateRecordedOutput(outPath, waitErr, stderrBuf.LastSummary()); vErr != nil {
-				return 0, 0, vErr
-			}
-			return opts.DisplayBounds.Dx(), opts.DisplayBounds.Dy(), nil
-		case <-ticker.C:
-			r.mu.Lock()
-			r.frameCount += max(1, opts.FPS/2)
-			snap := r.snapshotLocked()
-			r.mu.Unlock()
-			r.emitState(snap)
-		}
+	// If the user explicitly locked portal-pipewire, surface the exact diagnostic error.
+	if strings.EqualFold(strings.TrimSpace(opts.BackendPreference), "portal-pipewire") {
+		return 0, 0, err
 	}
+	// Fallback to frame-composited ffmpeg-pipe or built-in GIF on technical portal/PipeWire failure.
+	if opts.Format == FormatGIF {
+		r.mu.Lock()
+		r.backend = "builtin-gif"
+		r.canPause = true
+		r.state = StateRecording
+		r.startedAt = time.Now()
+		snap := r.snapshotLocked()
+		r.mu.Unlock()
+		r.emitState(snap)
+		return r.recordGIF(ctx, stopCh, opts, outPath)
+	}
+	if _, hasFFmpeg := lookupBin("ffmpeg"); hasFFmpeg {
+		r.mu.Lock()
+		r.backend = "ffmpeg-pipe"
+		r.canPause = true
+		r.state = StateRecording
+		r.startedAt = time.Now()
+		snap := r.snapshotLocked()
+		r.mu.Unlock()
+		r.emitState(snap)
+		return r.recordFFmpegPipe(ctx, stopCh, opts, outPath)
+	}
+	return 0, 0, err
 }
 
 func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct{}, opts RecordOptions, backend, outPath string) (int, int, error) {

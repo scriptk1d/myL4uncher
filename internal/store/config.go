@@ -79,6 +79,8 @@ type ScreenshotConfig struct {
 	DefaultThumbW     int                      `json:"default_thumb_w"`
 	DefaultThumbH     int                      `json:"default_thumb_h"`
 	PinAllWorkspaces  bool                     `json:"pin_all_workspaces"`
+	ExportQuality     int                      `json:"export_quality"` // 50..100 for JPEG; 100 = lossless PNG
+	TextFontFamily    string                   `json:"text_font_family,omitempty"`
 	Magnifier         MagnifierConfig          `json:"magnifier"`
 	Palette           *screencap.PaletteConfig `json:"palette,omitempty"`
 	ExternalApps      []ExternalAppTarget      `json:"external_apps,omitempty"`
@@ -105,6 +107,8 @@ func DefaultScreenshotConfig() ScreenshotConfig {
 		DefaultThumbW:     160,
 		DefaultThumbH:     100,
 		PinAllWorkspaces:  true,
+		ExportQuality:     100,
+		TextFontFamily:    "Auto",
 		Magnifier:         DefaultMagnifierConfig(),
 		Palette:           &pal,
 	}

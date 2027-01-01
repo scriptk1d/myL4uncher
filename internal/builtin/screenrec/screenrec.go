@@ -36,6 +36,91 @@ type RecordingHUDHost interface {
 	Close()
 }
 
+// Controller abstracts screen recording, live annotations, and floating overlay/HUD windows so production
+// runs can isolate them in a supervised child process while tests can use an in-process controller.
+type Controller interface {
+	Start(opts screenrec.RecordOptions) error
+	Pause() bool
+	Resume() bool
+	Stop()
+	Cancel()
+	Snapshot() screenrec.StatusSnapshot
+	SetCallbacks(onState func(screenrec.StatusSnapshot), onFinished func(screenrec.RecordingEntry, error))
+	ToggleOverlay()
+	CloseOverlay()
+	AddAnnotation(ann screencap.Annotation) screencap.Annotation
+	UndoAnnotation() bool
+	RedoAnnotation() bool
+	ClearAnnotations()
+	SetAnnotationsVisible(v bool)
+	AnnotationsSnapshot() ([]screencap.Annotation, bool, bool)
+	SetAnnotationsOnChange(fn func())
+	Shutdown()
+}
+
+type localController struct {
+	prov *Provider
+}
+
+func (l *localController) Start(opts screenrec.RecordOptions) error {
+	return l.prov.recorder.Start(opts)
+}
+func (l *localController) Pause() bool                        { return l.prov.recorder.Pause() }
+func (l *localController) Resume() bool                       { return l.prov.recorder.Resume() }
+func (l *localController) Stop()                              { l.prov.recorder.Stop() }
+func (l *localController) Cancel()                            { l.prov.recorder.Cancel() }
+func (l *localController) Snapshot() screenrec.StatusSnapshot { return l.prov.recorder.Snapshot() }
+func (l *localController) SetCallbacks(onState func(screenrec.StatusSnapshot), onFinished func(screenrec.RecordingEntry, error)) {
+	l.prov.recorder.SetCallbacks(
+		func(snap screenrec.StatusSnapshot) {
+			if l.prov.hudHost != nil {
+				l.prov.hudHost.Sync(snap)
+			}
+			if onState != nil {
+				onState(snap)
+			}
+		},
+		func(entry screenrec.RecordingEntry, err error) {
+			if l.prov.hudHost != nil {
+				l.prov.hudHost.Sync(l.prov.recorder.Snapshot())
+			}
+			if onFinished != nil {
+				onFinished(entry, err)
+			}
+		},
+	)
+}
+func (l *localController) ToggleOverlay() {
+	if l.prov.overlayHost != nil {
+		l.prov.overlayHost.Toggle()
+	}
+}
+func (l *localController) CloseOverlay() {
+	if l.prov.overlayHost != nil {
+		l.prov.overlayHost.Close()
+	}
+}
+func (l *localController) AddAnnotation(ann screencap.Annotation) screencap.Annotation {
+	return l.prov.annotations.AddNormalized(ann)
+}
+func (l *localController) UndoAnnotation() bool          { return l.prov.annotations.Undo() }
+func (l *localController) RedoAnnotation() bool          { return l.prov.annotations.Redo() }
+func (l *localController) ClearAnnotations()             { l.prov.annotations.Clear() }
+func (l *localController) SetAnnotationsVisible(v bool)  { l.prov.annotations.SetVisible(v) }
+func (l *localController) AnnotationsSnapshot() ([]screencap.Annotation, bool, bool) {
+	return l.prov.annotations.Snapshot()
+}
+func (l *localController) SetAnnotationsOnChange(fn func()) { l.prov.annotations.SetOnChange(fn) }
+func (l *localController) Shutdown() {
+	l.prov.recorder.Cancel()
+	if l.prov.overlayHost != nil {
+		l.prov.overlayHost.Close()
+	}
+	if l.prov.hudHost != nil {
+		l.prov.hudHost.Close()
+	}
+}
+
 // Provider exposes the built-in Screen Recorder Studio.
 type Provider struct {
 	cfgStore     *store.ConfigStore
@@ -44,6 +129,7 @@ type Provider struct {
 	annotations  *screenrec.LiveAnnotationLayer
 	overlayHost  OverlayHost
 	hudHost      RecordingHUDHost
+	controller   Controller
 	regionPicker func(onPicked func(image.Rectangle))
 }
 
@@ -57,19 +143,38 @@ func NewProvider(cfgStore *store.ConfigStore, dataDir string) *Provider {
 	layer := screenrec.NewLiveAnnotationLayer()
 	rec := screenrec.NewRecorder(hs)
 	rec.SetFrameCompositor(layer.CompositeOnto)
-	return &Provider{
+	p := &Provider{
 		cfgStore:    cfgStore,
 		history:     hs,
 		recorder:    rec,
 		annotations: layer,
 	}
+	p.controller = &localController{prov: p}
+	return p
 }
 
 // Recorder returns the underlying cross-platform screen recorder engine.
 func (p *Provider) Recorder() *screenrec.Recorder { return p.recorder }
 
+// History returns the persistent recording history store.
+func (p *Provider) History() *screenrec.HistoryStore { return p.history }
+
 // LiveAnnotations returns the shared live recording annotation layer.
 func (p *Provider) LiveAnnotations() *screenrec.LiveAnnotationLayer { return p.annotations }
+
+// SetController installs a custom recording controller (e.g. an out-of-process crash-isolated supervisor).
+func (p *Provider) SetController(c Controller) {
+	if c != nil {
+		p.controller = c
+	}
+}
+
+func (p *Provider) ctrl() Controller {
+	if p.controller != nil {
+		return p.controller
+	}
+	return &localController{prov: p}
+}
 
 // SetOverlayHost registers the native desktop live annotation overlay window host.
 func (p *Provider) SetOverlayHost(h OverlayHost) { p.overlayHost = h }
@@ -125,13 +230,14 @@ type screenRecSession struct {
 	ctx     core.SessionContext
 	confirm *uikit.ConfirmController
 
-	modeSig     *ui.Signal[screencap.CaptureMode]
-	formatSig   *ui.Signal[screenrec.OutputFormat]
-	fpsSig      *ui.Signal[int]
-	qualitySig  *ui.Signal[screenrec.QualityPreset]
-	delaySig    *ui.Signal[int]
-	cursorSig   *ui.Signal[bool]
-	audioSig    *ui.Signal[bool]
+	modeSig        *ui.Signal[screencap.CaptureMode]
+	formatSig      *ui.Signal[screenrec.OutputFormat]
+	engineSig      *ui.Signal[string]
+	fpsSig         *ui.Signal[int]
+	qualitySig     *ui.Signal[screenrec.QualityPreset]
+	delaySig       *ui.Signal[int]
+	cursorSig      *ui.Signal[bool]
+	audioSig       *ui.Signal[bool]
 	regXSig        *ui.Signal[string]
 	regYSig        *ui.Signal[string]
 	regWSig        *ui.Signal[string]
@@ -143,6 +249,7 @@ type screenRecSession struct {
 
 	snapSig     *ui.Signal[screenrec.StatusSnapshot]
 	revSig      *ui.Signal[uint64]
+	annRevSig   *ui.Signal[uint64]
 	rightTabSig *ui.Signal[string]
 	annToolSig  *ui.Signal[screencap.ToolKind]
 	annColorSig *ui.Signal[color.NRGBA]
@@ -152,9 +259,12 @@ type screenRecSession struct {
 	annDragCurr   screencap.PointF
 	annDragPoints []screencap.PointF
 	annLastRect   ui.Rect
+	padReady      bool
+	padEl         ui.Element
 
 	uiMu     sync.Mutex
 	uiCtx    *ui.Context
+	closed   bool
 	stopTick chan struct{}
 	stopOnce sync.Once
 }
@@ -164,12 +274,14 @@ func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSess
 	if prov.cfgStore != nil {
 		saveDir = prov.cfgStore.Get().ScreenRecSaveDir
 	}
+	ctrl := prov.ctrl()
 	ss := &screenRecSession{
 		prov:           prov,
 		ctx:            ctx,
 		confirm:        uikit.NewConfirmController(),
 		modeSig:        ui.NewSignal(screencap.ModeFullScreen),
 		formatSig:      ui.NewSignal(screenrec.FormatGIF),
+		engineSig:      ui.NewSignal(""),
 		fpsSig:         ui.NewSignal(12),
 		qualitySig:     ui.NewSignal(screenrec.QualityMedium),
 		delaySig:       ui.NewSignal(3),
@@ -182,47 +294,55 @@ func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSess
 		saveDirSig:     ui.NewSignal(saveDir),
 		backends:       screenrec.ProbeBackends(),
 		backendsRevSig: ui.NewSignal[uint64](1),
-		snapSig:        ui.NewSignal(prov.recorder.Snapshot()),
+		snapSig:        ui.NewSignal(ctrl.Snapshot()),
 		revSig:         ui.NewSignal[uint64](1),
+		annRevSig:      ui.NewSignal[uint64](1),
 		rightTabSig:    ui.NewSignal("history"),
 		annToolSig:     ui.NewSignal(screencap.ToolPencil),
 		annColorSig:    ui.NewSignal(color.NRGBA{R: 239, G: 68, B: 68, A: 255}),
 		stopTick:       make(chan struct{}),
 	}
 
-	prov.recorder.SetCallbacks(
+	ctrl.SetCallbacks(
 		func(snap screenrec.StatusSnapshot) {
 			ss.dispatchUI(func() {
 				ss.snapSig.Set(snap)
-				if ss.prov.hudHost != nil {
-					ss.prov.hudHost.Sync(snap)
-				}
 			})
 		},
 		func(entry screenrec.RecordingEntry, err error) {
 			ss.dispatchUI(func() {
-				snap := prov.recorder.Snapshot()
+				snap := ctrl.Snapshot()
 				ss.snapSig.Set(snap)
-				if ss.prov.hudHost != nil {
-					ss.prov.hudHost.Sync(snap)
-				}
 				ss.revSig.Set(ss.revSig.Peek() + 1)
 				if err != nil {
 					ss.ctx.NotifyError(err.Error())
 					return
 				}
-				if ss.ctx.Toast != nil {
+				if ss.ctx.Toast != nil && entry.FilePath != "" {
 					ss.ctx.Toast(i18n.T("录制完成: ", "Recording saved: ") + filepath.Base(entry.FilePath))
 				}
 			})
 		},
 	)
+	ctrl.SetAnnotationsOnChange(func() {
+		ss.dispatchUI(func() {
+			ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
+			ss.uiMu.Lock()
+			ready := ss.padReady
+			el := ss.padEl
+			ss.uiMu.Unlock()
+			if ready {
+				el.Repaint()
+			}
+		})
+	})
 
 	go ss.pollElapsed()
 	return ss
 }
 
 func (ss *screenRecSession) pollElapsed() {
+	defer func() { _ = recover() }()
 	t := time.NewTicker(350 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -230,13 +350,10 @@ func (ss *screenRecSession) pollElapsed() {
 		case <-ss.stopTick:
 			return
 		case <-t.C:
-			snap := ss.prov.recorder.Snapshot()
+			snap := ss.prov.ctrl().Snapshot()
 			if snap.State != screenrec.StateIdle {
 				ss.dispatchUI(func() {
 					ss.snapSig.Set(snap)
-					if ss.prov.hudHost != nil {
-						ss.prov.hudHost.Sync(snap)
-					}
 				})
 			}
 		}
@@ -245,13 +362,27 @@ func (ss *screenRecSession) pollElapsed() {
 
 func (ss *screenRecSession) dispatchUI(fn func()) {
 	ss.uiMu.Lock()
+	closed := ss.closed
 	uc := ss.uiCtx
 	ss.uiMu.Unlock()
-	if uc != nil {
-		uc.Post(fn)
+	if closed {
 		return
 	}
-	fn()
+	safe := func() {
+		defer func() { _ = recover() }()
+		ss.uiMu.Lock()
+		isClosed := ss.closed
+		ss.uiMu.Unlock()
+		if isClosed {
+			return
+		}
+		fn()
+	}
+	if uc != nil {
+		uc.Post(safe)
+		return
+	}
+	desktop.RunOnMain(safe)
 }
 
 func (ss *screenRecSession) ManifestID() string  { return "screenrec" }
@@ -265,6 +396,11 @@ func (ss *screenRecSession) PreferredHeight() int          { return 640 }
 func (ss *screenRecSession) HideDetachedSearchInput() bool { return true }
 
 func (ss *screenRecSession) Close() {
+	ss.uiMu.Lock()
+	ss.closed = true
+	ss.uiCtx = nil
+	ss.padReady = false
+	ss.uiMu.Unlock()
 	ss.stopOnce.Do(func() { close(ss.stopTick) })
 }
 
@@ -275,10 +411,13 @@ func (ss *screenRecSession) Actions() []core.ActionItem {
 			Title:    i18n.T("开始 / 停止录制", "Start / Stop Recording"),
 			Shortcut: "Ctrl+R",
 			Run: func() {
-				if ss.prov.recorder.Snapshot().State == screenrec.StateIdle {
+				if ss.prov.ctrl().Snapshot().State == screenrec.StateIdle {
 					ss.startRecording()
 				} else {
-					go ss.prov.recorder.Stop()
+					go func() {
+						defer func() { _ = recover() }()
+						ss.prov.ctrl().Stop()
+					}()
 				}
 			},
 		},
@@ -316,25 +455,28 @@ func (ss *screenRecSession) startRecording() {
 		}
 	}
 
-	err := ss.prov.recorder.Start(screenrec.RecordOptions{
-		Mode:          ss.modeSig.Peek(),
-		Region:        image.Rect(rx, ry, rx+rw, ry+rh),
-		DisplayBounds: dispBounds,
-		MultiDisplay:  multiDisp,
-		ScaleFactor:   scaleFactor,
-		Format:        ss.formatSig.Peek(),
-		FPS:           ss.fpsSig.Peek(),
-		Quality:       ss.qualitySig.Peek(),
-		DelaySec:      ss.delaySig.Peek(),
-		IncludeCursor: ss.cursorSig.Peek(),
-		RecordAudio:   ss.audioSig.Peek(),
-		OutputDir:     dir,
+	ctrl := ss.prov.ctrl()
+	err := ctrl.Start(screenrec.RecordOptions{
+		Mode:              ss.modeSig.Peek(),
+		Region:            image.Rect(rx, ry, rx+rw, ry+rh),
+		DisplayBounds:     dispBounds,
+		MultiDisplay:      multiDisp,
+		ScaleFactor:       scaleFactor,
+		Format:            ss.formatSig.Peek(),
+		FPS:               ss.fpsSig.Peek(),
+		Quality:           ss.qualitySig.Peek(),
+		DelaySec:          ss.delaySig.Peek(),
+		IncludeCursor:     ss.cursorSig.Peek(),
+		RecordAudio:       ss.audioSig.Peek(),
+		OutputDir:         dir,
+		BackendPreference: ss.engineSig.Peek(),
 		HasLiveAnnotations: func() bool {
-			return ss.prov.annotations != nil && ss.prov.annotations.Visible() && ss.prov.annotations.Count() > 0
+			items, vis, _ := ctrl.AnnotationsSnapshot()
+			return vis && len(items) > 0
 		},
 	})
 	if err != nil {
-		ss.snapSig.Set(ss.prov.recorder.Snapshot())
+		ss.snapSig.Set(ctrl.Snapshot())
 		ss.ctx.NotifyError(err.Error())
 	}
 }
@@ -374,6 +516,7 @@ func (ss *screenRecSession) Render() {
 			snap := ss.snapSig.Get()
 			isBusy := snap.State != screenrec.StateIdle
 			isFinalizing := snap.State == screenrec.StateFinalizing
+			ctrl := ss.prov.ctrl()
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 				ui.Row().Style(
@@ -386,6 +529,9 @@ func (ss *screenRecSession) Render() {
 					case screenrec.StateCountdown:
 						stateLabel = fmt.Sprintf("%s %ds", i18n.T("倒计时", "Countdown"), snap.CountdownLeft)
 						stateTone = components.ToneWarning
+					case screenrec.StatePicking:
+						stateLabel = i18n.T("请在系统弹窗中选择窗口或屏幕…", "Select window/screen in system dialog…")
+						stateTone = components.ToneAccent
 					case screenrec.StateRecording:
 						stateLabel = fmt.Sprintf("● REC %s · %d frames", formatDuration(snap.Elapsed), snap.FrameCount)
 						stateTone = components.ToneDanger
@@ -406,8 +552,8 @@ func (ss *screenRecSession) Render() {
 					ui.Box().Style(s.Grow(1))
 
 					uikit.SecondaryButtonSM(i18n.T("悬浮标注层", "Live Overlay"), func() {
-						if ss.prov.overlayHost != nil {
-							ss.prov.overlayHost.Toggle()
+						if ss.prov.controller != nil || ss.prov.overlayHost != nil {
+							ctrl.ToggleOverlay()
 						} else {
 							ss.rightTabSig.Set("annotate")
 						}
@@ -417,9 +563,9 @@ func (ss *screenRecSession) Render() {
 					} else {
 						if snap.CanPauseResume && !isFinalizing {
 							if snap.State == screenrec.StatePaused {
-								uikit.SecondaryButtonSM(i18n.T("继续", "Resume"), func() { ss.prov.recorder.Resume() })
+								uikit.SecondaryButtonSM(i18n.T("继续", "Resume"), func() { ctrl.Resume() })
 							} else if snap.State == screenrec.StateRecording {
-								uikit.SecondaryButtonSM(i18n.T("暂停", "Pause"), func() { ss.prov.recorder.Pause() })
+								uikit.SecondaryButtonSM(i18n.T("暂停", "Pause"), func() { ctrl.Pause() })
 							}
 						}
 						uikit.Button(button.Options{
@@ -428,7 +574,12 @@ func (ss *screenRecSession) Render() {
 							Size:           button.SizeSM,
 							Disabled:       isFinalizing,
 							DisabledReason: i18n.T("正在写入视频文件…", "Finalizing video output…"),
-							OnClick:        func() { go ss.prov.recorder.Stop() },
+							OnClick: func() {
+								go func() {
+									defer func() { _ = recover() }()
+									ctrl.Stop()
+								}()
+							},
 						})
 						uikit.Button(button.Options{
 							Label:          i18n.T("取消", "Cancel"),
@@ -436,7 +587,12 @@ func (ss *screenRecSession) Render() {
 							Size:           button.SizeSM,
 							Disabled:       isFinalizing,
 							DisabledReason: i18n.T("正在写入视频文件…", "Finalizing video output…"),
-							OnClick:        func() { go ss.prov.recorder.Cancel() },
+							OnClick: func() {
+								go func() {
+									defer func() { _ = recover() }()
+									ctrl.Cancel()
+								}()
+							},
 						})
 					}
 				})
@@ -465,11 +621,12 @@ func (ss *screenRecSession) Render() {
 				s.Width(420), s.NoShrink(true), s.Height(s.Fill), s.Padding(12), s.Gap(10),
 				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0),
 			).Children(func() {
-				// Mode + Format + FPS + Quality + Options chips (never triggers on 350ms timer ticks unless state idle<->busy flips via snapSig? Keep decoupled!)
+				// Mode + Format + FPS + Quality + Options chips
 				ui.Dynamic(func() {
 					_ = i18n.LangSignal.Get()
 					mode := ss.modeSig.Get()
 					format := ss.formatSig.Get()
+					enginePref := ss.engineSig.Get()
 					fps := ss.fpsSig.Get()
 					qual := ss.qualitySig.Get()
 					delay := ss.delaySig.Get()
@@ -479,18 +636,23 @@ func (ss *screenRecSession) Render() {
 					ss.backendsMu.RLock()
 					backends := append([]screenrec.BackendStatus(nil), ss.backends...)
 					ss.backendsMu.RUnlock()
-					isBusy := ss.prov.recorder.Snapshot().State != screenrec.StateIdle
+					isBusy := ss.prov.ctrl().Snapshot().State != screenrec.StateIdle
+					waylandPortal := screenrec.IsWaylandPortalAvailable()
 
 					ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 						ui.Text(i18n.T("录制源与区域", "Capture Source")).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+							winZH, winEN := "活动窗口", "Active Window"
+							if waylandPortal {
+								winZH, winEN = "选择窗口 (系统弹窗)", "Pick Window (Portal)"
+							}
 							modes := []struct {
 								m  screencap.CaptureMode
 								zh string
 								en string
 							}{
-								{screencap.ModeFullScreen, "全屏", "Full Screen"},
-								{screencap.ModeActiveWindow, "活动窗口", "Active Window"},
+								{screencap.ModeFullScreen, "全屏 / 屏幕选择", "Full Screen"},
+								{screencap.ModeActiveWindow, winZH, winEN},
 								{screencap.ModeRegion, "自定义区域", "Custom Region"},
 							}
 							for _, item := range modes {
@@ -559,15 +721,43 @@ func (ss *screenRecSession) Render() {
 							}
 						})
 
+						if waylandPortal {
+							ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+								engines := []struct {
+									val string
+									zh  string
+									en  string
+								}{
+									{"", "引擎: 自动 (Wayland 原生)", "Engine: Auto (Wayland Portal)"},
+									{"portal-pipewire", "系统窗口选择器 (PipeWire)", "System Picker (PipeWire)"},
+									{"ffmpeg-pipe", "帧管线 (支持实时标注)", "Frame Pipe (Live Annotate)"},
+								}
+								for _, eng := range engines {
+									ev := eng.val
+									uikit.ChipButton(i18n.T(eng.zh, eng.en), "", enginePref == ev, func() {
+										if !isBusy {
+											ss.engineSig.Set(ev)
+										}
+									})
+								}
+							})
+						}
+
 						for _, bk := range backends {
 							if bk.Format == format {
 								tone := components.ToneSuccess
 								detail := bk.Detail
 								if bk.Format == screenrec.FormatGIF {
-									detail = i18n.T("内置 GIF 录制引擎（免外部编码器，支持暂停与实时标注）", "Built-in GIF recorder (no external encoder, supports pause & live annotations)")
+									if waylandPortal && mode == screencap.ModeActiveWindow {
+										detail = i18n.T("Wayland 原生窗口选择器 (PipeWire) -> 自动转高清 GIF", "Wayland Portal window picker (PipeWire) -> optimized GIF")
+									} else {
+										detail = i18n.T("内置 GIF 录制引擎（免外部编码器，支持暂停与实时标注）", "Built-in GIF recorder (no external encoder, supports pause & live annotations)")
+									}
 								} else if !bk.Available {
 									tone = components.ToneWarning
-									detail = i18n.T("未检测到可用视频编码器，请安装 ffmpeg（或使用内置 GIF）", bk.Detail)
+									detail = i18n.T("未检测到可用视频编码器，请安装 gstreamer pipewiresrc 或 ffmpeg", bk.Detail)
+								} else if bk.Backend == "portal-pipewire" {
+									detail = i18n.T("已就绪 · Wayland 原生弹窗 (XDG Portal + PipeWire)", "Ready · Native Wayland Portal + PipeWire")
 								} else {
 									detail = i18n.T("已就绪 · 编码后端: ", "Ready · Encoder: ") + bk.Backend
 								}
@@ -645,82 +835,89 @@ func (ss *screenRecSession) Render() {
 				ui.Dynamic(func() {
 					_ = i18n.LangSignal.Get()
 					_ = ss.revSig.Get()
+					_ = ss.annRevSig.Get()
 					rightTab := ss.rightTabSig.Get()
-					annTool := ss.annToolSig.Get()
-					annColor := ss.annColorSig.Get()
 
 					entries := ss.prov.history.List()
-					annCount := ss.prov.annotations.Count()
+					annItems, _, _ := ss.prov.ctrl().AnnotationsSnapshot()
 
-					ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-							uikit.ChipButton(i18n.T("录制历史", "History"), "", rightTab != "annotate", func() { ss.rightTabSig.Set("history") })
-							uikit.ChipButton(i18n.T("录制中标注", "Live Annotate"), "", rightTab == "annotate", func() { ss.rightTabSig.Set("annotate") })
-							ui.Box().Style(s.Grow(1))
-							if rightTab == "annotate" {
-								uikit.StatusBadge(fmt.Sprintf("%d", annCount), components.ToneAccent)
-							} else {
-								uikit.StatusBadge(fmt.Sprintf("%d", len(entries)), components.ToneNeutral)
-							}
-						})
-
+					ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+						uikit.ChipButton(i18n.T("录制历史", "History"), "", rightTab != "annotate", func() { ss.rightTabSig.Set("history") })
+						uikit.ChipButton(i18n.T("录制中标注", "Live Annotate"), "", rightTab == "annotate", func() { ss.rightTabSig.Set("annotate") })
+						ui.Box().Style(s.Grow(1))
 						if rightTab == "annotate" {
-							ss.renderLiveAnnotatePane(annTool, annColor)
-						} else if len(entries) == 0 {
-							ui.Text(i18n.T("暂无录制文件，点击上方「开始录制」创建首段录屏。", "No recordings yet. Click Start Recording above.")).
-								Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							uikit.StatusBadge(fmt.Sprintf("%d", len(annItems)), components.ToneAccent)
 						} else {
-							ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-									for _, e := range entries {
-										ent := e
-										ui.Column().Style(uikit.CardBox, s.Padding(10), s.Gap(5)).Children(func() {
-											ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-												ui.Text(filepath.Base(ent.FilePath)).Style(s.FontSize(12), s.FontWeight(s.Semibold))
-												ui.Box().Style(s.Grow(1))
-												uikit.StatusBadge(strings.ToUpper(string(ent.Format)), components.ToneAccent)
-											})
+							uikit.StatusBadge(fmt.Sprintf("%d", len(entries)), components.ToneNeutral)
+						}
+					})
+				})
 
-											meta := fmt.Sprintf("%dx%d · %dfps · %.1fs · %s · %s",
-												ent.Width, ent.Height, ent.FPS, float64(ent.DurationMS)/1000.0, formatBytes(ent.SizeBytes), ent.Backend)
-											ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				ui.Dynamic(func() {
+					_ = i18n.LangSignal.Get()
+					rightTab := ss.rightTabSig.Get()
 
-											ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
-												uikit.SecondaryButtonSM(i18n.T("打开", "Open"), func() {
-													_ = desktop.Shell.OpenPath(ent.FilePath)
-												})
-												uikit.ChipButton(i18n.T("定位文件", "Reveal"), "", false, func() {
-													desktop.Shell.ShowItemInFolder(ent.FilePath)
-												})
-												uikit.ChipButton(i18n.T("复制路径", "Copy Path"), "", false, func() {
-													if ss.ctx.CopyText != nil {
-														ss.ctx.CopyText(ent.FilePath)
-													}
-													if ss.ctx.Toast != nil {
-														ss.ctx.Toast(i18n.T("已复制文件路径", "Copied file path"))
-													}
-												})
-												uikit.DangerButtonSM(i18n.T("删除", "Delete"), func() {
-													delID := ent.ID
-													delName := filepath.Base(ent.FilePath)
-													ss.confirm.Ask(uikit.ConfirmRequest{
-														Title:        i18n.T("删除录制文件？", "Delete recording file?"),
-														Message:      i18n.T("将从磁盘与历史列表中移除：", "This will permanently remove from disk and history: ") + delName,
-														ConfirmLabel: i18n.T("删除", "Delete"),
-														CancelLabel:  i18n.T("取消", "Cancel"),
-														Severity:     dialog.SeverityDanger,
-														OnConfirm: func() {
-															ss.prov.history.Delete(delID, true)
-															ss.revSig.Set(ss.revSig.Peek() + 1)
-														},
-													})
-												})
+					if rightTab == "annotate" {
+						ss.renderLiveAnnotatePane()
+						return
+					}
+
+					_ = ss.revSig.Get()
+					entries := ss.prov.history.List()
+					if len(entries) == 0 {
+						ui.Text(i18n.T("暂无录制文件，点击上方「开始录制」创建首段录屏。", "No recordings yet. Click Start Recording above.")).
+							Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						return
+					}
+					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							for _, e := range entries {
+								ent := e
+								ui.Column().Style(uikit.CardBox, s.Padding(10), s.Gap(5)).Children(func() {
+									ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+										ui.Text(filepath.Base(ent.FilePath)).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+										ui.Box().Style(s.Grow(1))
+										uikit.StatusBadge(strings.ToUpper(string(ent.Format)), components.ToneAccent)
+									})
+
+									meta := fmt.Sprintf("%dx%d · %dfps · %.1fs · %s · %s",
+										ent.Width, ent.Height, ent.FPS, float64(ent.DurationMS)/1000.0, formatBytes(ent.SizeBytes), ent.Backend)
+									ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+
+									ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
+										uikit.SecondaryButtonSM(i18n.T("打开", "Open"), func() {
+											_ = desktop.Shell.OpenPath(ent.FilePath)
+										})
+										uikit.ChipButton(i18n.T("定位文件", "Reveal"), "", false, func() {
+											desktop.Shell.ShowItemInFolder(ent.FilePath)
+										})
+										uikit.ChipButton(i18n.T("复制路径", "Copy Path"), "", false, func() {
+											if ss.ctx.CopyText != nil {
+												ss.ctx.CopyText(ent.FilePath)
+											}
+											if ss.ctx.Toast != nil {
+												ss.ctx.Toast(i18n.T("已复制文件路径", "Copied file path"))
+											}
+										})
+										uikit.DangerButtonSM(i18n.T("删除", "Delete"), func() {
+											delID := ent.ID
+											delName := filepath.Base(ent.FilePath)
+											ss.confirm.Ask(uikit.ConfirmRequest{
+												Title:        i18n.T("删除录制文件？", "Delete recording file?"),
+												Message:      i18n.T("将从磁盘与历史列表中移除：", "This will permanently remove from disk and history: ") + delName,
+												ConfirmLabel: i18n.T("删除", "Delete"),
+												CancelLabel:  i18n.T("取消", "Cancel"),
+												Severity:     dialog.SeverityDanger,
+												OnConfirm: func() {
+													ss.prov.history.Delete(delID, true)
+													ss.revSig.Set(ss.revSig.Peek() + 1)
+												},
 											})
 										})
-									}
+									})
 								})
-							})
-						}
+							}
+						})
 					})
 				})
 			})
@@ -730,137 +927,165 @@ func (ss *screenRecSession) Render() {
 	ss.confirm.Mount()
 }
 
-func (ss *screenRecSession) renderLiveAnnotatePane(tool screencap.ToolKind, col color.NRGBA) {
-	vis := ss.prov.annotations.Visible()
-	ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true), s.Align(s.Center)).Children(func() {
-		tools := []struct {
-			k  screencap.ToolKind
-			zh string
-			en string
-		}{
-			{screencap.ToolPencil, "画笔", "Pen"},
-			{screencap.ToolArrow, "箭头", "Arr"},
-			{screencap.ToolRect, "矩形", "Rect"},
-			{screencap.ToolEllipse, "椭圆", "Oval"},
-			{screencap.ToolMarker, "荧光", "Mark"},
-			{screencap.ToolNumber, "序号", "123"},
-		}
-		for _, t := range tools {
-			tk := t.k
-			uikit.ChipButton(i18n.T(t.zh, t.en), "", tool == tk, func() { ss.annToolSig.Set(tk) })
-		}
-		for _, sw := range []color.NRGBA{
-			{R: 239, G: 68, B: 68, A: 255},
-			{R: 245, G: 158, B: 11, A: 255},
-			{R: 34, G: 197, B: 94, A: 255},
-			{R: 56, G: 189, B: 248, A: 255},
-		} {
-			sc := sw
-			ui.Box().Style(
-				s.Width(16), s.Height(16), s.Radius(0),
-				s.Background(s.RGB(sc.R, sc.G, sc.B)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-			).OnClick(func() { ss.annColorSig.Set(sc) })
-		}
-		uikit.ChipButton(i18n.T("显示", "Show"), "", vis, func() {
-			ss.prov.annotations.SetVisible(!vis)
-			ss.revSig.Set(ss.revSig.Peek() + 1)
-		})
-		uikit.ChipButton(i18n.T("撤销", "Undo"), "", false, func() {
-			if ss.prov.annotations.Undo() {
-				ss.revSig.Set(ss.revSig.Peek() + 1)
-			}
-		})
-		uikit.ChipButton(i18n.T("清空", "Clear"), "", false, func() {
-			ss.prov.annotations.Clear()
-			ss.revSig.Set(ss.revSig.Peek() + 1)
-		})
-	})
-
-	ui.Text(i18n.T("在下方画板或「悬浮标注层」绘制的标注将实时叠加到 GIF / MP4 / WebM 录制画面中。", "Annotations drawn below or on the desktop overlay composite live onto recorded GIF / MP4 / WebM frames.")).
-		Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-
+func (ss *screenRecSession) renderLiveAnnotatePane() {
 	var padEl ui.Element
-	padEl = ui.Box().
-		Label("Screen Recorder Live Annotation Pad").
-		OnPointer(func(ev ui.PointerEvent) {
-			if ss.annLastRect.W <= 0 || ss.annLastRect.H <= 0 {
-				return
-			}
-			nx := float64(ev.X) / float64(ss.annLastRect.W)
-			ny := float64(ev.Y) / float64(ss.annLastRect.H)
-			pt := screencap.PointF{X: nx, Y: ny}
-			switch ev.Kind {
-			case ui.PointerPress:
-				if ev.Button != 0 {
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+		ui.Dynamic(func() {
+			_ = i18n.LangSignal.Get()
+			_ = ss.annRevSig.Get()
+			tool := ss.annToolSig.Get()
+			_ = ss.annColorSig.Get()
+			ctrl := ss.prov.ctrl()
+			_, vis, _ := ctrl.AnnotationsSnapshot()
+
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true), s.Align(s.Center)).Children(func() {
+				tools := []struct {
+					k  screencap.ToolKind
+					zh string
+					en string
+				}{
+					{screencap.ToolPencil, "画笔", "Pen"},
+					{screencap.ToolArrow, "箭头", "Arr"},
+					{screencap.ToolRect, "矩形", "Rect"},
+					{screencap.ToolEllipse, "椭圆", "Oval"},
+					{screencap.ToolMarker, "荧光", "Mark"},
+					{screencap.ToolNumber, "序号", "123"},
+				}
+				for _, t := range tools {
+					tk := t.k
+					uikit.ChipButton(i18n.T(t.zh, t.en), "", tool == tk, func() { ss.annToolSig.Set(tk) })
+				}
+				for _, sw := range []color.NRGBA{
+					{R: 239, G: 68, B: 68, A: 255},
+					{R: 245, G: 158, B: 11, A: 255},
+					{R: 34, G: 197, B: 94, A: 255},
+					{R: 56, G: 189, B: 248, A: 255},
+				} {
+					sc := sw
+					ui.Box().Style(
+						s.Width(16), s.Height(16), s.Radius(0),
+						s.Background(s.RGB(sc.R, sc.G, sc.B)),
+						s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+					).OnClick(func() { ss.annColorSig.Set(sc) })
+				}
+				uikit.ChipButton(i18n.T("显示", "Show"), "", vis, func() {
+					ctrl.SetAnnotationsVisible(!vis)
+					ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
+					padEl.Repaint()
+				})
+				uikit.ChipButton(i18n.T("撤销", "Undo"), "", false, func() {
+					if ctrl.UndoAnnotation() {
+						ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
+						padEl.Repaint()
+					}
+				})
+				uikit.ChipButton(i18n.T("清空", "Clear"), "", false, func() {
+					ctrl.ClearAnnotations()
+					ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
+					padEl.Repaint()
+				})
+			})
+		})
+
+		ui.Text(i18n.T("在下方画板或「悬浮标注层」绘制的标注将实时叠加到 GIF / MP4 / WebM 录制画面中（独立隔离进程运行，保障主程序稳定）。", "Annotations drawn below or on the desktop overlay composite live onto recorded GIF / MP4 / WebM frames in an isolated worker process.")).
+			Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+
+		// Stable pure-vector pad (never recreated on pointer release or annotation updates)
+		padEl = ui.Box().
+			Label("Screen Recorder Live Annotation Pad").
+			OnPointer(func(ev ui.PointerEvent) {
+				defer func() { _ = recover() }()
+				if ss.annLastRect.W <= 0 || ss.annLastRect.H <= 0 {
 					return
 				}
-				if tool == screencap.ToolNumber {
-					ss.prov.annotations.AddNormalized(screencap.Annotation{
-						Tool:      screencap.ToolNumber,
-						X:         nx,
-						Y:         ny,
-						Color:     screencap.FromNRGBA(col),
-						FontScale: 2,
-					})
-					ss.revSig.Set(ss.revSig.Peek() + 1)
-					return
+				ctrl := ss.prov.ctrl()
+				tool := ss.annToolSig.Peek()
+				col := ss.annColorSig.Peek()
+				nx := float64(ev.X) / float64(ss.annLastRect.W)
+				ny := float64(ev.Y) / float64(ss.annLastRect.H)
+				pt := screencap.PointF{X: nx, Y: ny}
+				switch ev.Kind {
+				case ui.PointerPress:
+					if ev.Button != 0 {
+						return
+					}
+					if tool == screencap.ToolNumber {
+						ctrl.AddAnnotation(screencap.Annotation{
+							Tool:        screencap.ToolNumber,
+							X:           nx,
+							Y:           ny,
+							Color:       screencap.FromNRGBA(col),
+							StrokeWidth: 22,
+							FontScale:   2,
+						})
+						ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
+						padEl.Repaint()
+						return
+					}
+					ss.annDragging = true
+					ss.annDragStart = pt
+					ss.annDragCurr = pt
+					ss.annDragPoints = []screencap.PointF{pt}
+					padEl.Repaint()
+				case ui.PointerMove:
+					if !ss.annDragging {
+						return
+					}
+					ss.annDragCurr = pt
+					if tool == screencap.ToolPencil {
+						ss.annDragPoints = append(ss.annDragPoints, pt)
+					}
+					padEl.Repaint()
+				case ui.PointerCancel:
+					ss.annDragging = false
+					ss.annDragPoints = nil
+					padEl.Repaint()
+				case ui.PointerRelease:
+					if !ss.annDragging {
+						return
+					}
+					ss.annDragging = false
+					ann := screencap.Annotation{
+						Tool:           tool,
+						X:              ss.annDragStart.X,
+						Y:              ss.annDragStart.Y,
+						W:              ss.annDragCurr.X - ss.annDragStart.X,
+						H:              ss.annDragCurr.Y - ss.annDragStart.Y,
+						Color:          screencap.FromNRGBA(col),
+						StrokeWidth:    3.5,
+						ArrowStyle:     screencap.ArrowClassic,
+						ArrowDirection: screencap.ArrowForward,
+						BrushShape:     screencap.BrushRect,
+					}
+					if tool == screencap.ToolArrow {
+						ann.Points = []screencap.PointF{ss.annDragStart, ss.annDragCurr}
+					} else if tool == screencap.ToolPencil {
+						ann.Points = append([]screencap.PointF(nil), ss.annDragPoints...)
+					}
+					ss.annDragPoints = nil
+					ctrl.AddAnnotation(ann)
+					ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
+					padEl.Repaint()
 				}
-				ss.annDragging = true
-				ss.annDragStart = pt
-				ss.annDragCurr = pt
-				ss.annDragPoints = []screencap.PointF{pt}
-			case ui.PointerMove:
-				if !ss.annDragging {
-					return
-				}
-				ss.annDragCurr = pt
-				if tool == screencap.ToolPencil {
-					ss.annDragPoints = append(ss.annDragPoints, pt)
-				}
-				padEl.Repaint()
-			case ui.PointerCancel:
-				ss.annDragging = false
-				ss.annDragPoints = nil
-				ss.revSig.Set(ss.revSig.Peek() + 1)
-			case ui.PointerRelease:
-				if !ss.annDragging {
-					return
-				}
-				ss.annDragging = false
-				ann := screencap.Annotation{
-					Tool:           tool,
-					X:              ss.annDragStart.X,
-					Y:              ss.annDragStart.Y,
-					W:              ss.annDragCurr.X - ss.annDragStart.X,
-					H:              ss.annDragCurr.Y - ss.annDragStart.Y,
-					Color:          screencap.FromNRGBA(col),
-					StrokeWidth:    4,
-					ArrowStyle:     screencap.ArrowClassic,
-					ArrowDirection: screencap.ArrowForward,
-					BrushShape:     screencap.BrushRect,
-				}
-				if tool == screencap.ToolArrow {
-					ann.Points = []screencap.PointF{ss.annDragStart, ss.annDragCurr}
-				} else if tool == screencap.ToolPencil {
-					ann.Points = append([]screencap.PointF(nil), ss.annDragPoints...)
-				}
-				ss.annDragPoints = nil
-				ss.prov.annotations.AddNormalized(ann)
-				ss.revSig.Set(ss.revSig.Peek() + 1)
-			}
-		}).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			ss.annLastRect = r
-			w := max(1, int(r.W))
-			h := max(1, int(r.H))
-			base := screencap.NewWhiteboard(w, h, color.NRGBA{R: 24, G: 28, B: 38, A: 255})
-			comp := ss.prov.annotations.CompositeOnto(base)
-			if bmp := ui.NewBitmap(comp); bmp != nil {
-				p.Image(bmp, r, ui.Contain)
-			}
-		}).
-		Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(240), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0))
+			}).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				defer func() { _ = recover() }()
+				ss.annLastRect = r
+				p.Fill(r, s.RGB(24, 28, 38), 0)
+				items, vis, _ := ss.prov.ctrl().AnnotationsSnapshot()
+				uikit.DrawNormalizedAnnotations(
+					p, r, items, vis,
+					ss.annDragging, ss.annToolSig.Peek(), ss.annColorSig.Peek(),
+					ss.annDragStart, ss.annDragCurr, ss.annDragPoints,
+				)
+			}).
+			Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(240), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0))
+
+		ss.uiMu.Lock()
+		ss.padEl = padEl
+		ss.padReady = true
+		ss.uiMu.Unlock()
+	})
 }
 
 func formatDuration(d time.Duration) string {

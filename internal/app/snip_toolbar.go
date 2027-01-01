@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"image/color"
 	"strings"
+	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/screencap"
+	"github.com/scriptk1d/nothing/desktop"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
 )
@@ -219,41 +221,194 @@ func (ss *snipOverlaySession) renderSwatchCell(idx int, activeCol color.NRGBA) {
 		)
 }
 
+// renderFloatingTextEditor renders the on-spot text annotation input inside its own reactive island
+// (watching only textEditSig) so toolbar/status updates never destroy GtkIMContext or interrupt IME.
+func (ss *snipOverlaySession) renderFloatingTextEditor() {
+	if !ss.selLocked || !ss.textEditing {
+		ss.textInputEl = ui.Element{}
+		return
+	}
+	tx := max(8, min(ss.textPosDIP.X, ss.canvasW-280))
+	ty := max(8, min(ss.textPosDIP.Y, ss.canvasH-44))
+	ui.Row().Style(
+		s.Position(s.Absolute), s.Left(tx), s.Top(ty),
+		s.Direction(s.Horizontal), s.Padding(4, 6), s.Gap(4), s.Align(s.Center),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+	).Children(func() {
+		inp := ui.TextInput(ss.textDraftSig).
+			Placeholder(i18n.T("输入标注文字（Enter确认）…", "Type label (Enter)…")).
+			OnSubmit(func() {
+				ss.commitPendingText()
+				ss.requestRepaint()
+				ss.bumpToolbar()
+			}).
+			AutoFocus().
+			Style(s.Width(210), s.Height(26), uikit.SquareInput)
+		ss.textInputEl = inp
+		inp.Focus()
+		if desktop.IsWaylandSession() && ss.win != nil && !ss.win.IsDestroyed() {
+			win := ss.win
+			time.AfterFunc(35*time.Millisecond, func() {
+				desktop.RunOnMain(func() {
+					defer safeRecover("snipTextEditor.waylandFocus")
+					if ss.textEditing && ss.textInputEl == inp && !win.IsDestroyed() {
+						win.Focus()
+						inp.Focus()
+					}
+				})
+			})
+		}
+		snipSubIconBtn(snipIconCheck, "OK", i18n.T("确认文字", "Confirm Text"), true, func() {
+			ss.commitPendingText()
+			ss.requestRepaint()
+			ss.bumpToolbar()
+		})
+	})
+}
+
+// computeDimmedAreaPlacement finds a position (leftX, topY) strictly inside the dark dimmed region
+// outside ss.selRect (preferring above -> right -> left -> below) so info bars and QR/OCR cards
+// never cover the captured content unless the capture fills the entire display.
+func (ss *snipOverlaySession) computeDimmedAreaPlacement(w, h float32, preferTopBar bool) (float32, float32) {
+	const pad = float32(6)
+	sel := ss.selRect
+	maxX := max(pad, ss.canvasW-w-pad)
+	maxY := max(pad, ss.canvasH-h-pad)
+
+	// 1. Above selection (top dimmed strip)
+	if sel.Y >= h+pad*2 {
+		return max(pad, min(sel.X, maxX)), sel.Y - h - pad
+	}
+	if !preferTopBar {
+		// 2. Right of selection (right dimmed strip)
+		if ss.canvasW-(sel.X+sel.W) >= w+pad*2 {
+			return sel.X + sel.W + pad, max(pad, min(sel.Y, maxY))
+		}
+		// 3. Left of selection (left dimmed strip)
+		if sel.X >= w+pad*2 {
+			return sel.X - w - pad, max(pad, min(sel.Y, maxY))
+		}
+	}
+	// 4. Below selection (bottom dimmed strip)
+	if ss.canvasH-(sel.Y+sel.H) >= h+pad*2 {
+		return max(pad, min(sel.X, maxX)), sel.Y + sel.H + pad
+	}
+	// 5. Right/Left dimmed strips as fallback for top bar when top & bottom are tight
+	if ss.canvasW-(sel.X+sel.W) >= w+pad*2 {
+		return sel.X + sel.W + pad, max(pad, min(sel.Y, maxY))
+	}
+	if sel.X >= w+pad*2 {
+		return sel.X - w - pad, max(pad, min(sel.Y, maxY))
+	}
+	// 6. Full-screen capture fallback: top-left inset
+	return max(pad, min(sel.X+pad, maxX)), max(pad, min(sel.Y+pad, maxY))
+}
+
+func truncateInlinePreview(raw string, maxRunes int) string {
+	single := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(single)
+	if len(runes) <= maxRunes {
+		return single
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func (ss *snipOverlaySession) renderSelectionInfoBar() {
+	imgR := ss.dipRectToImageRect(ss.selRect)
+	dimText := screencap.FormatDimension(imgR.Dx(), imgR.Dy(), ss.sizeUnit, ss.dispScale)
+	if ss.cornerRadius > 0 {
+		dimText += fmt.Sprintf(" · R%d", ss.cornerRadius)
+	}
+	if ss.aspectRatio != screencap.RatioFree {
+		dimText += " · " + string(ss.aspectRatio)
+	}
+	qrText := ss.currentAutoQR()
+	estW := float32(190)
+	if qrText != "" {
+		estW += 190
+	}
+	if ss.statusBanner != "" {
+		estW += 120
+	}
+	bx, by := ss.computeDimmedAreaPlacement(estW, 28, true)
+
+	ui.Row().Style(
+		s.Position(s.Absolute), s.Left(bx), s.Top(by),
+		s.Direction(s.Horizontal), s.Padding(1, 6), s.Gap(4), s.Align(s.Center),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+	).Children(func() {
+		ui.Box().
+			Label("选区尺寸").
+			Tooltip(i18n.T("点击切换 px / dip 单位；方向键移框，Ctrl+方向键微调四边", "Click to toggle px / dip; Arrows move box, Ctrl+Arrows adjust 4 edges")).
+			OnClick(func() {
+				if ss.sizeUnit == screencap.UnitPX {
+					ss.sizeUnit = screencap.UnitDIP
+				} else {
+					ss.sizeUnit = screencap.UnitPX
+				}
+				ss.requestRepaint()
+				ss.bumpToolbar()
+			}).
+			Style(s.Padding(0, 3), s.Height(24), s.Justify(s.Center), s.Align(s.Center), s.Cursor(s.CursorPointer), s.Radius(0)).
+			Children(func() {
+				ui.Text(dimText).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			})
+
+		snipDivider()
+		snipSubIconBtn(snipIconSize, "微调尺寸", i18n.T("输入选区尺寸 / 圆角 / 长宽比 (Ctrl+G)", "Edit Size / Corner / Ratio (Ctrl+G)"), ss.dimEditing, func() {
+			if ss.dimEditing {
+				ss.dimEditing = false
+			} else {
+				ss.openDimEditor()
+			}
+			ss.bumpToolbar()
+		})
+		snipSubIconBtn(snipIconRefresh, "刷新底图", i18n.T("刷新截图底图 (F5)", "Refresh Base Image (F5)"), false, ss.refreshBaseCapture)
+
+		// Automatically recognized QR/barcode inline pill in the dimmed area (click to copy full payload)
+		if qrText != "" {
+			copyQR := func() {
+				if ss.host != nil && ss.host.deps.CopyText != nil {
+					ss.host.deps.CopyText(qrText)
+				}
+				ss.statusBanner = i18n.T("已复制二维码", "QR copied")
+				ss.requestRepaint()
+				ss.bumpToolbar()
+			}
+			snipDivider()
+			ui.Row().
+				Label("自动识别二维码").
+				Tooltip(fmt.Sprintf("%s\n%s", i18n.T("点击复制完整二维码内容：", "Click to copy full QR payload:"), qrText)).
+				OnClick(copyQR).
+				Style(
+					s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4), s.Padding(0, 4), s.Height(24),
+					s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer), s.Radius(0),
+				).
+				Children(func() {
+					ui.Icon(snipIconQR).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
+					ui.Text(truncateInlinePreview(qrText, 22)).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+					ui.Icon(snipIconCopy).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+				})
+		}
+
+		if ss.statusBanner != "" {
+			snipDivider()
+			ui.Text(truncateInlinePreview(ss.statusBanner, 24)).Style(s.FontSize(11), s.TextColor(s.Palette.Accent))
+		}
+	})
+}
+
 func (ss *snipOverlaySession) renderFloatingOverlays() {
 	if !ss.selLocked || (ss.gesture != gestureNone && ss.gesture != gesturePolyline) {
 		return
 	}
 
-	// 1. On-Spot Floating Text Box placed directly at the clicked screen point (new or double-click re-edit)
-	if ss.textEditing {
-		tx := max(8, min(ss.textPosDIP.X, ss.canvasW-280))
-		ty := max(8, min(ss.textPosDIP.Y, ss.canvasH-44))
-		ui.Row().Style(
-			s.Position(s.Absolute), s.Left(tx), s.Top(ty),
-			s.Direction(s.Horizontal), s.Padding(4, 6), s.Gap(4), s.Align(s.Center),
-			s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
-		).Children(func() {
-			ui.TextInput(ss.textDraftSig).
-				Placeholder(i18n.T("输入标注文字（Enter确认）…", "Type label (Enter)…")).
-				OnSubmit(func() {
-					ss.commitPendingText()
-					ss.requestRepaint()
-					ss.bumpToolbar()
-				}).
-				AutoFocus().
-				Style(s.Width(190), s.Height(26), uikit.SquareInput)
-			snipSubIconBtn(snipIconCheck, "OK", i18n.T("确认文字", "Confirm Text"), true, func() {
-				ss.commitPendingText()
-				ss.requestRepaint()
-				ss.bumpToolbar()
-			})
-		})
-	}
+	// 1. Top Dimmed-Area Info & Auto-QR Bar (never occludes capture content)
+	ss.renderSelectionInfoBar()
 
 	// 2. Inline Custom Dimension / Corner Radius / Unit / Aspect Ratio Editor
 	if ss.dimEditing {
-		dx := max(8, min(ss.selRect.X, ss.canvasW-460))
-		dy := max(8, ss.selRect.Y-48)
+		dx, dy := ss.computeDimmedAreaPlacement(460, 40, true)
 		ui.Row().Style(
 			s.Position(s.Absolute), s.Left(dx), s.Top(dy),
 			s.Direction(s.Horizontal), s.Padding(6, 8), s.Gap(6), s.Align(s.Center), s.Wrap(true),
@@ -302,10 +457,9 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		})
 	}
 
-	// 3. Inline Custom Palette & Share Editor Popover
+	// 3. Inline Custom Palette & Share Editor Popover (placed in dimmed area outside selection)
 	if ss.palEditing {
-		px := max(8, min(ss.selRect.X, ss.canvasW-420))
-		py := max(8, ss.selRect.Y+8)
+		px, py := ss.computeDimmedAreaPlacement(390, 156, false)
 		ui.Column().Style(
 			s.Position(s.Absolute), s.Left(px), s.Top(py), s.Width(390),
 			s.Padding(8), s.Gap(6),
@@ -373,21 +527,22 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		})
 	}
 
-	// 4. Floating OCR / QR Extraction Result Card
+	// 4. Floating OCR / QR Extraction Result Card (placed strictly in dimmed area outside selection)
 	if res := ss.extractResSig.Get(); res != "" {
-		rx := max(8, min(ss.selRect.X+8, ss.canvasW-360))
-		ry := max(8, min(ss.selRect.Y+8, ss.canvasH-160))
+		rx, ry := ss.computeDimmedAreaPlacement(340, 180, false)
 		ui.Column().Style(
 			s.Position(s.Absolute), s.Left(rx), s.Top(ry), s.Width(340), s.MaxHeight(220),
 			s.Padding(8), s.Gap(6),
 			s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
 		).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4)).Children(func() {
-				ui.Text(i18n.T("识别结果", "Extracted Output")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
+				ui.Text(i18n.T("识别结果（点击复制）", "Extracted Output (Click to Copy)")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
 				snipSubIconBtn(snipIconCopy, "CopyOCR", i18n.T("复制结果", "Copy"), false, func() {
 					if ss.host != nil && ss.host.deps.CopyText != nil {
 						ss.host.deps.CopyText(res)
 					}
+					ss.statusBanner = i18n.T("已复制识别内容", "Copied output")
+					ss.bumpToolbar()
 				})
 				snipSubIconBtn(snipIconClose, "CloseOCR", i18n.T("关闭", "Close"), false, func() {
 					ss.extractResSig.Set("")
@@ -395,7 +550,18 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 				})
 			})
 			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(140)).Children(func() {
-				ui.Text(res).Style(s.FontSize(11.5))
+				ui.Box().
+					OnClick(func() {
+						if ss.host != nil && ss.host.deps.CopyText != nil {
+							ss.host.deps.CopyText(res)
+						}
+						ss.statusBanner = i18n.T("已复制识别内容", "Copied output")
+						ss.bumpToolbar()
+					}).
+					Style(s.Cursor(s.CursorPointer), s.Radius(0)).
+					Children(func() {
+						ui.Text(res).Style(s.FontSize(11.5))
+					})
 			})
 		})
 	}
@@ -506,35 +672,83 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 			snipIconBtn(snipIconCheck, "复制", i18n.T("复制到剪贴板并完成 (Enter / 双击)", "Copy to Clipboard (Enter)"), false, false, ss.commitCopy)
 		})
 
-		// Row 2: Drop-Down Contextual Property Bar (pure icons + palette)
+		// Row 2: Drop-Down Contextual Property Bar (pure icons + stepless size/zoom + font + palette)
 		if hasStyleRow {
-			activeCol := ss.pal.ColorForTool(ss.activeTool)
+			paramTool := ss.activeParamTool()
+			activeCol := ss.pal.ColorForTool(paramTool)
 			ui.Row().Style(
 				s.Direction(s.Horizontal), s.Padding(2, 4), s.Gap(2), s.Align(s.Center),
 				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
 			).Children(func() {
-				// 1. Proportional Solid Dot Pen Tip Selectors (1-5 tips)
+				// 1. Proportional Solid Dot Quick-Preset Selectors (1-5 tips)
 				penCount := ss.pal.EffectivePenCount()
 				for idx := 0; idx < penCount && idx < len(snipDotIcons); idx++ {
 					slot := idx
 					snipSubIconBtn(
 						snipDotIcons[slot],
 						fmt.Sprintf("笔尖%d", slot+1),
-						fmt.Sprintf("%s %d (%dpx)", i18n.T("笔尖", "Pen Tip"), slot+1, ss.pal.PenSizes[slot]),
+						fmt.Sprintf("%s %d (%dpx)", i18n.T("快捷档位", "Preset"), slot+1, ss.pal.PenSizes[slot]),
 						ss.penSlot == slot,
 						func() {
-							ss.penSlot = slot
-							ss.pal.ActiveSlot = slot
-							ss.persistPalette()
-							ss.applyStyleToSelectedAnnotation()
+							ss.selectPenSlot(slot)
 							ss.requestRepaint()
 							ss.bumpToolbar()
 						},
 					)
 				}
 
+				// 1b. Stepless In-Place Size / Zoom / Intensity Stepper (- [val] +, also supports scroll wheel)
+				if paramTool != screencap.ToolSelect {
+					ui.Row().
+						OnScroll(func(se ui.ScrollEvent) bool {
+							if se.DY == 0 {
+								return false
+							}
+							step := 1
+							if se.DY > 0 {
+								step = -1
+							}
+							return ss.adjustActiveParam(step)
+						}).
+						Style(
+							s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(1), s.Margin(0, 2),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+						).
+						Children(func() {
+							ui.Box().
+								Label("减小尺寸").
+								Tooltip(i18n.T("减小参数（也支持滚轮或 - 键）", "Decrease size/zoom (or scroll / -)")).
+								OnClick(func() { ss.adjustActiveParam(-1) }).
+								Style(
+									s.Width(18), s.Height(22), s.Justify(s.Center), s.Align(s.Center),
+									s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer), s.Radius(0),
+								).
+								Children(func() {
+									ui.Text("−").Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+								})
+							ui.Box().
+								Tooltip(i18n.T("滚轮无极调节当前标注大小 / 倍率", "Scroll wheel to steplessly adjust active annotation size / zoom")).
+								Style(s.Padding(0, 4), s.Height(22), s.Justify(s.Center), s.Align(s.Center), s.Radius(0)).
+								Children(func() {
+									ui.Text(ss.activeParamLabel()).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+								})
+							ui.Box().
+								Label("增大尺寸").
+								Tooltip(i18n.T("增大参数（也支持滚轮或 = 键）", "Increase size/zoom (or scroll / =)")).
+								OnClick(func() { ss.adjustActiveParam(1) }).
+								Style(
+									s.Width(18), s.Height(22), s.Justify(s.Center), s.Align(s.Center),
+									s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer), s.Radius(0),
+								).
+								Children(func() {
+									ui.Text("+").Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+								})
+						})
+				}
+
 				// 2. Diagonal Hatch Fill Toggle (for Shapes & Text)
-				if isShapeGroup || ss.activeTool == screencap.ToolText {
+				if isShapeGroup || paramTool == screencap.ToolText {
 					snipSubIconBtn(snipIconHatch, "填充", i18n.T("填充 / 文字背景填充", "Toggle Fill / Text Background"), ss.filled, func() {
 						ss.filled = !ss.filled
 						ss.applyStyleToSelectedAnnotation()
@@ -665,8 +879,67 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 					})
 				}
 
-				// Text Outline Width & Color (pure icon + swatch)
-				if ss.activeTool == screencap.ToolText {
+				// Text Bold / Italic + Font Family Picker + Outline Width & Color
+				if paramTool == screencap.ToolText {
+					textStyleToggle := func(glyph, a11y, tip string, active bool, italic bool, onToggle func()) {
+						bg := s.Palette.Surface
+						fg := s.Palette.Text
+						if active {
+							bg = s.Palette.Accent
+							fg = s.RGB(255, 255, 255)
+						}
+						txtStyle := s.Of(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(fg))
+						if italic {
+							txtStyle = s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.Italic(true), s.TextColor(fg))
+						}
+						ui.Box().
+							Label(a11y).
+							Tooltip(tip).
+							OnClick(onToggle).
+							Style(
+								s.Width(24), s.Height(24), s.Justify(s.Center), s.Align(s.Center),
+								s.Background(bg), s.Radius(0),
+								s.When(!active, s.Hover(s.Background(s.Palette.SurfaceHover))),
+								s.Cursor(s.CursorPointer),
+							).
+							Children(func() {
+								ui.Text(glyph).Style(txtStyle)
+							})
+					}
+					textStyleToggle("B", "加粗", i18n.T("文字加粗", "Bold Text"), ss.textBold, false, func() {
+						ss.textBold = !ss.textBold
+						ss.applyStyleToSelectedAnnotation()
+						ss.bumpToolbar()
+					})
+					textStyleToggle("I", "斜体", i18n.T("文字斜体", "Italic Text"), ss.textItalic, true, func() {
+						ss.textItalic = !ss.textItalic
+						ss.applyStyleToSelectedAnnotation()
+						ss.bumpToolbar()
+					})
+					ui.Box().
+						Label("字体").
+						Tooltip(fmt.Sprintf("%s: %s", i18n.T("点击或滚轮切换多语言字体", "Click or scroll to switch font family"), ss.fontFamily)).
+						OnClick(func() { ss.cycleFontFamily(1) }).
+						OnScroll(func(se ui.ScrollEvent) bool {
+							if se.DY == 0 {
+								return false
+							}
+							if se.DY < 0 {
+								ss.cycleFontFamily(1)
+							} else {
+								ss.cycleFontFamily(-1)
+							}
+							return true
+						}).
+						Style(
+							s.Padding(0, 6), s.Height(24), s.Justify(s.Center), s.Align(s.Center),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+							s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer),
+						).
+						Children(func() {
+							ui.Text(ss.displayFontLabel()).Style(s.FontSize(11), s.TextColor(s.Palette.Text))
+						})
 					snipSubIconBtn(snipIconText, "文字描边", fmt.Sprintf("%s: %dpx", i18n.T("文字描边宽度（点击循环 0-5px）", "Text Outline Width"), ss.outlineWidth), ss.outlineWidth > 0, func() {
 						ss.outlineWidth = (ss.outlineWidth + 1) % 6
 						ss.applyStyleToSelectedAnnotation()
@@ -771,7 +1044,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 			})
 		}
 
-		// Row 3 (Collapsible): Pure-Icon Utility Strip (toggled via 'More ...' icon)
+		// Row 3 (Collapsible): Utility Strip (toggled via 'More ...' icon)
 		if hasMoreRow {
 			ui.Row().Style(
 				s.Direction(s.Horizontal), s.Padding(1, 2), s.Gap(1), s.Align(s.Center),
@@ -800,6 +1073,13 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 				snipDivider()
 				snipIconBtn(snipIconOCR, "OCR", i18n.T("文字识别 (OCR)", "OCR Text Recognition"), false, false, ss.runQuickOCR)
 				snipIconBtn(snipIconQR, "QR", i18n.T("识别二维码 / 条形码", "Decode QR / Barcode"), false, false, ss.runQuickQR)
+				snipDivider()
+				uikit.ChipButton(
+					ss.exportQualityLabel(),
+					i18n.T("点击切换导出格式与画质（PNG 无损 / JPG 95% / 85% / 70%）", "Cycle export format & quality (PNG Lossless / JPG 95% / 85% / 70%)"),
+					strings.EqualFold(ss.exportFormat, "jpg") || strings.EqualFold(ss.exportFormat, "jpeg"),
+					ss.cycleExportQuality,
+				)
 				snipDivider()
 				snipIconBtn(snipIconSaveAs, "另存", i18n.T("另存为…（手动保存时可自动隐藏截图窗）", "Save As…"), false, false, ss.commitManualSaveAs)
 				snipIconBtn(snipIconShare, "分享", i18n.T("原生分享 (Windows 10+)", "Native Share"), false, false, ss.commitNativeShare)
@@ -853,11 +1133,19 @@ func (ss *snipOverlaySession) buildView() func() {
 					}).
 					Style(s.Width(s.Fill), s.Height(s.Fill), s.Cursor(s.CursorCrosshair), s.Radius(0))
 				ss.bindRepaint(func() { canvasEl.Repaint() })
+				ss.focusCanvasFn = func() {
+					canvasEl.Focus()
+				}
 
 				ui.Dynamic(func() {
 					_ = i18n.LangSignal.Get()
 					_ = ss.toolbarSig.Get()
 					ss.renderFloatingOverlays()
+				})
+
+				ui.Dynamic(func() {
+					_ = ss.textEditSig.Get()
+					ss.renderFloatingTextEditor()
 				})
 			})
 	}

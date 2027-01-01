@@ -32,8 +32,14 @@ type floatingPin struct {
 	lastPosX   int
 	lastPosY   int
 	lastW      int
-	lastH      int
-	hasLastPos bool
+	lastH       int
+	hasLastPos  bool
+	bmpKey      string
+	baseW       int
+	baseH       int
+	transparent bool
+	wlMoveMu    sync.Mutex
+	wlMoveTimer *time.Timer
 
 	// Interactive inline modes on floating pin
 	cropMode      bool
@@ -86,19 +92,29 @@ func (h *pinWindowHost) SetCopyText(fn func(string)) {
 	h.mu.Unlock()
 }
 
-func computePinLogicalSize(item *screencap.PinItem, effBoundsW, effBoundsH int) (int, int) {
-	w, h := effBoundsW, effBoundsH
-	if item.LogicalW > 0 && item.LogicalH > 0 && !item.ThumbnailMode {
-		zoom := item.ZoomPct
-		if zoom <= 0 {
-			zoom = 100
+func computePinLogicalSize(item *screencap.PinItem, baseW, baseH int) (int, int) {
+	if item.ThumbnailMode {
+		tw, th := item.ThumbnailW, item.ThumbnailH
+		if tw <= 0 || th <= 0 {
+			tw, th = 160, 100
 		}
+		return max(48, min(2560, tw)), max(36, min(1600, th))
+	}
+	zoom := item.ZoomPct
+	if zoom <= 0 {
+		zoom = 100
+	}
+	var w, h int
+	if item.LogicalW > 0 && item.LogicalH > 0 {
 		lw, lh := item.LogicalW, item.LogicalH
 		if item.RotationSteps%2 != 0 {
 			lw, lh = lh, lw
 		}
 		w = (lw * zoom) / 100
 		h = (lh * zoom) / 100
+	} else {
+		w = (baseW * zoom) / 100
+		h = (baseH * zoom) / 100
 	}
 	return max(48, min(2560, w)), max(36, min(1600, h))
 }
@@ -466,7 +482,7 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 	}
 
 	return func() {
-		uikit.ApplyRootSurface(ui.Current(), false)
+		uikit.ApplyRootSurface(ui.Current(), fp.transparent)
 		ui.Box().
 			Focusable().
 			AutoFocus().
@@ -698,11 +714,14 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 					})
 					return true
 				}
-				delta := 10
-				if se.DY > 0 {
-					delta = -10
-				}
-				h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.ZoomPct += delta })
+				h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
+					step := max(2, int(math.Round(float64(max(20, p.ZoomPct))*0.08)))
+					if se.DY > 0 {
+						p.ZoomPct -= step
+					} else {
+						p.ZoomPct += step
+					}
+				})
 				return true
 			}).
 			ContextMenu(func(m *ui.Menu) {
@@ -814,12 +833,22 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 				if cur != nil && cur.Selected {
 					bw = 3
 					bc = s.RGB(245, 158, 11)
+				} else if fp.transparent && cur != nil && (cur.AlphaBgMode == "" || cur.AlphaBgMode == screencap.AlphaBgTransparent) && !fp.hoverSig.Get() && !fp.cropMode {
+					bw = 0
 				}
-				return s.Of(uikit.PageFill, s.Position(s.Relative), s.BorderWidth(bw), s.BorderColor(bc), s.Radius(0))
+				bg := s.Background(s.Palette.Background)
+				if fp.transparent {
+					bg = s.Background(s.Transparent)
+				}
+				return s.Of(uikit.PageFill, bg, s.Position(s.Relative), s.BorderWidth(bw), s.BorderColor(bc), s.Radius(0))
 			})).
 			Children(func() {
 				// 1:1 full-bleed draggable pinned image surface
 				var pinCanvas ui.Element
+				canvasBg := s.Background(s.Palette.Background)
+				if fp.transparent {
+					canvasBg = s.Background(s.Transparent)
+				}
 				pinCanvas = ui.Box().
 					Draw(func(p *ui.Painter, r ui.Rect) {
 						fp.lastCanvasBox = r
@@ -831,7 +860,7 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 						}
 					}).
 					DragWindow().
-					Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Radius(0))
+					Style(s.Width(s.Fill), s.Height(s.Fill), canvasBg, s.Radius(0))
 				fp.repaintFn = func() { pinCanvas.Repaint() }
 
 				// Inline Crop Capture Surface / Size Editor / Color Card Editor / Hover Corner Pill
@@ -973,9 +1002,10 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 	}
 	h.mu.Unlock()
 
-	eff := item.EffectiveImage()
-	bmp := ui.NewBitmap(eff)
-	w, hgt := computePinLogicalSize(item, eff.Bounds().Dx(), eff.Bounds().Dy())
+	cacheKey := item.RenderCacheKey()
+	var bmp *ui.Bitmap
+	var baseW, baseH int
+	var hasAlpha bool
 
 	if exists && fp != nil && fp.win != nil {
 		if fp.win.IsDestroyed() {
@@ -985,7 +1015,22 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			return
 		}
 		fp.bmpMu.Lock()
-		fp.bmp = bmp
+		needRebuild := fp.bmp == nil || fp.bmpKey != cacheKey
+		baseW, baseH = fp.baseW, fp.baseH
+		fp.bmpMu.Unlock()
+		if needRebuild {
+			unscaled := item.DisplayUnscaledImage()
+			bmp = ui.NewBitmap(unscaled)
+			baseW, baseH = unscaled.Bounds().Dx(), unscaled.Bounds().Dy()
+			fp.bmpMu.Lock()
+			fp.bmp = bmp
+			fp.bmpKey = cacheKey
+			fp.baseW = baseW
+			fp.baseH = baseH
+			fp.bmpMu.Unlock()
+		}
+		w, hgt := computePinLogicalSize(item, baseW, baseH)
+		fp.bmpMu.Lock()
 		posChanged := !fp.hasLastPos || fp.lastPosX != item.ScreenX || fp.lastPosY != item.ScreenY || fp.lastW != w || fp.lastH != hgt
 		if item.HasScreenPos {
 			fp.lastPosX, fp.lastPosY = item.ScreenX, item.ScreenY
@@ -998,7 +1043,9 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			if fp.win == nil || fp.win.IsDestroyed() {
 				return
 			}
-			fp.revSig.Set(fp.revSig.Peek() + 1)
+			if needRebuild {
+				fp.revSig.Set(fp.revSig.Peek() + 1)
+			}
 			if fp.repaintFn != nil {
 				fp.repaintFn()
 			}
@@ -1009,9 +1056,18 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			fp.win.SetSize(w, hgt)
 			if desktop.NeedsWaylandCompositorMove() && fp.winTitle != "" {
 				if item.HasScreenPos && posChanged {
-					desktop.UpdateWaylandPanelPosition(fp.winTitle, item.ScreenX, item.ScreenY, w, hgt, item.AlwaysOnTop)
-				} else {
-					desktop.SetWaylandWindowKeepAbove(fp.winTitle, item.AlwaysOnTop)
+					// Coalesce rapid zoom/scroll updates so KWin IPC never throttles GPU frame rate.
+					tx, ty, tw, th, ka, title := item.ScreenX, item.ScreenY, w, hgt, item.AlwaysOnTop, fp.winTitle
+					fp.wlMoveMu.Lock()
+					if fp.wlMoveTimer != nil {
+						fp.wlMoveTimer.Stop()
+					}
+					fp.wlMoveTimer = time.AfterFunc(45*time.Millisecond, func() {
+						desktop.UpdateWaylandPanelPosition(title, tx, ty, tw, th, ka)
+					})
+					fp.wlMoveMu.Unlock()
+				} else if needRebuild {
+					go desktop.SetWaylandWindowKeepAbove(fp.winTitle, item.AlwaysOnTop)
 				}
 			}
 			if item.Visible {
@@ -1024,14 +1080,24 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		return
 	}
 
+	unscaled := item.DisplayUnscaledImage()
+	bmp = ui.NewBitmap(unscaled)
+	baseW, baseH = unscaled.Bounds().Dx(), unscaled.Bounds().Dy()
+	hasAlpha = screencap.HasTransparency(unscaled)
+	w, hgt := computePinLogicalSize(item, baseW, baseH)
+
 	winTitle := fmt.Sprintf("myL4uncher Pin [%s]", item.ID)
 	revSig := ui.NewSignal[uint64](1)
 	fp = &floatingPin{
-		id:       item.ID,
-		winTitle: winTitle,
-		revSig:   revSig,
-		hoverSig: ui.NewSignal(false),
-		bmp:      bmp,
+		id:          item.ID,
+		winTitle:    winTitle,
+		revSig:      revSig,
+		hoverSig:    ui.NewSignal(false),
+		bmp:         bmp,
+		bmpKey:      cacheKey,
+		baseW:       baseW,
+		baseH:       baseH,
+		transparent: hasAlpha,
 	}
 
 	id := item.ID
@@ -1079,8 +1145,11 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		UseContentSize: true,
 		Position:       &desktop.Point{X: sx, Y: sy},
 		Frameless:      true,
+		Transparent:    hasAlpha,
+		DisableShadow:  true,
 		AlwaysOnTop:    item.AlwaysOnTop,
 		SkipTaskbar:    true,
+		Hidden:         true,
 		Content:        ui.View(h.buildPinView(id, fp)),
 	})
 	if win == nil {

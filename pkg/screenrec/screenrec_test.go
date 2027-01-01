@@ -7,6 +7,7 @@ import (
 	"image/gif"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,3 +230,66 @@ func TestFFmpegPipeRecorderIfFFmpegInstalled(t *testing.T) {
 	}
 }
 
+func TestRecorderRecoversFromFrameSourcePanic(t *testing.T) {
+	dir := t.TempDir()
+	rec := NewRecorder(nil)
+
+	doneCh := make(chan error, 1)
+	rec.SetCallbacks(nil, func(_ RecordingEntry, err error) {
+		doneCh <- err
+	})
+
+	err := rec.Start(RecordOptions{
+		Mode:      screencap.ModeFullScreen,
+		Format:    FormatGIF,
+		FPS:       10,
+		Quality:   QualityLow,
+		OutputDir: dir,
+		FrameSource: func(context.Context, screencap.CaptureOptions) (*image.NRGBA, error) {
+			panic("simulated capture backend crash")
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	select {
+	case finErr := <-doneCh:
+		if finErr == nil || !strings.Contains(finErr.Error(), "simulated capture backend crash") {
+			t.Fatalf("expected recovered panic error, got %v", finErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovered panic callback")
+	}
+
+	snap := rec.Snapshot()
+	if snap.State != StateIdle {
+		t.Fatalf("expected recorder to return to StateIdle after panic recovery, got %s", snap.State)
+	}
+	if !strings.Contains(snap.LastError, "simulated capture backend crash") {
+		t.Fatalf("expected LastError to contain panic detail, got %q", snap.LastError)
+	}
+}
+
+func TestLiveAnnotationSnapshotAndReplaceState(t *testing.T) {
+	layer := NewLiveAnnotationLayer()
+	layer.AddNormalized(screencap.Annotation{
+		Tool:  screencap.ToolRect,
+		X:     0.1,
+		Y:     0.2,
+		W:     0.3,
+		H:     0.4,
+		Color: screencap.FromNRGBA(color.NRGBA{R: 255, G: 0, B: 0, A: 255}),
+	})
+	items, vis, canUndo := layer.Snapshot()
+	if len(items) != 1 || !vis || !canUndo {
+		t.Fatalf("unexpected snapshot: items=%d vis=%v canUndo=%v", len(items), vis, canUndo)
+	}
+
+	mirror := NewLiveAnnotationLayer()
+	mirror.ReplaceState(items, false, true)
+	mItems, mVis, mCanUndo := mirror.Snapshot()
+	if len(mItems) != 1 || mVis || !mCanUndo {
+		t.Fatalf("unexpected mirrored state: items=%d vis=%v canUndo=%v", len(mItems), mVis, mCanUndo)
+	}
+}

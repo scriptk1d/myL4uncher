@@ -170,11 +170,59 @@ func (l *LiveAnnotationLayer) CanUndo() bool {
 	return ok
 }
 
-// CompositeOnto renders all active live annotations onto a copy of frame.
-func (l *LiveAnnotationLayer) CompositeOnto(frame *image.NRGBA) *image.NRGBA {
-	if frame == nil {
-		return nil
+// Snapshot returns a thread-safe cloned copy of all normalized annotations and visibility flags.
+func (l *LiveAnnotationLayer) Snapshot() (items []screencap.Annotation, visible bool, canUndo bool) {
+	if l == nil {
+		return nil, false, false
 	}
+	l.mu.RLock()
+	items = cloneAnns(l.items)
+	visible = l.visible
+	canUndo = len(l.undoStack) > 0
+	l.mu.RUnlock()
+	return items, visible, canUndo
+}
+
+// ReplaceState replaces the mirrored annotation snapshot without invoking onChange,
+// used to synchronize state from an isolated recording worker process.
+func (l *LiveAnnotationLayer) ReplaceState(items []screencap.Annotation, visible bool, canUndo bool) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.items = cloneAnns(items)
+	l.visible = visible
+	if canUndo && len(l.undoStack) == 0 {
+		l.undoStack = [][]screencap.Annotation{nil}
+	} else if !canUndo {
+		l.undoStack = nil
+	}
+	maxID := 0
+	maxNum := 0
+	for _, it := range l.items {
+		if it.ID > maxID {
+			maxID = it.ID
+		}
+		if it.StepNumber > maxNum {
+			maxNum = it.StepNumber
+		}
+	}
+	l.nextID = maxID + 1
+	l.nextNumber = maxNum + 1
+	l.mu.Unlock()
+}
+
+// CompositeOnto renders all active live annotations onto a copy of frame.
+func (l *LiveAnnotationLayer) CompositeOnto(frame *image.NRGBA) (out *image.NRGBA) {
+	if frame == nil || l == nil {
+		return frame
+	}
+	out = frame
+	defer func() {
+		if recover() != nil {
+			out = frame
+		}
+	}()
 	l.mu.RLock()
 	if !l.visible || len(l.items) == 0 {
 		l.mu.RUnlock()

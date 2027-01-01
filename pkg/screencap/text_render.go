@@ -7,86 +7,449 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 )
 
+// FontOption describes an installed system font available for screenshot text annotations.
+type FontOption struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
 var (
-	sysFontOnce sync.Once
-	sysOTFont   *opentype.Font
+	sysFontListOnce sync.Once
+	sysFontList     []FontOption
+
+	fontCacheMu sync.RWMutex
+	fontCache   = map[string]*opentype.Font{}
+
+	cjkFontOnce sync.Once
+	cjkOTFont   *opentype.Font
+
+	latinFontOnce sync.Once
+	latinOTFont   *opentype.Font
 )
 
-func loadSystemOpenTypeFont() *opentype.Font {
-	sysFontOnce.Do(func() {
-		var candidates []string
+func parseFontFile(path string) *opentype.Font {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	fontCacheMu.RLock()
+	if f, ok := fontCache[path]; ok {
+		fontCacheMu.RUnlock()
+		return f
+	}
+	fontCacheMu.RUnlock()
+
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 256 {
+		return nil
+	}
+	var parsed *opentype.Font
+	if f, err := opentype.Parse(data); err == nil {
+		parsed = f
+	} else if coll, err := opentype.ParseCollection(data); err == nil && coll.NumFonts() > 0 {
+		// Prefer a font in the collection that covers common CJK runes if available.
+		for i := 0; i < coll.NumFonts(); i++ {
+			if f, err := coll.Font(i); err == nil {
+				if parsed == nil {
+					parsed = f
+				}
+				if fontHasRune(f, '中') {
+					parsed = f
+					break
+				}
+			}
+		}
+	}
+	fontCacheMu.Lock()
+	fontCache[path] = parsed
+	fontCacheMu.Unlock()
+	return parsed
+}
+
+func fontHasRune(f *opentype.Font, r rune) bool {
+	if f == nil {
+		return false
+	}
+	var buf sfnt.Buffer
+	idx, err := f.GlyphIndex(&buf, r)
+	return err == nil && idx != 0
+}
+
+func discoverCJKFontPaths() []string {
+	var paths []string
+	switch runtime.GOOS {
+	case "windows":
+		windir := os.Getenv("WINDIR")
+		if windir == "" {
+			windir = `C:\Windows`
+		}
+		paths = []string{
+			filepath.Join(windir, "Fonts", "msyh.ttc"),
+			filepath.Join(windir, "Fonts", "msyh.ttf"),
+			filepath.Join(windir, "Fonts", "simhei.ttf"),
+			filepath.Join(windir, "Fonts", "simsun.ttc"),
+			filepath.Join(windir, "Fonts", "YuGothM.ttc"),
+			filepath.Join(windir, "Fonts", "malgun.ttf"),
+			filepath.Join(windir, "Fonts", "segoeui.ttf"),
+		}
+	case "darwin":
+		paths = []string{
+			"/System/Library/Fonts/PingFang.ttc",
+			"/System/Library/Fonts/STHeiti Light.ttc",
+			"/System/Library/Fonts/Hiragino Sans GB.ttc",
+			"/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+			"/System/Library/Fonts/Helvetica.ttc",
+		}
+	default:
+		if fc, err := exec.LookPath("fc-match"); err == nil {
+			for _, pat := range []string{
+				"sans:lang=zh-cn",
+				"sans:lang=zh-tw",
+				"sans:lang=ja",
+				"sans:lang=ko",
+				"Noto Sans CJK SC",
+				"Source Han Sans CN",
+				"WenQuanYi Micro Hei",
+				"sans",
+			} {
+				if out, err := exec.Command(fc, "-f", "%{file}", pat).Output(); err == nil {
+					if p := strings.TrimSpace(string(out)); p != "" {
+						paths = append(paths, p)
+					}
+				}
+			}
+		}
+		paths = append(paths,
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+			"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+			"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+			"/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+			"/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+			"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+			"/usr/share/fonts/truetype/arphic/uming.ttc",
+			"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+			"/usr/share/fonts/TTF/DejaVuSans.ttf",
+			"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+		)
+	}
+	return paths
+}
+
+func loadCJKFallbackFont() *opentype.Font {
+	cjkFontOnce.Do(func() {
+		var firstValid *opentype.Font
+		for _, p := range discoverCJKFontPaths() {
+			f := parseFontFile(p)
+			if f == nil {
+				continue
+			}
+			if firstValid == nil {
+				firstValid = f
+			}
+			if fontHasRune(f, '中') || fontHasRune(f, 'あ') || fontHasRune(f, '한') {
+				cjkOTFont = f
+				return
+			}
+		}
+		cjkOTFont = firstValid
+	})
+	return cjkOTFont
+}
+
+func loadLatinFallbackFont() *opentype.Font {
+	latinFontOnce.Do(func() {
+		var paths []string
 		switch runtime.GOOS {
 		case "windows":
 			windir := os.Getenv("WINDIR")
 			if windir == "" {
 				windir = `C:\Windows`
 			}
-			candidates = []string{
-				windir + `\Fonts\msyh.ttc`,
-				windir + `\Fonts\msyh.ttf`,
-				windir + `\Fonts\simhei.ttf`,
-				windir + `\Fonts\segoeui.ttf`,
-				windir + `\Fonts\arial.ttf`,
+			paths = []string{
+				filepath.Join(windir, "Fonts", "segoeui.ttf"),
+				filepath.Join(windir, "Fonts", "arial.ttf"),
 			}
 		case "darwin":
-			candidates = []string{
-				"/System/Library/Fonts/PingFang.ttc",
-				"/System/Library/Fonts/STHeiti Light.ttc",
-				"/System/Library/Fonts/Hiragino Sans GB.ttc",
-				"/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+			paths = []string{
 				"/System/Library/Fonts/Helvetica.ttc",
+				"/System/Library/Fonts/SFNS.ttf",
 			}
 		default:
 			if fc, err := exec.LookPath("fc-match"); err == nil {
-				for _, pat := range []string{"sans:lang=zh-cn", "sans:lang=zh", "sans"} {
-					if out, err := exec.Command(fc, "-f", "%{file}", pat).Output(); err == nil {
-						if p := strings.TrimSpace(string(out)); p != "" {
-							candidates = append(candidates, p)
-						}
+				if out, err := exec.Command(fc, "-f", "%{file}", "sans").Output(); err == nil {
+					if p := strings.TrimSpace(string(out)); p != "" {
+						paths = append(paths, p)
 					}
 				}
 			}
-			candidates = append(candidates,
-				"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-				"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-				"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-				"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-				"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-				"/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
-				"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-				"/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+			paths = append(paths,
 				"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 				"/usr/share/fonts/TTF/DejaVuSans.ttf",
 				"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
 			)
 		}
-		for _, p := range candidates {
-			data, err := os.ReadFile(p)
-			if err != nil || len(data) < 256 {
-				continue
-			}
-			if f, err := opentype.Parse(data); err == nil {
-				sysOTFont = f
+		for _, p := range paths {
+			if f := parseFontFile(p); f != nil {
+				latinOTFont = f
 				return
 			}
-			if coll, err := opentype.ParseCollection(data); err == nil && coll.NumFonts() > 0 {
-				if f, err := coll.Font(0); err == nil {
-					sysOTFont = f
-					return
+		}
+		latinOTFont = loadCJKFallbackFont()
+	})
+	return latinOTFont
+}
+
+func loadSystemOpenTypeFont() *opentype.Font {
+	if f := loadCJKFallbackFont(); f != nil {
+		return f
+	}
+	return loadLatinFallbackFont()
+}
+
+// ListSystemFonts enumerates installed TrueType/OpenType font families available for text annotations.
+// Index 0 is always the automatic multilingual CJK+Latin default ("").
+func ListSystemFonts() []FontOption {
+	sysFontListOnce.Do(func() {
+		seen := map[string]struct{}{}
+		var discovered []FontOption
+		addOpt := func(name, path string) {
+			name = strings.TrimSpace(name)
+			path = strings.TrimSpace(path)
+			if name == "" || path == "" {
+				return
+			}
+			ext := strings.ToLower(filepath.Ext(path))
+			if ext != ".ttf" && ext != ".otf" && ext != ".ttc" {
+				return
+			}
+			key := strings.ToLower(name)
+			if _, ok := seen[key]; ok {
+				return
+			}
+			if _, err := os.Stat(path); err != nil {
+				return
+			}
+			seen[key] = struct{}{}
+			discovered = append(discovered, FontOption{Name: name, Path: path})
+		}
+
+		switch runtime.GOOS {
+		case "windows":
+			windir := os.Getenv("WINDIR")
+			if windir == "" {
+				windir = `C:\Windows`
+			}
+			presets := [][2]string{
+				{"Microsoft YaHei", filepath.Join(windir, "Fonts", "msyh.ttc")},
+				{"SimHei", filepath.Join(windir, "Fonts", "simhei.ttf")},
+				{"SimSun", filepath.Join(windir, "Fonts", "simsun.ttc")},
+				{"Segoe UI", filepath.Join(windir, "Fonts", "segoeui.ttf")},
+				{"Consolas", filepath.Join(windir, "Fonts", "consola.ttf")},
+				{"Arial", filepath.Join(windir, "Fonts", "arial.ttf")},
+				{"Times New Roman", filepath.Join(windir, "Fonts", "times.ttf")},
+			}
+			for _, pr := range presets {
+				addOpt(pr[0], pr[1])
+			}
+		case "darwin":
+			presets := [][2]string{
+				{"PingFang SC", "/System/Library/Fonts/PingFang.ttc"},
+				{"Hiragino Sans GB", "/System/Library/Fonts/Hiragino Sans GB.ttc"},
+				{"Helvetica", "/System/Library/Fonts/Helvetica.ttc"},
+				{"Menlo", "/System/Library/Fonts/Menlo.ttc"},
+				{"Times", "/System/Library/Fonts/Times.ttc"},
+			}
+			for _, pr := range presets {
+				addOpt(pr[0], pr[1])
+			}
+		default:
+			if fc, err := exec.LookPath("fc-list"); err == nil {
+				if out, err := exec.Command(fc, ":", "family", "file").Output(); err == nil {
+					for _, ln := range strings.Split(string(out), "\n") {
+						// fc-list output format: "/path/to/font.ttf: Family Name,Alt Name"
+						colon := strings.IndexByte(ln, ':')
+						if colon <= 0 {
+							continue
+						}
+						fpath := strings.TrimSpace(ln[:colon])
+						fams := strings.TrimSpace(ln[colon+1:])
+						if comma := strings.IndexByte(fams, ','); comma > 0 {
+							fams = strings.TrimSpace(fams[:comma])
+						}
+						if c2 := strings.IndexByte(fams, ':'); c2 > 0 {
+							fams = strings.TrimSpace(fams[:c2])
+						}
+						// Prefer regular faces over bold/italic duplicates when scanning.
+						lowPath := strings.ToLower(filepath.Base(fpath))
+						if strings.Contains(lowPath, "italic") || strings.Contains(lowPath, "oblique") || strings.Contains(lowPath, "bold") {
+							continue
+						}
+						addOpt(fams, fpath)
+					}
+				}
+			}
+			for _, p := range discoverCJKFontPaths() {
+				base := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
+				addOpt(base, p)
+			}
+		}
+
+		// Prioritize CJK & common UI/Mono fonts near the top for fast switching.
+		priority := func(name string) int {
+			low := strings.ToLower(name)
+			switch {
+			case strings.Contains(low, "noto sans cjk") || strings.Contains(low, "source han") || strings.Contains(low, "pingfang") || strings.Contains(low, "yahei"):
+				return 0
+			case strings.Contains(low, "wqy") || strings.Contains(low, "wenquanyi") || strings.Contains(low, "cjk") || strings.Contains(low, "han") || strings.Contains(low, "sim"):
+				return 1
+			case strings.Contains(low, "sans") || strings.Contains(low, "inter") || strings.Contains(low, "segoe") || strings.Contains(low, "helvetica"):
+				return 2
+			case strings.Contains(low, "mono") || strings.Contains(low, "code") || strings.Contains(low, "consola") || strings.Contains(low, "menlo"):
+				return 3
+			case strings.Contains(low, "serif") || strings.Contains(low, "times"):
+				return 4
+			default:
+				return 5
+			}
+		}
+		sort.SliceStable(discovered, func(i, j int) bool {
+			pi, pj := priority(discovered[i].Name), priority(discovered[j].Name)
+			if pi != pj {
+				return pi < pj
+			}
+			return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
+		})
+		if len(discovered) > 24 {
+			discovered = discovered[:24]
+		}
+		sysFontList = append([]FontOption{{Name: "Auto", Path: ""}}, discovered...)
+	})
+	return append([]FontOption(nil), sysFontList...)
+}
+
+func loadFontByFamily(family string) *opentype.Font {
+	fam := strings.TrimSpace(family)
+	if fam == "" || strings.EqualFold(fam, "Auto") {
+		return loadSystemOpenTypeFont()
+	}
+	for _, opt := range ListSystemFonts() {
+		if strings.EqualFold(opt.Name, fam) && opt.Path != "" {
+			if f := parseFontFile(opt.Path); f != nil {
+				return f
+			}
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if fc, err := exec.LookPath("fc-match"); err == nil {
+			if out, err := exec.Command(fc, "-f", "%{file}", fam).Output(); err == nil {
+				if f := parseFontFile(strings.TrimSpace(string(out))); f != nil {
+					return f
 				}
 			}
 		}
-	})
-	return sysOTFont
+	}
+	return loadSystemOpenTypeFont()
+}
+
+type faceChain struct {
+	fonts []*opentype.Font
+	faces []font.Face
+}
+
+func openFaceChain(family string, sizePx float64) *faceChain {
+	primary := loadFontByFamily(family)
+	cjk := loadCJKFallbackFont()
+	latin := loadLatinFallbackFont()
+
+	var unique []*opentype.Font
+	add := func(f *opentype.Font) {
+		if f == nil {
+			return
+		}
+		for _, ex := range unique {
+			if ex == f {
+				return
+			}
+		}
+		unique = append(unique, f)
+	}
+	add(primary)
+	add(cjk)
+	add(latin)
+	if len(unique) == 0 {
+		return nil
+	}
+	fc := &faceChain{}
+	for _, f := range unique {
+		face, err := opentype.NewFace(f, &opentype.FaceOptions{Size: sizePx, DPI: 72, Hinting: font.HintingFull})
+		if err == nil {
+			fc.fonts = append(fc.fonts, f)
+			fc.faces = append(fc.faces, face)
+		}
+	}
+	if len(fc.faces) == 0 {
+		return nil
+	}
+	return fc
+}
+
+func (fc *faceChain) Close() {
+	if fc == nil {
+		return
+	}
+	for _, f := range fc.faces {
+		_ = f.Close()
+	}
+}
+
+func (fc *faceChain) faceForRune(r rune) font.Face {
+	for i, ot := range fc.fonts {
+		if fontHasRune(ot, r) {
+			return fc.faces[i]
+		}
+	}
+	return fc.faces[0]
+}
+
+func (fc *faceChain) measureLine(line string) fixed.Int26_6 {
+	var total fixed.Int26_6
+	for _, r := range line {
+		face := fc.faceForRune(r)
+		if adv, ok := face.GlyphAdvance(r); ok {
+			total += adv
+		}
+	}
+	return total
+}
+
+func (fc *faceChain) drawLine(dst *image.NRGBA, startX, baselineY int, line string, col color.NRGBA) {
+	src := image.NewUniform(col)
+	dot := fixed.P(startX, baselineY)
+	for _, r := range line {
+		face := fc.faceForRune(r)
+		dr, mask, maskp, adv, ok := face.Glyph(dot, r)
+		if ok {
+			draw.DrawMask(dst, dr, src, image.Point{}, mask, maskp, draw.Over)
+		}
+		dot.X += adv
+	}
 }
 
 // drawCenteredBadgeGlyph draws a crisp anti-aliased OpenType number centered inside a step badge disc.
@@ -127,32 +490,41 @@ func textFontSizePx(scale int) float64 {
 	return float64(10 + s*5)
 }
 
+func effectiveTextFontSizePx(a Annotation) float64 {
+	if a.FontSizePx >= 8 {
+		return math.Min(160, a.FontSizePx)
+	}
+	return textFontSizePx(a.FontScale)
+}
+
 // measureRichText returns pixel (width, height) for rendering txt at fontScale with padding.
 func measureRichText(txt string, fontScale int) (int, int) {
+	return measureRichTextForAnnotation(Annotation{Text: txt, FontScale: fontScale})
+}
+
+func measureRichTextForAnnotation(a Annotation) (int, int) {
+	txt := a.Text
 	if txt == "" {
 		txt = "Note"
 	}
 	lines := strings.Split(strings.ReplaceAll(txt, "\r\n", "\n"), "\n")
 	padX, padY := 8, 6
+	sz := effectiveTextFontSizePx(a)
 
-	if ot := loadSystemOpenTypeFont(); ot != nil {
-		sz := textFontSizePx(fontScale)
-		if face, err := opentype.NewFace(ot, &opentype.FaceOptions{Size: sz, DPI: 72, Hinting: font.HintingFull}); err == nil {
-			defer face.Close()
-			d := &font.Drawer{Face: face}
-			maxW := 0
-			for _, ln := range lines {
-				adv := d.MeasureString(ln).Ceil()
-				if adv > maxW {
-					maxW = adv
-				}
+	if fc := openFaceChain(a.FontFamily, sz); fc != nil {
+		defer fc.Close()
+		maxW := 0
+		for _, ln := range lines {
+			adv := fc.measureLine(ln).Ceil()
+			if adv > maxW {
+				maxW = adv
 			}
-			lineH := int(math.Ceil(sz * 1.32))
-			return max(24, maxW+padX*2), max(20, len(lines)*lineH+padY*2)
 		}
+		lineH := int(math.Ceil(sz * 1.35))
+		return max(24, maxW+padX*2), max(20, len(lines)*lineH+padY*2)
 	}
 
-	scale := clampInt(fontScale, 1, 6)
+	scale := clampInt(a.FontScale, 1, 6)
 	maxCols := 4
 	for _, ln := range lines {
 		if n := len([]rune(ln)); n > maxCols {
@@ -162,19 +534,18 @@ func measureRichText(txt string, fontScale int) (int, int) {
 	return maxCols*6*scale + padX*2, len(lines)*(9*scale) + padY*2
 }
 
-// drawRichTextAnnotation renders Unicode/CJK text with optional background fill,
-// custom stroke outline color & width, and arbitrary rotation.
+// drawRichTextAnnotation renders multilingual Unicode/CJK text with selectable font family,
+// automatic per-rune CJK fallback, optional background fill, custom stroke outline, and rotation.
 func drawRichTextAnnotation(dst *image.NRGBA, a Annotation, fg color.NRGBA) {
 	txt := a.Text
 	if txt == "" {
 		txt = "Note"
 	}
 	lines := strings.Split(strings.ReplaceAll(txt, "\r\n", "\n"), "\n")
-	scale := clampInt(a.FontScale, 1, 8)
 	outlineW := clampInt(int(math.Round(a.OutlineWidth)), 0, 8)
 	outlineCol := a.OutlineColor.ToNRGBA()
 
-	tw, th := measureRichText(txt, scale)
+	tw, th := measureRichTextForAnnotation(a)
 	margin := outlineW + 4
 	bufW := tw + margin*2
 	bufH := th + margin*2
@@ -199,44 +570,57 @@ func drawRichTextAnnotation(dst *image.NRGBA, a Annotation, fg color.NRGBA) {
 
 	const padX, padY = 8, 6
 	renderedOT := false
-	if ot := loadSystemOpenTypeFont(); ot != nil {
-		sz := textFontSizePx(scale)
-		if face, err := opentype.NewFace(ot, &opentype.FaceOptions{Size: sz, DPI: 72, Hinting: font.HintingFull}); err == nil {
-			defer face.Close()
-			metrics := face.Metrics()
-			ascent := metrics.Ascent.Ceil()
-			lineH := int(math.Ceil(sz * 1.32))
-			drawPass := func(dx, dy int, col color.NRGBA) {
-				d := &font.Drawer{
-					Dst:  buf,
-					Src:  image.NewUniform(col),
-					Face: face,
-				}
-				for idx, ln := range lines {
-					d.Dot = fixed.P(margin+padX+dx, margin+padY+ascent+idx*lineH+dy)
-					d.DrawString(ln)
+	sz := effectiveTextFontSizePx(a)
+	if fc := openFaceChain(a.FontFamily, sz); fc != nil {
+		defer fc.Close()
+		ascent := fc.faces[0].Metrics().Ascent.Ceil()
+		lineH := int(math.Ceil(sz * 1.35))
+		drawTextLayer := func(target *image.NRGBA, dx, dy int, col color.NRGBA) {
+			for idx, ln := range lines {
+				fc.drawLine(target, margin+padX+dx, margin+padY+ascent+idx*lineH+dy, ln, col)
+				if a.TextBold {
+					fc.drawLine(target, margin+padX+dx+1, margin+padY+ascent+idx*lineH+dy, ln, col)
 				}
 			}
-			if outlineW > 0 && outlineCol.A > 0 {
-				for oy := -outlineW; oy <= outlineW; oy++ {
-					for ox := -outlineW; ox <= outlineW; ox++ {
-						if ox == 0 && oy == 0 {
-							continue
+		}
+		textLayer := buf
+		if a.TextItalic {
+			textLayer = image.NewNRGBA(image.Rect(0, 0, bufW, bufH))
+		}
+		if outlineW > 0 && outlineCol.A > 0 {
+			for oy := -outlineW; oy <= outlineW; oy++ {
+				for ox := -outlineW; ox <= outlineW; ox++ {
+					if ox == 0 && oy == 0 {
+						continue
+					}
+					if ox*ox+oy*oy > outlineW*outlineW+1 {
+						continue
+					}
+					drawTextLayer(textLayer, ox, oy, outlineCol)
+				}
+			}
+		}
+		drawTextLayer(textLayer, 0, 0, fg)
+		if a.TextItalic {
+			cy := float64(bufH) * 0.5
+			for y := 0; y < bufH; y++ {
+				shear := -0.22 * (float64(y) - cy)
+				for x := 0; x < bufW; x++ {
+					sx := int(math.Round(float64(x) - shear))
+					if sx >= 0 && sx < bufW {
+						c := textLayer.NRGBAAt(sx, y)
+						if c.A > 0 {
+							blendPixel(buf, x, y, c)
 						}
-						if ox*ox+oy*oy > outlineW*outlineW+1 {
-							continue
-						}
-						drawPass(ox, oy, outlineCol)
 					}
 				}
 			}
-			drawPass(0, 0, fg)
-			renderedOT = true
 		}
+		renderedOT = true
 	}
 
 	if !renderedOT {
-		bScale := clampInt(scale, 1, 6)
+		bScale := clampInt(a.FontScale, 1, 6)
 		for idx, ln := range lines {
 			drawBitmapText(buf, margin+padX, margin+padY+idx*(9*bScale), ln, bScale, fg, outlineCol, outlineW)
 		}
