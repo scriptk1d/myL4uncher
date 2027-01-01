@@ -37,6 +37,7 @@ type recOverlayHost struct {
 	win             *desktop.Window
 	canvasReady     bool
 	canvasEl        ui.Element
+	repaintPending  bool
 	revSig          *ui.Signal[uint64]
 	toolSig         *ui.Signal[screencap.ToolKind]
 	colorSig        *ui.Signal[color.NRGBA]
@@ -59,26 +60,40 @@ func newRecOverlayHost(layer *pkgrec.LiveAnnotationLayer) *recOverlayHost {
 	}
 }
 
-// Repaint requests a repaint of the live recording overlay window if open.
+// Repaint requests a non-blocking coalesced repaint of the live recording overlay window if open.
+// Safe to call from any goroutine or from inside GTK pointer/key handlers without deadlocking.
 func (h *recOverlayHost) Repaint() {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	w := h.win
-	ready := h.canvasReady
-	el := h.canvasEl
-	h.mu.Unlock()
-	if w == nil || w.IsDestroyed() {
+	if w == nil || w.IsDestroyed() || h.repaintPending {
+		h.mu.Unlock()
 		return
 	}
-	w.Update(func() {
-		defer safeRecover("recOverlayHost.Repaint")
-		if ready {
-			el.Repaint()
-		}
-		h.revSig.Set(h.revSig.Peek() + 1)
-	})
+	h.repaintPending = true
+	h.mu.Unlock()
+
+	go func() {
+		defer safeRecover("recOverlayHost.Repaint.async")
+		desktop.RunOnMain(func() {
+			defer safeRecover("recOverlayHost.Repaint.main")
+			h.mu.Lock()
+			h.repaintPending = false
+			curW := h.win
+			ready := h.canvasReady
+			el := h.canvasEl
+			h.mu.Unlock()
+			if curW == nil || curW.IsDestroyed() {
+				return
+			}
+			if ready {
+				el.Repaint()
+			}
+			h.revSig.Set(h.revSig.Peek() + 1)
+		})
+	}()
 }
 
 func (h *recOverlayHost) applyClickThrough(w *desktop.Window, enabled bool) {
@@ -105,7 +120,6 @@ func (h *recOverlayHost) buildView() func() {
 		var canvasEl ui.Element
 		ui.Column().
 			Focusable().
-			AutoFocus().
 			OnKey(func(ev ui.KeyEvent) bool {
 				defer safeRecover("recOverlayHost.OnKey")
 				if (ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0) && ev.Key == ui.KeyZ {
@@ -116,7 +130,8 @@ func (h *recOverlayHost) buildView() func() {
 					return true
 				}
 				if ev.Key == ui.KeyEscape {
-					h.Close()
+					// Defer close to next main-loop tick so we never re-enter RunOnMain inside GTK key dispatch.
+					go h.Close()
 					return true
 				}
 				return false
@@ -188,7 +203,7 @@ func (h *recOverlayHost) buildView() func() {
 							h.mu.Unlock()
 							h.applyClickThrough(w, next)
 						})
-						uikit.ChipButton("×", "", false, func() { h.Close() })
+						uikit.ChipButton("×", "", false, func() { go h.Close() })
 					})
 				})
 
@@ -291,70 +306,82 @@ func (h *recOverlayHost) buildView() func() {
 	}
 }
 
+func (h *recOverlayHost) closeMain() {
+	defer safeRecover("recOverlayHost.closeMain")
+	h.mu.Lock()
+	w := h.win
+	h.win = nil
+	h.canvasReady = false
+	h.repaintPending = false
+	h.mu.Unlock()
+	if w != nil && !w.IsDestroyed() {
+		w.Close()
+	}
+}
+
+func (h *recOverlayHost) toggleMain() {
+	defer safeRecover("recOverlayHost.toggleMain")
+	h.mu.Lock()
+	existing := h.win
+	h.mu.Unlock()
+	if existing != nil && !existing.IsDestroyed() {
+		// Call closeMain directly (never h.Close -> desktop.RunOnMain) since we are already on the main thread.
+		h.closeMain()
+		return
+	}
+	h.clickThroughSig.Set(false)
+	// On Wayland, keep SkipTaskbar=false so the live annotation window uses an XDG toplevel instead of
+	// creating a second conflicting wlr-layer-shell surface alongside the floating recording HUD bar.
+	skipTaskbar := !desktop.IsWaylandSession()
+	win := desktop.NewWindow(desktop.WindowOptions{
+		Title:         "Live Recording Annotations",
+		Width:         960,
+		Height:        580,
+		Frameless:     true,
+		Transparent:   true,
+		DisableShadow: true,
+		AlwaysOnTop:   true,
+		SkipTaskbar:   skipTaskbar,
+		Hidden:        true,
+		Content:       ui.View(h.buildView()),
+	})
+	if win == nil {
+		return
+	}
+	if runtime.GOOS != "linux" {
+		win.SetVisibleOnAllWorkspaces(true)
+	}
+	win.OnClosed(func() {
+		h.mu.Lock()
+		if h.win == win {
+			h.win = nil
+			h.canvasReady = false
+			h.repaintPending = false
+		}
+		h.mu.Unlock()
+	})
+	h.mu.Lock()
+	h.win = win
+	h.mu.Unlock()
+	win.Show()
+}
+
 // Toggle opens or closes the native always-on-top live recording annotation overlay window.
+// Must be called from a background goroutine (never synchronously inside a GTK main-thread callback).
 func (h *recOverlayHost) Toggle() {
 	if h == nil {
 		return
 	}
-	desktop.RunOnMain(func() {
-		defer safeRecover("recOverlayHost.Toggle")
-		h.mu.Lock()
-		existing := h.win
-		h.mu.Unlock()
-		if existing != nil && !existing.IsDestroyed() {
-			h.Close()
-			return
-		}
-		h.clickThroughSig.Set(false)
-		win := desktop.NewWindow(desktop.WindowOptions{
-			Title:         "Live Recording Annotations",
-			Width:         960,
-			Height:        580,
-			Frameless:     true,
-			Transparent:   true,
-			DisableShadow: true,
-			AlwaysOnTop:   true,
-			SkipTaskbar:   true,
-			Hidden:        true,
-			Content:       ui.View(h.buildView()),
-		})
-		if win == nil {
-			return
-		}
-		if runtime.GOOS != "linux" {
-			win.SetVisibleOnAllWorkspaces(true)
-		}
-		win.OnClosed(func() {
-			h.mu.Lock()
-			if h.win == win {
-				h.win = nil
-				h.canvasReady = false
-			}
-			h.mu.Unlock()
-		})
-		h.mu.Lock()
-		h.win = win
-		h.mu.Unlock()
-		win.Show()
-	})
+	desktop.RunOnMain(h.toggleMain)
 }
 
 // Close closes the live recording overlay window if open.
+// Must be called from a background goroutine (never synchronously inside a GTK main-thread callback).
 func (h *recOverlayHost) Close() {
 	if h == nil {
 		return
 	}
-	desktop.RunOnMain(func() {
-		defer safeRecover("recOverlayHost.Close")
-		h.mu.Lock()
-		w := h.win
-		h.win = nil
-		h.canvasReady = false
-		h.mu.Unlock()
-		if w != nil && !w.IsDestroyed() {
-			w.Close()
-		}
-	})
+	desktop.RunOnMain(h.closeMain)
 }
 
 // recHudHost renders a compact always-on-top floating recording HUD bar while recording is active,
@@ -363,32 +390,84 @@ type recHudHost struct {
 	rec     *pkgrec.Recorder
 	overlay *recOverlayHost
 
-	mu      sync.Mutex
-	win     *desktop.Window
-	snapSig *ui.Signal[pkgrec.StatusSnapshot]
+	mu          sync.Mutex
+	enabled     bool
+	win         *desktop.Window
+	snapSig     *ui.Signal[pkgrec.StatusSnapshot]
+	pendingSnap pkgrec.StatusSnapshot
+	hasPending  bool
+	draining    bool
+	dispatchFn  func(func()) // defaults to desktop.RunOnMain; overridable in unit tests
 }
 
 func newRecHudHost(rec *pkgrec.Recorder, overlay *recOverlayHost) *recHudHost {
 	return &recHudHost{
-		rec:     rec,
-		overlay: overlay,
-		snapSig: ui.NewSignal(pkgrec.StatusSnapshot{State: pkgrec.StateIdle}),
+		rec:        rec,
+		overlay:    overlay,
+		enabled:    true,
+		snapSig:    ui.NewSignal(pkgrec.StatusSnapshot{State: pkgrec.StateIdle}),
+		dispatchFn: desktop.RunOnMain,
 	}
 }
 
+// SetEnabled controls whether the floating HUD bar opens during active recordings.
+func (h *recHudHost) SetEnabled(enabled bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.enabled = enabled
+	hasWin := h.win != nil && !h.win.IsDestroyed()
+	h.mu.Unlock()
+	if !enabled && hasWin {
+		go h.Close()
+	}
+}
+
+// Sync coalesces recording telemetry snapshots without ever blocking the recorder goroutine.
 func (h *recHudHost) Sync(snap pkgrec.StatusSnapshot) {
 	if h == nil {
 		return
 	}
-	desktop.RunOnMain(func() {
-		defer safeRecover("recHudHost.Sync")
-		h.snapSig.Set(snap)
-		if snap.State == pkgrec.StateIdle {
-			h.closeLockedMain()
-			return
+	h.mu.Lock()
+	h.pendingSnap = snap
+	h.hasPending = true
+	if h.draining {
+		h.mu.Unlock()
+		return
+	}
+	h.draining = true
+	dispatch := h.dispatchFn
+	h.mu.Unlock()
+
+	if dispatch == nil {
+		dispatch = desktop.RunOnMain
+	}
+	go func() {
+		defer safeRecover("recHudHost.Sync.drain")
+		for {
+			h.mu.Lock()
+			if !h.hasPending {
+				h.draining = false
+				h.mu.Unlock()
+				return
+			}
+			next := h.pendingSnap
+			h.hasPending = false
+			enabled := h.enabled
+			h.mu.Unlock()
+
+			dispatch(func() {
+				defer safeRecover("recHudHost.Sync.main")
+				h.snapSig.Set(next)
+				if next.State == pkgrec.StateIdle || !enabled {
+					h.closeLockedMain()
+					return
+				}
+				h.ensureOpenMain()
+			})
 		}
-		h.ensureOpenMain()
-	})
+	}()
 }
 
 func (h *recHudHost) ensureOpenMain() {
@@ -448,7 +527,13 @@ func (h *recHudHost) Close() {
 	if h == nil {
 		return
 	}
-	desktop.RunOnMain(func() {
+	h.mu.Lock()
+	dispatch := h.dispatchFn
+	h.mu.Unlock()
+	if dispatch == nil {
+		dispatch = desktop.RunOnMain
+	}
+	dispatch(func() {
 		defer safeRecover("recHudHost.Close")
 		h.closeLockedMain()
 	})
@@ -482,7 +567,7 @@ func (h *recHudHost) buildView() func() {
 					label = fmt.Sprintf("❚❚ %s", formatHudDuration(snap.Elapsed))
 					tone = components.ToneWarning
 				case pkgrec.StateFinalizing:
-					label = i18n.T("保存中…", "Saving…")
+					label = i18n.T("正在停止并保存…", "Stopping & saving…")
 					tone = components.ToneAccent
 				default:
 					label = fmt.Sprintf("● %s · %df", formatHudDuration(snap.Elapsed), snap.FrameCount)
@@ -494,19 +579,28 @@ func (h *recHudHost) buildView() func() {
 					if snap.State == pkgrec.StatePaused {
 						uikit.ChipButton(i18n.T("继续", "Resume"), "", false, func() {
 							if h.rec != nil {
-								h.rec.Resume()
+								go func() {
+									defer safeRecover("recHudHost.Resume")
+									h.rec.Resume()
+								}()
 							}
 						})
 					} else if snap.State == pkgrec.StateRecording {
 						uikit.ChipButton(i18n.T("暂停", "Pause"), "", false, func() {
 							if h.rec != nil {
-								h.rec.Pause()
+								go func() {
+									defer safeRecover("recHudHost.Pause")
+									h.rec.Pause()
+								}()
 							}
 						})
 					}
 				}
-				if h.overlay != nil {
-					uikit.ChipButton(i18n.T("标注", "Draw"), "", false, func() { h.overlay.Toggle() })
+				if h.overlay != nil && !isFinalizing {
+					uikit.ChipButton(i18n.T("标注", "Draw"), "", false, func() {
+						// Always dispatch Toggle asynchronously off the GTK click handler so RunOnMain never deadlocks.
+						go h.overlay.Toggle()
+					})
 				}
 				if !isFinalizing {
 					uikit.PrimaryButtonSM(i18n.T("停止", "Stop"), func() {

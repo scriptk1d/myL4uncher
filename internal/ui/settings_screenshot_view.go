@@ -15,88 +15,146 @@ import (
 )
 
 type screenshotSettingsState struct {
-	autoSave        *ui.Signal[bool]
-	autoSaveDir     *ui.Signal[string]
-	autoSaveTpl     *ui.Signal[string]
-	autoSaveFmt     *ui.Signal[string]
-	quickSaveDir    *ui.Signal[string]
-	quickSaveTpl    *ui.Signal[string]
-	quickSaveFmt    *ui.Signal[string]
-	defaultUnit     *ui.Signal[string]
-	defaultDelay    *ui.Signal[string]
-	includeCursor   *ui.Signal[bool]
-	hideManualSave  *ui.Signal[bool]
-	shadowEnabled   *ui.Signal[bool]
-	cornerRadius    *ui.Signal[string]
-	thumbW          *ui.Signal[string]
-	thumbH          *ui.Signal[string]
-	pinAllWS        *ui.Signal[bool]
-	extCmd          *ui.Signal[string]
-	magEnabled      *ui.Signal[bool]
-	magStyle        *ui.Signal[string]
-	magZoom         *ui.Signal[string]
-	magGrid         *ui.Signal[bool]
-	magCrosshair    *ui.Signal[bool]
-	magColorFmt     *ui.Signal[string]
-	hcEnabled       *ui.Signal[bool]
-	hcDwellMs       *ui.Signal[string]
-	hcTopLeft       *ui.Signal[string]
-	hcTopRight      *ui.Signal[string]
-	hcBottomLeft    *ui.Signal[string]
-	hcBottomRight   *ui.Signal[string]
-	palPenCount     *ui.Signal[int]
-	palAddHex       *ui.Signal[string]
-	palShareJSON    *ui.Signal[string]
-	palRev          *ui.Signal[uint64]
-	ignoreScope     *ui.Signal[string]
-	ignoreAppsInput *ui.Signal[string]
-	ignoreRev       *ui.Signal[uint64]
+	autoSave          *ui.Signal[bool]
+	autoSaveDir       *ui.Signal[string]
+	autoSaveTpl       *ui.Signal[string]
+	autoSaveFmt       *ui.Signal[string]
+	quickSaveDir      *ui.Signal[string]
+	quickSaveTpl      *ui.Signal[string]
+	quickSaveFmt      *ui.Signal[string]
+	defaultUnit       *ui.Signal[string]
+	defaultDelay      *ui.Signal[string]
+	includeCursor     *ui.Signal[bool]
+	hideManualSave    *ui.Signal[bool]
+	shadowEnabled     *ui.Signal[bool]
+	shadowRadius      *ui.Signal[string]
+	shadowBorderW     *ui.Signal[string]
+	cornerRadius      *ui.Signal[string]
+	exportQuality     *ui.Signal[string]
+	textFontFamily    *ui.Signal[string]
+	fontFilter        *ui.Signal[string]
+	fontPickerOpen    *ui.Signal[bool]
+	defaultTextSize   *ui.Signal[string]
+	defaultStrokeW    *ui.Signal[string]
+	defaultOutlineW   *ui.Signal[string]
+	historyMaxItems   *ui.Signal[string]
+	autoDetectQR      *ui.Signal[bool]
+	autoDetectWin     *ui.Signal[bool]
+	thumbW            *ui.Signal[string]
+	thumbH            *ui.Signal[string]
+	pinAllWS          *ui.Signal[bool]
+	extCmd            *ui.Signal[string]
+	magEnabled        *ui.Signal[bool]
+	magStyle          *ui.Signal[string]
+	magZoom           *ui.Signal[string]
+	magSize           *ui.Signal[string]
+	magGrid           *ui.Signal[bool]
+	magCrosshair      *ui.Signal[bool]
+	magColorFmt       *ui.Signal[string]
+	hcEnabled         *ui.Signal[bool]
+	hcDwellMs         *ui.Signal[string]
+	hcTopLeft         *ui.Signal[string]
+	hcTopRight        *ui.Signal[string]
+	hcBottomLeft      *ui.Signal[string]
+	hcBottomRight     *ui.Signal[string]
+	recSaveDir        *ui.Signal[string]
+	recFormat         *ui.Signal[string]
+	recFPS            *ui.Signal[string]
+	recQuality        *ui.Signal[string]
+	recDelay          *ui.Signal[string]
+	recCursor         *ui.Signal[bool]
+	recAudio          *ui.Signal[bool]
+	recBackend        *ui.Signal[string]
+	recShowHUD        *ui.Signal[bool]
+	palPenCount       *ui.Signal[int]
+	palAddHex         *ui.Signal[string]
+	palShareJSON      *ui.Signal[string]
+	palRev            *ui.Signal[uint64]
+	ignoreScope       *ui.Signal[string]
+	ignoreAppsInput   *ui.Signal[string]
+	ignoreRev         *ui.Signal[uint64]
 }
 
 func newScreenshotSettingsState(cfg store.Config) screenshotSettingsState {
 	sc := cfg.Screenshot
 	hc := cfg.HotCorners
+	rc := cfg.ScreenRec
 	penCount := 5
 	if sc.Palette != nil {
 		penCount = sc.Palette.EffectivePenCount()
 	}
+	fontFam := strings.TrimSpace(sc.TextFontFamily)
+	if fontFam == "" {
+		fontFam = "Auto"
+	}
+	qualStr := "100"
+	switch {
+	case sc.ExportQuality <= 75:
+		qualStr = "70"
+	case sc.ExportQuality <= 88:
+		qualStr = "85"
+	case sc.ExportQuality < 100:
+		qualStr = "95"
+	}
 	return screenshotSettingsState{
-		autoSave:        ui.NewSignal(sc.AutoSave),
-		autoSaveDir:     ui.NewSignal(sc.AutoSaveDir),
-		autoSaveTpl:     ui.NewSignal(sc.AutoSaveTemplate),
-		autoSaveFmt:     ui.NewSignal(sc.AutoSaveFormat),
-		quickSaveDir:    ui.NewSignal(cfg.ScreenshotSaveDir),
-		quickSaveTpl:    ui.NewSignal(sc.QuickSaveTemplate),
-		quickSaveFmt:    ui.NewSignal(sc.QuickSaveFormat),
-		defaultUnit:     ui.NewSignal(sc.DefaultUnit),
-		defaultDelay:    ui.NewSignal(strconv.Itoa(sc.DefaultDelaySec)),
-		includeCursor:   ui.NewSignal(sc.IncludeCursor),
-		hideManualSave:  ui.NewSignal(sc.HideOnManualSave),
-		shadowEnabled:   ui.NewSignal(sc.ShadowEnabled),
-		cornerRadius:    ui.NewSignal(strconv.Itoa(sc.CornerRadius)),
-		thumbW:          ui.NewSignal(strconv.Itoa(sc.DefaultThumbW)),
-		thumbH:          ui.NewSignal(strconv.Itoa(sc.DefaultThumbH)),
-		pinAllWS:        ui.NewSignal(sc.PinAllWorkspaces),
-		extCmd:          ui.NewSignal(cfg.ScreenshotExtCmd),
-		magEnabled:      ui.NewSignal(sc.Magnifier.Enabled),
-		magStyle:        ui.NewSignal(sc.Magnifier.Style),
-		magZoom:         ui.NewSignal(strconv.Itoa(sc.Magnifier.Zoom)),
-		magGrid:         ui.NewSignal(sc.Magnifier.ShowGrid),
-		magCrosshair:    ui.NewSignal(sc.Magnifier.ShowCrosshair),
-		magColorFmt:     ui.NewSignal(sc.Magnifier.ColorFormat),
-		hcEnabled:       ui.NewSignal(hc.Enabled),
-		hcDwellMs:       ui.NewSignal(strconv.Itoa(hc.DwellMs)),
-		hcTopLeft:       ui.NewSignal(hc.TopLeft),
-		hcTopRight:      ui.NewSignal(hc.TopRight),
-		hcBottomLeft:    ui.NewSignal(hc.BottomLeft),
-		hcBottomRight:   ui.NewSignal(hc.BottomRight),
-		palPenCount:     ui.NewSignal(penCount),
-		palAddHex:       ui.NewSignal("#38BDF8"),
-		palShareJSON:    ui.NewSignal(""),
-		palRev:          ui.NewSignal[uint64](1),
-		ignoreScope:     ui.NewSignal("*"),
-		ignoreAppsInput: ui.NewSignal(strings.Join(cfg.ShortcutIgnoreApps["*"], ", ")),
-		ignoreRev:       ui.NewSignal[uint64](1),
+		autoSave:          ui.NewSignal(sc.AutoSave),
+		autoSaveDir:       ui.NewSignal(sc.AutoSaveDir),
+		autoSaveTpl:       ui.NewSignal(sc.AutoSaveTemplate),
+		autoSaveFmt:       ui.NewSignal(sc.AutoSaveFormat),
+		quickSaveDir:      ui.NewSignal(cfg.ScreenshotSaveDir),
+		quickSaveTpl:      ui.NewSignal(sc.QuickSaveTemplate),
+		quickSaveFmt:      ui.NewSignal(sc.QuickSaveFormat),
+		defaultUnit:       ui.NewSignal(sc.DefaultUnit),
+		defaultDelay:      ui.NewSignal(strconv.Itoa(sc.DefaultDelaySec)),
+		includeCursor:     ui.NewSignal(sc.IncludeCursor),
+		hideManualSave:    ui.NewSignal(sc.HideOnManualSave),
+		shadowEnabled:     ui.NewSignal(sc.ShadowEnabled),
+		shadowRadius:      ui.NewSignal(strconv.Itoa(sc.ShadowRadius)),
+		shadowBorderW:     ui.NewSignal(strconv.Itoa(sc.ShadowBorderWidth)),
+		cornerRadius:      ui.NewSignal(strconv.Itoa(sc.CornerRadius)),
+		exportQuality:     ui.NewSignal(qualStr),
+		textFontFamily:    ui.NewSignal(fontFam),
+		fontFilter:        ui.NewSignal(""),
+		fontPickerOpen:    ui.NewSignal(false),
+		defaultTextSize:   ui.NewSignal(strconv.Itoa(sc.DefaultTextSize)),
+		defaultStrokeW:    ui.NewSignal(strconv.Itoa(sc.DefaultStrokeWidth)),
+		defaultOutlineW:   ui.NewSignal(strconv.Itoa(sc.DefaultOutlineWidth)),
+		historyMaxItems:   ui.NewSignal(strconv.Itoa(sc.HistoryMaxItems)),
+		autoDetectQR:      ui.NewSignal(sc.AutoDetectQR),
+		autoDetectWin:     ui.NewSignal(sc.AutoDetectWindows),
+		thumbW:            ui.NewSignal(strconv.Itoa(sc.DefaultThumbW)),
+		thumbH:            ui.NewSignal(strconv.Itoa(sc.DefaultThumbH)),
+		pinAllWS:          ui.NewSignal(sc.PinAllWorkspaces),
+		extCmd:            ui.NewSignal(cfg.ScreenshotExtCmd),
+		magEnabled:        ui.NewSignal(sc.Magnifier.Enabled),
+		magStyle:          ui.NewSignal(sc.Magnifier.Style),
+		magZoom:           ui.NewSignal(strconv.Itoa(sc.Magnifier.Zoom)),
+		magSize:           ui.NewSignal(strconv.Itoa(sc.Magnifier.Size)),
+		magGrid:           ui.NewSignal(sc.Magnifier.ShowGrid),
+		magCrosshair:      ui.NewSignal(sc.Magnifier.ShowCrosshair),
+		magColorFmt:       ui.NewSignal(sc.Magnifier.ColorFormat),
+		hcEnabled:         ui.NewSignal(hc.Enabled),
+		hcDwellMs:         ui.NewSignal(strconv.Itoa(hc.DwellMs)),
+		hcTopLeft:         ui.NewSignal(hc.TopLeft),
+		hcTopRight:        ui.NewSignal(hc.TopRight),
+		hcBottomLeft:      ui.NewSignal(hc.BottomLeft),
+		hcBottomRight:     ui.NewSignal(hc.BottomRight),
+		recSaveDir:        ui.NewSignal(cfg.ScreenRecSaveDir),
+		recFormat:         ui.NewSignal(rc.DefaultFormat),
+		recFPS:            ui.NewSignal(strconv.Itoa(rc.DefaultFPS)),
+		recQuality:        ui.NewSignal(rc.DefaultQuality),
+		recDelay:          ui.NewSignal(strconv.Itoa(rc.DefaultDelaySec)),
+		recCursor:         ui.NewSignal(rc.IncludeCursor),
+		recAudio:          ui.NewSignal(rc.RecordAudio),
+		recBackend:        ui.NewSignal(rc.BackendPreference),
+		recShowHUD:        ui.NewSignal(rc.ShowFloatingHUD),
+		palPenCount:       ui.NewSignal(penCount),
+		palAddHex:         ui.NewSignal("#38BDF8"),
+		palShareJSON:      ui.NewSignal(""),
+		palRev:            ui.NewSignal[uint64](1),
+		ignoreScope:       ui.NewSignal("*"),
+		ignoreAppsInput:   ui.NewSignal(strings.Join(cfg.ShortcutIgnoreApps["*"], ", ")),
+		ignoreRev:         ui.NewSignal[uint64](1),
 	}
 }
 
@@ -127,6 +185,42 @@ func (sc *SettingsController) installScreenshotWatchers() {
 	watchChange(st.shadowEnabled.Get, func(v, _ bool) {
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.ShadowEnabled = v })
 	})
+	watchChange(st.exportQuality.Get, func(v, _ string) {
+		q, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) {
+			c.Screenshot.ExportQuality = q
+			if q < 100 {
+				c.Screenshot.QuickSaveFormat = "jpg"
+			} else {
+				c.Screenshot.QuickSaveFormat = "png"
+			}
+		})
+	})
+	watchChange(st.textFontFamily.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.TextFontFamily = v })
+	})
+	watchChange(st.defaultTextSize.Get, func(v, _ string) {
+		sz, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.DefaultTextSize = sz })
+	})
+	watchChange(st.defaultStrokeW.Get, func(v, _ string) {
+		w, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.DefaultStrokeWidth = w })
+	})
+	watchChange(st.defaultOutlineW.Get, func(v, _ string) {
+		w, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.DefaultOutlineWidth = w })
+	})
+	watchChange(st.historyMaxItems.Get, func(v, _ string) {
+		n, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.HistoryMaxItems = n })
+	})
+	watchChange(st.autoDetectQR.Get, func(v, _ bool) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.AutoDetectQR = v })
+	})
+	watchChange(st.autoDetectWin.Get, func(v, _ bool) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.AutoDetectWindows = v })
+	})
 	watchChange(st.pinAllWS.Get, func(v, _ bool) {
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.PinAllWorkspaces = v })
 	})
@@ -139,6 +233,10 @@ func (sc *SettingsController) installScreenshotWatchers() {
 	watchChange(st.magZoom.Get, func(v, _ string) {
 		z, _ := strconv.Atoi(v)
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.Magnifier.Zoom = z })
+	})
+	watchChange(st.magSize.Get, func(v, _ string) {
+		sz, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.Magnifier.Size = sz })
 	})
 	watchChange(st.magGrid.Get, func(v, _ bool) {
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.Screenshot.Magnifier.ShowGrid = v })
@@ -167,6 +265,32 @@ func (sc *SettingsController) installScreenshotWatchers() {
 	})
 	watchChange(st.hcBottomRight.Get, func(v, _ string) {
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.HotCorners.BottomRight = v })
+	})
+	watchChange(st.recFormat.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.DefaultFormat = v })
+	})
+	watchChange(st.recFPS.Get, func(v, _ string) {
+		fps, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.DefaultFPS = fps })
+	})
+	watchChange(st.recQuality.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.DefaultQuality = v })
+	})
+	watchChange(st.recDelay.Get, func(v, _ string) {
+		d, _ := strconv.Atoi(v)
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.DefaultDelaySec = d })
+	})
+	watchChange(st.recCursor.Get, func(v, _ bool) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.IncludeCursor = v })
+	})
+	watchChange(st.recAudio.Get, func(v, _ bool) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.RecordAudio = v })
+	})
+	watchChange(st.recBackend.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.BackendPreference = v })
+	})
+	watchChange(st.recShowHUD.Get, func(v, _ bool) {
+		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.ShowFloatingHUD = v })
 	})
 }
 
@@ -286,11 +410,40 @@ func (sc *SettingsController) renderScreenshotPage(c *ui.Context) {
 		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
 			ui.Text(i18n.TFunc("默认尺寸单位", "Default Unit")).Style(s.FontSize(12))
-			ui.Select(st.defaultUnit, []string{"px", "dip"}).Label("Default Unit").Style(s.Width(84), uikit.SquareControl)
+			ui.Select(st.defaultUnit, []string{"px", "dip"}).Label("Default Unit").Style(s.Width(78), uikit.SquareControl)
 			ui.Text(i18n.TFunc("默认延时(秒)", "Default Delay(s)")).Style(s.FontSize(12))
-			ui.Select(st.defaultDelay, []string{"0", "3", "5", "10"}).Label("Default Delay").Style(s.Width(80), uikit.SquareControl)
+			ui.Select(st.defaultDelay, []string{"0", "3", "5", "10"}).Label("Default Delay").Style(s.Width(74), uikit.SquareControl)
+			ui.Text(i18n.TFunc("导出画质", "Export Quality")).Style(s.FontSize(12))
+			ui.SelectNamed(st.exportQuality, []string{"100", "95", "85", "70"}, func(v string) string {
+				switch v {
+				case "100":
+					return i18n.T("PNG 无损 (100%)", "PNG Lossless")
+				case "95":
+					return i18n.T("JPG 高画质 (95%)", "JPG High (95%)")
+				case "85":
+					return i18n.T("JPG 标准 (85%)", "JPG Standard (85%)")
+				default:
+					return i18n.T("JPG 轻量 (70%)", "JPG Light (70%)")
+				}
+			}).Label("Export Quality").Style(s.Width(148), uikit.SquareControl)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
 			ui.Text(i18n.TFunc("默认圆角(px)", "Corner Radius")).Style(s.FontSize(12))
-			ui.TextInput(st.cornerRadius).Style(s.Width(58), s.Height(28), uikit.SquareInput)
+			ui.TextInput(st.cornerRadius).Style(s.Width(54), s.Height(28), uikit.SquareInput)
+			ui.Text(i18n.TFunc("阴影半径(px)", "Shadow Radius")).Style(s.FontSize(12))
+			ui.TextInput(st.shadowRadius).Style(s.Width(54), s.Height(28), uikit.SquareInput)
+			ui.Text(i18n.TFunc("边框宽度(px)", "Border Width")).Style(s.FontSize(12))
+			ui.TextInput(st.shadowBorderW).Style(s.Width(54), s.Height(28), uikit.SquareInput)
+			ui.Text(i18n.TFunc("历史上限", "History Limit")).Style(s.FontSize(12))
+			ui.Select(st.historyMaxItems, []string{"20", "40", "80", "120"}).Label("History Limit").Style(s.Width(76), uikit.SquareControl)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
+			ui.Text(i18n.TFunc("截屏时自动识别窗口与界面元素边界", "Auto-Detect Windows & UI Elements While Capturing")).Style(s.Grow(1), s.FontSize(12.5))
+			uikit.ToggleSwitch(st.autoDetectWin, "Auto Detect Windows", "", nil)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
+			ui.Text(i18n.TFunc("框选后自动识别并提示二维码内容", "Auto-Scan QR Codes After Selection")).Style(s.Grow(1), s.FontSize(12.5))
+			uikit.ToggleSwitch(st.autoDetectQR, "Auto Detect QR", "", nil)
 		})
 
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -304,6 +457,8 @@ func (sc *SettingsController) renderScreenshotPage(c *ui.Context) {
 			ui.TextInput(st.thumbH).Style(s.Width(64), s.Height(28), uikit.SquareInput)
 			uikit.PrimaryButtonSM(i18n.TFunc("保存路径与参数", "Save Capture Settings"), func() {
 				rad, _ := strconv.Atoi(strings.TrimSpace(st.cornerRadius.Peek()))
+				sRad, _ := strconv.Atoi(strings.TrimSpace(st.shadowRadius.Peek()))
+				sBW, _ := strconv.Atoi(strings.TrimSpace(st.shadowBorderW.Peek()))
 				tw, _ := strconv.Atoi(strings.TrimSpace(st.thumbW.Peek()))
 				th, _ := strconv.Atoi(strings.TrimSpace(st.thumbH.Peek()))
 				_ = sc.cfgStore.Update(func(cfg *store.Config) {
@@ -313,6 +468,8 @@ func (sc *SettingsController) renderScreenshotPage(c *ui.Context) {
 					cfg.Screenshot.QuickSaveTemplate = strings.TrimSpace(st.quickSaveTpl.Peek())
 					cfg.Screenshot.AutoSaveTemplate = strings.TrimSpace(st.quickSaveTpl.Peek())
 					cfg.Screenshot.CornerRadius = rad
+					cfg.Screenshot.ShadowRadius = sRad
+					cfg.Screenshot.ShadowBorderWidth = sBW
 					if tw >= 48 {
 						cfg.Screenshot.DefaultThumbW = tw
 					}
@@ -325,27 +482,143 @@ func (sc *SettingsController) renderScreenshotPage(c *ui.Context) {
 		})
 	}, s.Gap(10))
 
+	// 1b. Annotation Defaults & All System Fonts Picker Card
+	uikit.Card(func() {
+		allFonts := screencap.ListSystemFonts()
+		ui.Dynamic(func() {
+			uikit.SectionHeader(
+				uikit.IconPalette,
+				i18n.T("标注默认样式与系统字体", "Annotation Defaults & System Font"),
+				i18n.T(
+					fmt.Sprintf("从系统已安装的 %d 款字体中选择默认标注字体（支持实时搜索），并配置默认字号、线宽与文字描边", len(allFonts)),
+					fmt.Sprintf("Choose default annotation font from all %d installed system fonts (with instant filter), plus default size, stroke, and outline", len(allFonts)),
+				),
+				nil,
+			)
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("默认标注字体", "Default Font")).Style(s.Width(100), s.FontSize(12))
+			ui.Dynamic(func() {
+				cur := st.textFontFamily.Get()
+				open := st.fontPickerOpen.Get()
+				label := cur
+				if cur == "" || strings.EqualFold(cur, "Auto") {
+					label = i18n.T("自动（多语言 CJK+Latin）", "Auto (CJK+Latin)")
+				}
+				caret := "▾"
+				if open {
+					caret = "▴"
+				}
+				uikit.SecondaryButtonSM(fmt.Sprintf("%s  %s", label, caret), func() {
+					st.fontPickerOpen.Set(!st.fontPickerOpen.Peek())
+				})
+			})
+			ui.TextInput(st.fontFilter).
+				Placeholder(i18n.T("输入关键词筛选系统字体（如 Noto / YaHei / Mono）…", "Filter installed fonts (e.g. Noto / Mono)…")).
+				Style(s.Grow(1), s.Height(28), uikit.SquareInput)
+		})
+
+		ui.Dynamic(func() {
+			open := st.fontPickerOpen.Get()
+			q := strings.ToLower(strings.TrimSpace(st.fontFilter.Get()))
+			cur := st.textFontFamily.Get()
+			if !open && q == "" {
+				return
+			}
+			var filtered []screencap.FontOption
+			for _, f := range allFonts {
+				if q == "" || strings.Contains(strings.ToLower(f.Name), q) {
+					filtered = append(filtered, f)
+				}
+			}
+			ui.Column().Style(
+				s.Width(s.Fill), s.Background(s.Palette.Background),
+				s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+			).Children(func() {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Padding(4, 8), s.Background(s.Palette.Surface)).Children(func() {
+					ui.Text(fmt.Sprintf(i18n.T("已匹配 %d / %d 款系统字体（点击即可应用）", "Showing %d / %d system fonts (click to select)"), len(filtered), len(allFonts))).
+						Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+					if open {
+						uikit.ChipButton(i18n.T("收起", "Collapse"), "", false, func() {
+							st.fontPickerOpen.Set(false)
+						})
+					}
+				})
+				ui.ScrollView().Style(s.Width(s.Fill), s.Height(180)).Children(func() {
+					if len(filtered) == 0 {
+						ui.Text(i18n.T("未找到匹配字体", "No matching fonts found")).Style(s.Padding(10), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						return
+					}
+					for _, f := range filtered {
+						fam := f.Name
+						active := strings.EqualFold(cur, fam) || (fam == "Auto" && (cur == "" || strings.EqualFold(cur, "Auto")))
+						display := fam
+						if fam == "Auto" {
+							display = i18n.T("Auto — 自动匹配多语言（中英日韩）", "Auto — Automatic Multilingual (CJK + Latin)")
+						}
+						bg := s.Palette.Background
+						fg := s.Palette.Text
+						if active {
+							bg = s.Palette.Accent
+							fg = s.RGB(255, 255, 255)
+						}
+						ui.Row().
+							OnClick(func() {
+								st.textFontFamily.Set(fam)
+								st.fontPickerOpen.Set(false)
+								st.fontFilter.Set("")
+								uikit.Notify(c, i18n.T("已切换默认标注字体: ", "Default annotation font set: ")+fam)
+							}).
+							Style(
+								s.Direction(s.Horizontal), s.Align(s.Center), s.Padding(5, 10), s.Gap(8),
+								s.Background(bg), s.Cursor(s.CursorPointer), s.Radius(0),
+								s.When(!active, s.Hover(s.Background(s.Palette.SurfaceHover))),
+							).
+							Children(func() {
+								ui.Text(display).Style(s.FontSize(12), s.TextColor(fg), s.Grow(1))
+								if active {
+									ui.Text("✓").Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(fg))
+								}
+							})
+					}
+				})
+			})
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("默认文字字号(px)", "Default Text Size")).Style(s.FontSize(12))
+			ui.Select(st.defaultTextSize, []string{"12", "16", "20", "24", "28", "36", "48"}).Label("Default Text Size").Style(s.Width(78), uikit.SquareControl)
+			ui.Text(i18n.TFunc("默认画笔线宽(px)", "Default Stroke Width")).Style(s.FontSize(12))
+			ui.Select(st.defaultStrokeW, []string{"2", "3", "4", "6", "8", "12"}).Label("Default Stroke Width").Style(s.Width(74), uikit.SquareControl)
+			ui.Text(i18n.TFunc("默认文字描边(px)", "Default Outline")).Style(s.FontSize(12))
+			ui.Select(st.defaultOutlineW, []string{"0", "1", "2", "3", "4", "5"}).Label("Default Outline").Style(s.Width(74), uikit.SquareControl)
+		})
+	}, s.Gap(10))
+
 	// 2. Magnifier Customization & Hide Card
 	uikit.Card(func() {
 		ui.Dynamic(func() {
 			uikit.SectionHeader(
 				uikit.IconSearch,
 				i18n.T("取色放大镜样式", "Pixel Magnifier Style"),
-				i18n.T("自定义截屏放大镜的外观、缩放倍数、网格与色彩格式，或完全隐藏放大镜", "Customize magnifier appearance, zoom, grid, and color format, or completely hide it"),
+				i18n.T("自定义截屏放大镜的外观、尺寸、缩放倍数、网格与色彩格式，或完全隐藏放大镜", "Customize magnifier appearance, size, zoom, grid, and color format, or completely hide it"),
 				nil,
 			)
 		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10)).Children(func() {
-			ui.Text(i18n.TFunc("显示截屏放大镜（关闭即完全隐藏）", "Show Magnifier Loupe (Off = Completely Hidden)")).Style(s.Grow(1), s.FontSize(12.5))
+			ui.Text(i18n.TFunc("显示截屏放大镜（关闭即完全隐藏；开启后悬停 8 个调节点也可看像素点阵）", "Show Magnifier Loupe (Off = Hidden; shows pixel grid on 8-handle hover)")).Style(s.Grow(1), s.FontSize(12.5))
 			uikit.ToggleSwitch(st.magEnabled, "Show Magnifier", "", nil)
 		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Text(i18n.TFunc("外观样式", "Style")).Style(s.FontSize(12))
-			ui.Select(st.magStyle, []string{"square", "circle", "compact", "minimal"}).Label("Magnifier Style").Style(s.Width(116), uikit.SquareControl)
+			ui.Select(st.magStyle, []string{"square", "circle", "compact", "minimal"}).Label("Magnifier Style").Style(s.Width(108), uikit.SquareControl)
 			ui.Text(i18n.TFunc("放大倍数", "Zoom")).Style(s.FontSize(12))
-			ui.Select(st.magZoom, []string{"4", "8", "12", "16"}).Label("Magnifier Zoom").Style(s.Width(76), uikit.SquareControl)
+			ui.Select(st.magZoom, []string{"4", "8", "12", "16"}).Label("Magnifier Zoom").Style(s.Width(72), uikit.SquareControl)
+			ui.Text(i18n.TFunc("视窗尺寸", "Size")).Style(s.FontSize(12))
+			ui.Select(st.magSize, []string{"120", "160", "200", "240"}).Label("Magnifier Size").Style(s.Width(78), uikit.SquareControl)
 			ui.Text(i18n.TFunc("色值格式", "Color")).Style(s.FontSize(12))
-			ui.Select(st.magColorFmt, []string{"hex", "rgb", "hsl"}).Label("Color Format").Style(s.Width(84), uikit.SquareControl)
+			ui.Select(st.magColorFmt, []string{"hex", "rgb", "hsl"}).Label("Color Format").Style(s.Width(78), uikit.SquareControl)
 		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(16)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -355,6 +628,76 @@ func (sc *SettingsController) renderScreenshotPage(c *ui.Context) {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(i18n.TFunc("中心十字线", "Crosshair")).Style(s.FontSize(12))
 				uikit.ToggleSwitch(st.magCrosshair, "Crosshair", "", nil)
+			})
+		})
+	}, s.Gap(10))
+
+	// 2b. Screen Recording Defaults Card
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			uikit.SectionHeader(
+				uikit.IconRecord,
+				i18n.T("屏幕录制默认参数", "Screen Recording Defaults"),
+				i18n.T("配置录屏保存目录、默认格式、帧率、画质、倒计时、引擎与浮动控制条", "Configure recording directory, default format, FPS, quality, countdown, capture engine, and floating HUD"),
+				nil,
+			)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("录屏保存目录", "Record Save Dir")).Style(s.Width(110), s.FontSize(12))
+			ui.TextInput(st.recSaveDir).Placeholder(i18n.T("留空则使用默认视频目录", "Default Videos/myL4uncher")).Style(s.Grow(1), s.Height(28), uikit.SquareInput)
+			uikit.SecondaryButtonSM(i18n.TFunc("保存目录", "Save Dir"), func() {
+				_ = sc.cfgStore.Update(func(cfg *store.Config) {
+					cfg.ScreenRecSaveDir = strings.TrimSpace(st.recSaveDir.Peek())
+				})
+				uikit.Notify(c, i18n.T("已保存录屏目录", "Saved recording directory"))
+			})
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("默认格式", "Format")).Style(s.FontSize(12))
+			ui.Select(st.recFormat, []string{"mp4", "gif", "webm"}).Label("Rec Format").Style(s.Width(82), uikit.SquareControl)
+			ui.Text(i18n.TFunc("帧率(FPS)", "FPS")).Style(s.FontSize(12))
+			ui.Select(st.recFPS, []string{"10", "15", "24", "30", "60"}).Label("Rec FPS").Style(s.Width(72), uikit.SquareControl)
+			ui.Text(i18n.TFunc("画质", "Quality")).Style(s.FontSize(12))
+			ui.SelectNamed(st.recQuality, []string{"low", "medium", "high"}, func(v string) string {
+				switch v {
+				case "low":
+					return i18n.T("轻量 (低)", "Low")
+				case "high":
+					return i18n.T("高清 (高)", "High")
+				default:
+					return i18n.T("标准 (中)", "Medium")
+				}
+			}).Label("Rec Quality").Style(s.Width(104), uikit.SquareControl)
+			ui.Text(i18n.TFunc("倒计时(秒)", "Delay(s)")).Style(s.FontSize(12))
+			ui.Select(st.recDelay, []string{"0", "3", "5"}).Label("Rec Delay").Style(s.Width(68), uikit.SquareControl)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text(i18n.TFunc("录屏引擎偏好", "Capture Engine")).Style(s.FontSize(12))
+			ui.SelectNamed(st.recBackend, []string{"", "portal-pipewire", "ffmpeg-pipe", "builtin-gif"}, func(v string) string {
+				switch v {
+				case "portal-pipewire":
+					return i18n.T("Wayland 原生 Portal + PipeWire", "Wayland Portal + PipeWire")
+				case "ffmpeg-pipe":
+					return i18n.T("FFmpeg 帧管道", "FFmpeg Frame Pipe")
+				case "builtin-gif":
+					return i18n.T("内置 GIF", "Built-in GIF")
+				default:
+					return i18n.T("自动选择最优引擎", "Auto (Recommended)")
+				}
+			}).Label("Rec Backend").Style(s.Width(220), uikit.SquareControl)
+		})
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(16), s.Wrap(true)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(i18n.TFunc("录制鼠标光标", "Capture Cursor")).Style(s.FontSize(12))
+				uikit.ToggleSwitch(st.recCursor, "Rec Cursor", "", nil)
+			})
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(i18n.TFunc("录制系统音频", "Record Audio")).Style(s.FontSize(12))
+				uikit.ToggleSwitch(st.recAudio, "Rec Audio", "", nil)
+			})
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(i18n.TFunc("显示顶部悬浮控制条", "Show Floating HUD")).Style(s.FontSize(12))
+				uikit.ToggleSwitch(st.recShowHUD, "Show HUD", "", nil)
 			})
 		})
 	}, s.Gap(10))

@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -223,8 +224,8 @@ func loadSystemOpenTypeFont() *opentype.Font {
 	return loadLatinFallbackFont()
 }
 
-// ListSystemFonts enumerates installed TrueType/OpenType font families available for text annotations.
-// Index 0 is always the automatic multilingual CJK+Latin default ("").
+// ListSystemFonts enumerates all installed TrueType/OpenType font families available for text annotations.
+// Index 0 is always the automatic multilingual CJK+Latin default ("Auto").
 func ListSystemFonts() []FontOption {
 	sysFontListOnce.Do(func() {
 		seen := map[string]struct{}{}
@@ -250,6 +251,45 @@ func ListSystemFonts() []FontOption {
 			discovered = append(discovered, FontOption{Name: name, Path: path})
 		}
 
+		scanFontDirs := func(dirs []string) {
+			type candidate struct {
+				name    string
+				path    string
+				regular bool
+			}
+			var secondary []candidate
+			for _, dir := range dirs {
+				if dir == "" {
+					continue
+				}
+				_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+					if err != nil || d.IsDir() {
+						return nil
+					}
+					ext := strings.ToLower(filepath.Ext(p))
+					if ext != ".ttf" && ext != ".otf" && ext != ".ttc" {
+						return nil
+					}
+					base := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
+					clean := strings.TrimSpace(strings.NewReplacer("_", " ", "-", " ").Replace(base))
+					if clean == "" {
+						return nil
+					}
+					low := strings.ToLower(base)
+					isReg := !strings.Contains(low, "italic") && !strings.Contains(low, "oblique") && !strings.Contains(low, "bold")
+					if isReg {
+						addOpt(clean, p)
+					} else {
+						secondary = append(secondary, candidate{name: clean, path: p, regular: false})
+					}
+					return nil
+				})
+			}
+			for _, c := range secondary {
+				addOpt(c.name, c.path)
+			}
+		}
+
 		switch runtime.GOOS {
 		case "windows":
 			windir := os.Getenv("WINDIR")
@@ -268,6 +308,11 @@ func ListSystemFonts() []FontOption {
 			for _, pr := range presets {
 				addOpt(pr[0], pr[1])
 			}
+			dirs := []string{filepath.Join(windir, "Fonts")}
+			if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+				dirs = append(dirs, filepath.Join(localApp, "Microsoft", "Windows", "Fonts"))
+			}
+			scanFontDirs(dirs)
 		case "darwin":
 			presets := [][2]string{
 				{"PingFang SC", "/System/Library/Fonts/PingFang.ttc"},
@@ -279,31 +324,63 @@ func ListSystemFonts() []FontOption {
 			for _, pr := range presets {
 				addOpt(pr[0], pr[1])
 			}
+			dirs := []string{"/System/Library/Fonts", "/Library/Fonts"}
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				dirs = append(dirs, filepath.Join(home, "Library", "Fonts"))
+			}
+			scanFontDirs(dirs)
 		default:
+			usedFcList := false
 			if fc, err := exec.LookPath("fc-list"); err == nil {
-				if out, err := exec.Command(fc, ":", "family", "file").Output(); err == nil {
+				if out, err := exec.Command(fc, ":", "family", "file", "style").Output(); err == nil {
+					usedFcList = true
+					type fcEntry struct {
+						fam   string
+						fpath string
+						style string
+					}
+					var fallback []fcEntry
 					for _, ln := range strings.Split(string(out), "\n") {
-						// fc-list output format: "/path/to/font.ttf: Family Name,Alt Name"
+						// fc-list output format: "/path/to/font.ttf: Family Name,Alt Name:style=Regular"
 						colon := strings.IndexByte(ln, ':')
 						if colon <= 0 {
 							continue
 						}
 						fpath := strings.TrimSpace(ln[:colon])
-						fams := strings.TrimSpace(ln[colon+1:])
+						rest := strings.TrimSpace(ln[colon+1:])
+						fams := rest
+						style := ""
+						if c2 := strings.IndexByte(rest, ':'); c2 > 0 {
+							fams = strings.TrimSpace(rest[:c2])
+							style = strings.ToLower(strings.TrimSpace(rest[c2+1:]))
+						}
 						if comma := strings.IndexByte(fams, ','); comma > 0 {
 							fams = strings.TrimSpace(fams[:comma])
 						}
-						if c2 := strings.IndexByte(fams, ':'); c2 > 0 {
-							fams = strings.TrimSpace(fams[:c2])
-						}
-						// Prefer regular faces over bold/italic duplicates when scanning.
-						lowPath := strings.ToLower(filepath.Base(fpath))
-						if strings.Contains(lowPath, "italic") || strings.Contains(lowPath, "oblique") || strings.Contains(lowPath, "bold") {
+						if fams == "" {
 							continue
 						}
-						addOpt(fams, fpath)
+						lowPath := strings.ToLower(filepath.Base(fpath))
+						isNonReg := strings.Contains(style, "italic") || strings.Contains(style, "oblique") || strings.Contains(style, "bold") ||
+							strings.Contains(lowPath, "italic") || strings.Contains(lowPath, "oblique") || strings.Contains(lowPath, "bold")
+						if !isNonReg {
+							addOpt(fams, fpath)
+						} else {
+							fallback = append(fallback, fcEntry{fam: fams, fpath: fpath, style: style})
+						}
+					}
+					// Second pass: include families that only provide non-regular faces (e.g. Medium/Bold-only families).
+					for _, e := range fallback {
+						addOpt(e.fam, e.fpath)
 					}
 				}
+			}
+			if !usedFcList {
+				dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts"}
+				if home, err := os.UserHomeDir(); err == nil && home != "" {
+					dirs = append(dirs, filepath.Join(home, ".local", "share", "fonts"), filepath.Join(home, ".fonts"))
+				}
+				scanFontDirs(dirs)
 			}
 			for _, p := range discoverCJKFontPaths() {
 				base := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
@@ -311,7 +388,7 @@ func ListSystemFonts() []FontOption {
 			}
 		}
 
-		// Prioritize CJK & common UI/Mono fonts near the top for fast switching.
+		// Prioritize CJK & common UI/Mono fonts near the top, then list every remaining installed font alphabetically.
 		priority := func(name string) int {
 			low := strings.ToLower(name)
 			switch {
@@ -336,9 +413,6 @@ func ListSystemFonts() []FontOption {
 			}
 			return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
 		})
-		if len(discovered) > 24 {
-			discovered = discovered[:24]
-		}
 		sysFontList = append([]FontOption{{Name: "Auto", Path: ""}}, discovered...)
 	})
 	return append([]FontOption(nil), sysFontList...)

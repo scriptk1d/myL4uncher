@@ -227,7 +227,7 @@ func appendFFmpegCodecArgs(args []string, format OutputFormat, quality QualityPr
 
 	switch caps.mp4Codec {
 	case "libx264":
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
+		args = append(args, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", crf, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
 	case "libopenh264":
 		args = append(args, "-c:v", "libopenh264", "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
 	case "h264_mf":

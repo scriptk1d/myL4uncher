@@ -61,6 +61,7 @@ type workerCommand struct {
 	Start   *workerRecordOptions  `json:"start,omitempty"`
 	Ann     *screencap.Annotation `json:"ann,omitempty"`
 	Visible *bool                 `json:"visible,omitempty"`
+	ShowHUD *bool                 `json:"show_hud,omitempty"`
 	Theme   string                `json:"theme,omitempty"`
 	Lang    string                `json:"lang,omitempty"`
 }
@@ -227,10 +228,19 @@ func RunScreenRecWorker(args []string) int {
 					if cmd.Lang != "" {
 						i18n.Set(cmd.Lang)
 					}
+					if cmd.ShowHUD != nil {
+						hud.SetEnabled(*cmd.ShowHUD)
+					}
 				case "overlay_toggle":
-					overlay.Toggle()
+					go func() {
+						defer safeRecover("worker.overlayToggle")
+						overlay.Toggle()
+					}()
 				case "overlay_close":
-					overlay.Close()
+					go func() {
+						defer safeRecover("worker.overlayClose")
+						overlay.Close()
+					}()
 				case "ann_add":
 					if cmd.Ann != nil {
 						layer.AddNormalized(*cmd.Ann)
@@ -248,6 +258,9 @@ func RunScreenRecWorker(args []string) int {
 				case "start":
 					if cmd.Start == nil {
 						continue
+					}
+					if cmd.ShowHUD != nil {
+						hud.SetEnabled(*cmd.ShowHUD)
 					}
 					opts := pkgrec.RecordOptions{
 						Mode:          cmd.Start.Mode,
@@ -603,7 +616,12 @@ func (c *SupervisedScreenRecClient) Start(opts pkgrec.RecordOptions) error {
 		NameTemplate:      opts.NameTemplate,
 		BackendPreference: opts.BackendPreference,
 	}
-	if err := c.send(workerCommand{Op: "start", Start: wOpts}); err != nil {
+	var showHUD *bool
+	if c.cfgStore != nil {
+		v := c.cfgStore.Get().ScreenRec.ShowFloatingHUD
+		showHUD = &v
+	}
+	if err := c.send(workerCommand{Op: "start", Start: wOpts, ShowHUD: showHUD}); err != nil {
 		c.mu.Lock()
 		c.snap.State = pkgrec.StateIdle
 		c.snap.LastError = err.Error()
@@ -627,6 +645,19 @@ func (c *SupervisedScreenRecClient) Resume() bool {
 }
 
 func (c *SupervisedScreenRecClient) Stop() {
+	c.mu.Lock()
+	var notifySnap *pkgrec.StatusSnapshot
+	var cb func(pkgrec.StatusSnapshot)
+	if c.snap.State == pkgrec.StateRecording || c.snap.State == pkgrec.StatePaused {
+		c.snap.State = pkgrec.StateFinalizing
+		cp := c.snap
+		notifySnap = &cp
+		cb = c.onState
+	}
+	c.mu.Unlock()
+	if notifySnap != nil && cb != nil {
+		cb(*notifySnap)
+	}
 	_ = c.sendIfRunning(workerCommand{Op: "stop"})
 }
 

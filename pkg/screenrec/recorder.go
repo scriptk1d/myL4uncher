@@ -208,6 +208,12 @@ func chooseRecordingBackend(opts RecordOptions, hasPortal, hasFFmpeg bool, detec
 		}
 	}
 
+	// On Wayland, Window recording always uses native Portal ScreenCast + PipeWire so the system window
+	// chooser pops up and the compositor locks capture strictly to the selected window (including GIF & live annotations).
+	if opts.Mode == screencap.ModeActiveWindow && hasPortal && (opts.Format != FormatGIF || hasFFmpeg) {
+		return "portal-pipewire", ""
+	}
+
 	// Live annotations need per-frame software compositing.
 	if liveAnn {
 		if opts.Format == FormatGIF {
@@ -219,10 +225,6 @@ func chooseRecordingBackend(opts RecordOptions, hasPortal, hasFFmpeg bool, detec
 	}
 
 	if opts.Format == FormatGIF {
-		// On Wayland, Window recording uses native Portal ScreenCast + PipeWire so the system window picker pops up!
-		if opts.Mode == screencap.ModeActiveWindow && hasPortal && hasFFmpeg {
-			return "portal-pipewire", ""
-		}
 		return "builtin-gif", ""
 	}
 
@@ -464,9 +466,18 @@ func (r *Recorder) Stop() {
 		}
 		return
 	}
+	var emitFinalizing *StatusSnapshot
+	if r.state == StateRecording || r.state == StatePaused {
+		r.state = StateFinalizing
+		snap := r.snapshotLocked()
+		emitFinalizing = &snap
+	}
 	stopCh := r.stopCh
 	done := r.doneCh
 	r.mu.Unlock()
+	if emitFinalizing != nil {
+		r.emitState(*emitFinalizing)
+	}
 	if stopCh != nil {
 		select {
 		case <-stopCh:
@@ -618,7 +629,9 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 	}
 }
 
-func makeFrameGrabber(opts RecordOptions) (screencap.CaptureOptions, func(context.Context, screencap.CaptureOptions) (*image.NRGBA, error)) {
+// lockCaptureOptions freezes ModeActiveWindow onto a fixed bounding rectangle once at recording start
+// so frame-based backends never jump to whichever window the mouse hovers or focuses later.
+func lockCaptureOptions(opts RecordOptions, winResolver func(image.Rectangle, float64) image.Rectangle) screencap.CaptureOptions {
 	capOpts := screencap.CaptureOptions{
 		Mode:          opts.Mode,
 		Region:        opts.Region,
@@ -628,6 +641,26 @@ func makeFrameGrabber(opts RecordOptions) (screencap.CaptureOptions, func(contex
 		AspectRatio:   opts.AspectRatio,
 		IncludeCursor: opts.IncludeCursor,
 	}
+	if opts.Mode == screencap.ModeActiveWindow {
+		if !opts.Region.Empty() {
+			capOpts.Mode = screencap.ModeRegion
+			capOpts.Region = opts.Region.Canon()
+		} else if winResolver != nil {
+			if locked := winResolver(opts.DisplayBounds, opts.ScaleFactor); locked.Dx() >= 32 && locked.Dy() >= 32 {
+				capOpts.Mode = screencap.ModeRegion
+				capOpts.Region = locked.Canon()
+			}
+		}
+	}
+	return capOpts
+}
+
+func makeFrameGrabber(opts RecordOptions) (screencap.CaptureOptions, func(context.Context, screencap.CaptureOptions) (*image.NRGBA, error)) {
+	var resolver func(image.Rectangle, float64) image.Rectangle
+	if opts.FrameSource == nil {
+		resolver = resolveActiveWindowRect
+	}
+	capOpts := lockCaptureOptions(opts, resolver)
 	grab := opts.FrameSource
 	if grab == nil {
 		grab = func(c context.Context, co screencap.CaptureOptions) (*image.NRGBA, error) {
@@ -639,6 +672,32 @@ func makeFrameGrabber(opts RecordOptions) (screencap.CaptureOptions, func(contex
 		}
 	}
 	return capOpts, grab
+}
+
+// newStopCancellableContext returns a child context that cancels immediately when stopCh closes
+// so in-flight frame grabs abort in milliseconds while the parent session ctx stays open for encoding.
+func newStopCancellableContext(ctx context.Context, stopCh <-chan struct{}) (context.Context, context.CancelFunc) {
+	grabCtx, grabCancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-stopCh:
+			grabCancel()
+		case <-grabCtx.Done():
+		}
+	}()
+	return grabCtx, grabCancel
+}
+
+func isStopped(stopCh <-chan struct{}) bool {
+	if stopCh == nil {
+		return false
+	}
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *Recorder) recordGIF(ctx context.Context, stopCh <-chan struct{}, opts RecordOptions, outPath string) (int, int, error) {
@@ -653,6 +712,8 @@ func (r *Recorder) recordGIF(ctx context.Context, stopCh <-chan struct{}, opts R
 	defaultDelayCS := max(2, 100/fps)
 
 	capOpts, grab := makeFrameGrabber(opts)
+	grabCtx, grabCancel := newStopCancellableContext(ctx, stopCh)
+	defer grabCancel()
 
 	var frames []*image.Paletted
 	var delays []int
@@ -665,7 +726,7 @@ func (r *Recorder) recordGIF(ctx context.Context, stopCh <-chan struct{}, opts R
 
 	captureOne := func() error {
 		now := time.Now()
-		img, err := grab(ctx, capOpts)
+		img, err := grab(grabCtx, capOpts)
 		if err != nil {
 			return err
 		}
@@ -720,7 +781,7 @@ func (r *Recorder) recordGIF(ctx context.Context, stopCh <-chan struct{}, opts R
 		return nil
 	}
 
-	if err := captureOne(); err != nil && ctx.Err() == nil {
+	if err := captureOne(); err != nil && ctx.Err() == nil && !isStopped(stopCh) {
 		return 0, 0, fmt.Errorf("failed to capture initial frame: %w", err)
 	}
 
@@ -740,6 +801,9 @@ loop:
 				continue
 			}
 			if err := captureOne(); err != nil {
+				if isStopped(stopCh) {
+					break loop
+				}
 				consecutiveErrs++
 				if consecutiveErrs >= 5 && ctx.Err() == nil {
 					return 0, 0, fmt.Errorf("screen capture interrupted: %w", err)
@@ -793,8 +857,10 @@ func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{},
 	}
 	interval := time.Second / time.Duration(fps)
 	capOpts, grab := makeFrameGrabber(opts)
+	grabCtx, grabCancel := newStopCancellableContext(ctx, stopCh)
+	defer grabCancel()
 
-	firstImg, err := grab(ctx, capOpts)
+	firstImg, err := grab(grabCtx, capOpts)
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to capture initial frame: %w", err)
 	}
@@ -885,8 +951,11 @@ loop:
 			if paused {
 				continue
 			}
-			img, gErr := grab(ctx, capOpts)
+			img, gErr := grab(grabCtx, capOpts)
 			if gErr != nil || img == nil {
+				if isStopped(stopCh) {
+					break loop
+				}
 				consecutiveErrs++
 				if consecutiveErrs >= 5 && ctx.Err() == nil {
 					_ = stdin.Close()
@@ -916,7 +985,7 @@ loop:
 	var waitErr error
 	select {
 	case waitErr = <-waitCh:
-	case <-time.After(12 * time.Second):
+	case <-time.After(5 * time.Second):
 		_ = cmd.Process.Kill()
 		waitErr = <-waitCh
 	}
@@ -1083,7 +1152,7 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 			var waitErr error
 			select {
 			case waitErr = <-waitCh:
-			case <-time.After(8 * time.Second):
+			case <-time.After(4 * time.Second):
 				_ = cmd.Process.Kill()
 				waitErr = <-waitCh
 			}

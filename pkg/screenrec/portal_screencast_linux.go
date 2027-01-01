@@ -6,6 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color/palette"
+	"image/draw"
+	"image/gif"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,7 +56,15 @@ func hasGstElement(name string) bool {
 	return avail
 }
 
-// hasNativePortalPipeWire reports whether pure-Go XDG Desktop Portal ScreenCast + GStreamer PipeWire is usable.
+func hasGstRawPipeBridge() bool {
+	if _, ok := lookupBin("gst-launch-1.0"); !ok {
+		return false
+	}
+	return hasGstElement("pipewiresrc") && hasGstElement("videoconvert") && hasGstElement("fdsink")
+}
+
+// hasNativePortalPipeWire reports whether pure-Go XDG Desktop Portal ScreenCast + PipeWire is usable
+// (either with native GStreamer encoders or via the raw PipeWire -> FFmpeg/GIF bridge).
 func hasNativePortalPipeWire() bool {
 	if !isWaylandEnv() {
 		return false
@@ -62,12 +75,19 @@ func hasNativePortalPipeWire() bool {
 	if !hasGstElement("pipewiresrc") {
 		return false
 	}
-	if _, err := probeGstEncoderPipeline(FormatMP4, QualityMedium); err != nil {
-		if _, err2 := probeGstEncoderPipeline(FormatWebM, QualityMedium); err2 != nil {
-			return false
+	if _, err := probeGstEncoderPipeline(FormatMP4, QualityMedium); err == nil {
+		return true
+	}
+	if _, err := probeGstEncoderPipeline(FormatWebM, QualityMedium); err == nil {
+		return true
+	}
+	// Fallback bridge: GStreamer pipewiresrc raw RGBA -> ffmpeg (or built-in GIF) requires no gst-plugins-ugly!
+	if hasGstRawPipeBridge() {
+		if _, hasFF := lookupBin("ffmpeg"); hasFF {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // portalSourceTypesForMode maps myL4uncher capture modes to XDG Portal ScreenCast source type masks:
@@ -438,19 +458,24 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 	targetFmt := opts.Format
 	recordPath := outPath
 	convertToGIF := false
+	encPipeline, encErr := probeGstEncoderPipeline(targetFmt, opts.Quality)
 	if opts.Format == FormatGIF {
-		if _, hasFF := lookupBin("ffmpeg"); !hasFF {
-			return 0, 0, errors.New("ffmpeg is required to convert Wayland PipeWire stream to GIF")
+		if _, hasFF := lookupBin("ffmpeg"); hasFF {
+			if p, pErr := probeGstEncoderPipeline(FormatMP4, opts.Quality); pErr == nil {
+				convertToGIF = true
+				targetFmt = FormatMP4
+				encPipeline = p
+				encErr = nil
+				recordPath = filepath.Join(os.TempDir(), fmt.Sprintf("myl4-portal-%d.mp4", time.Now().UnixNano()))
+				defer func() { _ = os.Remove(recordPath) }()
+			}
 		}
-		convertToGIF = true
-		targetFmt = FormatMP4
-		recordPath = filepath.Join(os.TempDir(), fmt.Sprintf("myl4-portal-%d.mp4", time.Now().UnixNano()))
-		defer func() { _ = os.Remove(recordPath) }()
 	}
 
-	encPipeline, err := probeGstEncoderPipeline(targetFmt, opts.Quality)
-	if err != nil {
-		return 0, 0, err
+	liveAnn := opts.HasLiveAnnotations != nil && opts.HasLiveAnnotations()
+	canRawBridge := hasGstRawPipeBridge() && (opts.Format == FormatGIF || func() bool { _, ok := lookupBin("ffmpeg"); return ok }())
+	if encErr != nil && !canRawBridge {
+		return 0, 0, encErr
 	}
 
 	// Notify UI that the native system window/screen chooser is open.
@@ -467,13 +492,23 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 	}
 	defer sess.Close()
 
-	// Transition cleanly into active recording right after user confirms source in native dialog.
+	// Prefer raw RGBA PipeWire bridge when live annotations are enabled, GStreamer lacks an encoder,
+	// or direct GIF encoding is requested and the portal reported stream dimensions.
+	useRawBridge := canRawBridge && sess.streamW >= 16 && sess.streamH >= 16 && (liveAnn || encErr != nil || opts.Format == FormatGIF)
+
 	r.mu.Lock()
 	r.state = StateRecording
 	r.startedAt = time.Now()
+	if useRawBridge {
+		r.canPause = true
+	}
 	recSnap := r.snapshotLocked()
 	r.mu.Unlock()
 	r.emitState(recSnap)
+
+	if useRawBridge {
+		return r.recordPortalPipeWireBridge(ctx, stopCh, opts, gstBin, sess, outPath)
+	}
 
 	fps := opts.FPS
 	if fps < 5 {
@@ -486,7 +521,7 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 	// ExtraFiles[0] is guaranteed by Go os/exec to be inherited as FD 3 in the child process.
 	args := []string{
 		"-e",
-		"pipewiresrc", "fd=3", fmt.Sprintf("path=%d", sess.nodeID), "do-timestamp=true", "keepalive-time=1000", "!",
+		"pipewiresrc", "fd=3", fmt.Sprintf("path=%d", sess.nodeID), "do-timestamp=true", "keepalive-time=200", "!",
 		"videoconvert", "!",
 		"videorate", "!",
 		fmt.Sprintf("video/x-raw,framerate=%d/1", fps), "!",
@@ -530,11 +565,18 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 			r.mu.Unlock()
 			r.emitState(snap)
 			_ = cmd.Process.Signal(syscall.SIGINT)
+			// If the captured window/screen is completely static, pipewiresrc may wait for a new buffer before
+			// forwarding EOS; closing the Portal session after a short grace forces immediate clean EOS!
 			select {
 			case waitErr = <-waitCh:
-			case <-time.After(10 * time.Second):
-				_ = cmd.Process.Kill()
-				waitErr = <-waitCh
+			case <-time.After(600 * time.Millisecond):
+				sess.Close()
+				select {
+				case waitErr = <-waitCh:
+				case <-time.After(3400 * time.Millisecond):
+					_ = cmd.Process.Kill()
+					waitErr = <-waitCh
+				}
 			}
 			stopped = true
 		case <-ticker.C:
@@ -554,6 +596,254 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 		if err := transcodeVideoToGIF(ctx, recordPath, outPath, fps, opts.Quality); err != nil {
 			return 0, 0, err
 		}
+	}
+	return outW, outH, nil
+}
+
+// recordPortalPipeWireBridge pulls raw RGBA frames from the locked Wayland Portal PipeWire node
+// via gst-launch-1.0 fdsink, composites live annotations in Go, supports pause/resume, and streams
+// straight into ffmpeg (MP4/WebM) or the built-in GIF encoder with instant Stop().
+func (r *Recorder) recordPortalPipeWireBridge(
+	ctx context.Context,
+	stopCh <-chan struct{},
+	opts RecordOptions,
+	gstBin string,
+	sess *portalScreenCastSession,
+	outPath string,
+) (int, int, error) {
+	fps := opts.FPS
+	if opts.Format == FormatGIF {
+		if fps < 2 {
+			fps = 10
+		}
+		if fps > 20 {
+			fps = 20
+		}
+	} else {
+		if fps < 5 {
+			fps = 24
+		}
+		if fps > 60 {
+			fps = 60
+		}
+	}
+
+	outW, outH := sess.streamW, sess.streamH
+	maxW := 1920
+	if opts.Format == FormatGIF {
+		maxW = 960
+		if opts.Quality == QualityLow {
+			maxW = 640
+		} else if opts.Quality == QualityHigh {
+			maxW = 1280
+		}
+	} else {
+		if opts.Quality == QualityLow {
+			maxW = 1280
+		} else if opts.Quality == QualityHigh {
+			maxW = 3840
+		}
+	}
+	if outW > maxW {
+		outH = max(2, (outH*maxW)/outW)
+		outW = maxW
+	}
+	outW = clampEven(outW)
+	outH = clampEven(outH)
+
+	gstCtx, gstCancel := context.WithCancel(ctx)
+	defer gstCancel()
+
+	gstArgs := []string{
+		"-q",
+		"pipewiresrc", "fd=3", fmt.Sprintf("path=%d", sess.nodeID), "do-timestamp=true", "keepalive-time=200", "!",
+		"videoconvert", "!",
+	}
+	if hasGstElement("videoscale") {
+		gstArgs = append(gstArgs, "videoscale", "!")
+	}
+	if hasGstElement("videorate") {
+		gstArgs = append(gstArgs, "videorate", "!")
+	}
+	gstArgs = append(gstArgs,
+		fmt.Sprintf("video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1", outW, outH, fps), "!",
+		"fdsink", "fd=1",
+	)
+
+	gstCmd := exec.CommandContext(gstCtx, gstBin, gstArgs...)
+	gstCmd.ExtraFiles = []*os.File{sess.pwFile}
+	gstStderr := newTailBuffer(2048)
+	gstCmd.Stderr = gstStderr
+	rawOut, err := gstCmd.StdoutPipe()
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := gstCmd.Start(); err != nil {
+		return 0, 0, fmt.Errorf("launch PipeWire frame bridge: %w", err)
+	}
+	gstDone := make(chan error, 1)
+	go func() { gstDone <- gstCmd.Wait() }()
+
+	// Stop the PipeWire reader immediately the instant stopCh closes so Stop() never hangs.
+	go func() {
+		select {
+		case <-stopCh:
+			gstCancel()
+			if gstCmd.Process != nil {
+				_ = gstCmd.Process.Kill()
+			}
+			sess.Close()
+		case <-gstCtx.Done():
+		}
+	}()
+
+	frameBytes := outW * outH * 4
+	buf := make([]byte, frameBytes)
+
+	if opts.Format == FormatGIF {
+		var frames []*image.Paletted
+		var delays []int
+		defaultDelayCS := max(2, 100/fps)
+		var lastAt time.Time
+		for {
+			if _, rErr := io.ReadFull(rawOut, buf); rErr != nil {
+				break
+			}
+			r.mu.Lock()
+			paused := r.state == StatePaused
+			r.mu.Unlock()
+			if paused {
+				lastAt = time.Time{}
+				continue
+			}
+			img := &image.NRGBA{
+				Pix:    append([]byte(nil), buf...),
+				Stride: outW * 4,
+				Rect:   image.Rect(0, 0, outW, outH),
+			}
+			if comp := r.getCompositor(); comp != nil {
+				if overlaid := comp(img); overlaid != nil {
+					img = overlaid
+				}
+			}
+			pal := image.NewPaletted(image.Rect(0, 0, outW, outH), palette.Plan9)
+			draw.FloydSteinberg.Draw(pal, pal.Bounds(), img, img.Bounds().Min)
+			now := time.Now()
+			if !lastAt.IsZero() && len(delays) > 0 {
+				dtCS := max(2, min(50, int(now.Sub(lastAt).Milliseconds()/10)))
+				delays[len(delays)-1] = dtCS
+			}
+			lastAt = now
+			frames = append(frames, pal)
+			delays = append(delays, defaultDelayCS)
+
+			r.mu.Lock()
+			r.frameCount = len(frames)
+			snap := r.snapshotLocked()
+			r.mu.Unlock()
+			r.emitState(snap)
+		}
+		gstCancel()
+		<-gstDone
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+		if len(frames) == 0 {
+			return 0, 0, validateRecordedOutput(outPath, errors.New("no PipeWire frames received"), gstStderr.LastSummary())
+		}
+		f, err := os.Create(outPath)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer f.Close()
+		if err := gif.EncodeAll(f, &gif.GIF{Image: frames, Delay: delays}); err != nil {
+			return 0, 0, err
+		}
+		return outW, outH, nil
+	}
+
+	ffmpegBin, ok := lookupBin("ffmpeg")
+	if !ok {
+		gstCancel()
+		<-gstDone
+		return 0, 0, errors.New("ffmpeg not found for PipeWire video bridge")
+	}
+	caps := probeFFmpegEncoders(ffmpegBin)
+	ffArgs := buildFFmpegPipeArgs(opts, outW, outH, fps, caps, outPath)
+	ffCmd := exec.CommandContext(ctx, ffmpegBin, ffArgs...)
+	ffStderr := newTailBuffer(4096)
+	ffCmd.Stderr = ffStderr
+	ffIn, err := ffCmd.StdinPipe()
+	if err != nil {
+		gstCancel()
+		<-gstDone
+		return 0, 0, err
+	}
+	if err := ffCmd.Start(); err != nil {
+		gstCancel()
+		<-gstDone
+		return 0, 0, err
+	}
+	ffWait := make(chan error, 1)
+	go func() { ffWait <- ffCmd.Wait() }()
+
+	frameCount := 0
+	for {
+		if _, rErr := io.ReadFull(rawOut, buf); rErr != nil {
+			break
+		}
+		r.mu.Lock()
+		paused := r.state == StatePaused
+		r.mu.Unlock()
+		if paused {
+			continue
+		}
+		payload := buf
+		if comp := r.getCompositor(); comp != nil {
+			img := &image.NRGBA{
+				Pix:    append([]byte(nil), buf...),
+				Stride: outW * 4,
+				Rect:   image.Rect(0, 0, outW, outH),
+			}
+			if overlaid := comp(img); overlaid != nil {
+				payload = nrgbaBytes(overlaid)
+			}
+		}
+		if _, wErr := ffIn.Write(payload); wErr != nil {
+			break
+		}
+		frameCount++
+		if frameCount == 1 || frameCount%max(1, fps/3) == 0 {
+			r.mu.Lock()
+			r.frameCount = frameCount
+			snap := r.snapshotLocked()
+			r.mu.Unlock()
+			r.emitState(snap)
+		}
+	}
+
+	gstCancel()
+	<-gstDone
+	_ = ffIn.Close()
+
+	var waitErr error
+	select {
+	case waitErr = <-ffWait:
+	case <-time.After(5 * time.Second):
+		if ffCmd.Process != nil {
+			_ = ffCmd.Process.Kill()
+		}
+		waitErr = <-ffWait
+	}
+	if ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
+	summary := ffStderr.LastSummary()
+	if summary == "" {
+		summary = gstStderr.LastSummary()
+	}
+	if err := validateRecordedOutput(outPath, waitErr, summary); err != nil {
+		return 0, 0, err
 	}
 	return outW, outH, nil
 }

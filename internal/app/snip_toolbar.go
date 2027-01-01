@@ -566,6 +566,83 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		})
 	}
 
+	// 4b. Searchable Scrollable System Font Dropdown Popover (lists ALL installed system fonts, zero wheel-switching)
+	if ss.fontPickerOpen {
+		allFonts := ss.ensureFontOptions()
+		fx, fy := ss.computeDimmedAreaPlacement(280, 300, false)
+		ui.Column().Style(
+			s.Position(s.Absolute), s.Left(fx), s.Top(fy), s.Width(280),
+			s.Padding(6), s.Gap(5),
+			s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+		).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Text(fmt.Sprintf(i18n.T("选择系统字体 (%d)", "System Fonts (%d)"), len(allFonts))).
+					Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.Grow(1))
+				snipSubIconBtn(snipIconClose, "CloseFonts", i18n.T("关闭字体列表", "Close Font Picker"), false, func() {
+					ss.fontPickerOpen = false
+					if ss.fontFilterSig != nil {
+						ss.fontFilterSig.Set("")
+					}
+					ss.bumpToolbar()
+				})
+			})
+			ui.TextInput(ss.fontFilterSig).
+				Placeholder(i18n.T("搜索字体名称…", "Search installed fonts…")).
+				Style(s.Width(s.Fill), s.Height(24), uikit.SquareInput)
+			ui.Dynamic(func() {
+				q := strings.ToLower(strings.TrimSpace(ss.fontFilterSig.Get()))
+				cur := strings.TrimSpace(ss.fontFamily)
+				var filtered []screencap.FontOption
+				for _, opt := range allFonts {
+					if q == "" || strings.Contains(strings.ToLower(opt.Name), q) {
+						filtered = append(filtered, opt)
+					}
+				}
+				ui.ScrollView().Style(
+					s.Width(s.Fill), s.Height(220),
+					s.Background(s.Palette.Background),
+					s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+				).Children(func() {
+					if len(filtered) == 0 {
+						ui.Text(i18n.T("未找到匹配字体", "No matching fonts")).
+							Style(s.Padding(8), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+						return
+					}
+					for _, opt := range filtered {
+						fam := opt.Name
+						active := strings.EqualFold(cur, fam) || (fam == "Auto" && (cur == "" || strings.EqualFold(cur, "auto")))
+						display := fam
+						if fam == "Auto" {
+							display = i18n.T("自动（多语言 CJK+Latin）", "Auto (Multilingual)")
+						}
+						bg := s.Palette.Background
+						fg := s.Palette.Text
+						if active {
+							bg = s.Palette.Accent
+							fg = s.RGB(255, 255, 255)
+						}
+						ui.Row().
+							Label("字体:"+fam).
+							OnClick(func() {
+								ss.selectFontFamily(fam)
+							}).
+							Style(
+								s.Direction(s.Horizontal), s.Align(s.Center), s.Padding(4, 8), s.Gap(6),
+								s.Background(bg), s.Cursor(s.CursorPointer), s.Radius(0),
+								s.When(!active, s.Hover(s.Background(s.Palette.SurfaceHover))),
+							).
+							Children(func() {
+								ui.Text(display).Style(s.FontSize(11.5), s.TextColor(fg), s.Grow(1))
+								if active {
+									ui.Text("✓").Style(s.FontSize(11.5), s.FontWeight(s.Bold), s.TextColor(fg))
+								}
+							})
+					}
+				})
+			})
+		})
+	}
+
 	// 5. Compact Pure-Icon Floating Toolbar + Contextual Drop-Down Property Bar
 	hasStyleRow := ss.activeTool != screencap.ToolSelect || ss.doc.SelectedID != 0
 	hasMoreRow := ss.moreToolsOpen
@@ -574,6 +651,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 	selectTool := func(tk screencap.ToolKind) {
 		_ = ss.commitPendingText()
 		_ = ss.commitActivePolyline()
+		ss.fontPickerOpen = false
 		if ss.activeTool == tk {
 			ss.activeTool = screencap.ToolSelect
 		} else {
@@ -916,29 +994,27 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
+					fontCaret := "▾"
+					fontBtnBg := s.Palette.Background
+					fontBtnFg := s.Palette.Text
+					if ss.fontPickerOpen {
+						fontCaret = "▴"
+						fontBtnBg = s.Palette.Accent
+						fontBtnFg = s.RGB(255, 255, 255)
+					}
 					ui.Box().
 						Label("字体").
-						Tooltip(fmt.Sprintf("%s: %s", i18n.T("点击或滚轮切换多语言字体", "Click or scroll to switch font family"), ss.fontFamily)).
-						OnClick(func() { ss.cycleFontFamily(1) }).
-						OnScroll(func(se ui.ScrollEvent) bool {
-							if se.DY == 0 {
-								return false
-							}
-							if se.DY < 0 {
-								ss.cycleFontFamily(1)
-							} else {
-								ss.cycleFontFamily(-1)
-							}
-							return true
-						}).
+						Tooltip(fmt.Sprintf("%s: %s", i18n.T("点击展开全部系统字体列表", "Click to open full system font list"), ss.fontFamily)).
+						OnClick(func() { ss.toggleFontPicker() }).
 						Style(
 							s.Padding(0, 6), s.Height(24), s.Justify(s.Center), s.Align(s.Center),
-							s.Background(s.Palette.Background),
+							s.Background(fontBtnBg),
 							s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
-							s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer),
+							s.When(!ss.fontPickerOpen, s.Hover(s.Background(s.Palette.SurfaceHover))),
+							s.Cursor(s.CursorPointer),
 						).
 						Children(func() {
-							ui.Text(ss.displayFontLabel()).Style(s.FontSize(11), s.TextColor(s.Palette.Text))
+							ui.Text(fmt.Sprintf("%s %s", ss.displayFontLabel(), fontCaret)).Style(s.FontSize(11), s.TextColor(fontBtnFg))
 						})
 					snipSubIconBtn(snipIconText, "文字描边", fmt.Sprintf("%s: %dpx", i18n.T("文字描边宽度（点击循环 0-5px）", "Text Outline Width"), ss.outlineWidth), ss.outlineWidth > 0, func() {
 						ss.outlineWidth = (ss.outlineWidth + 1) % 6

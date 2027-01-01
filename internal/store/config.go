@@ -62,55 +62,93 @@ type HotCornersConfig struct {
 
 // ScreenshotConfig stores all capture, annotation palette, pin, and export preferences.
 type ScreenshotConfig struct {
-	AutoSave          bool                     `json:"auto_save"`
-	AutoSaveDir       string                   `json:"auto_save_dir"`
-	AutoSaveTemplate  string                   `json:"auto_save_template"`
-	AutoSaveFormat    string                   `json:"auto_save_format"` // "png" | "jpg"
-	QuickSaveTemplate string                   `json:"quick_save_template"`
-	QuickSaveFormat   string                   `json:"quick_save_format"` // "png" | "jpg"
-	DefaultUnit       string                   `json:"default_unit"`      // "px" | "dip"
-	DefaultDelaySec   int                      `json:"default_delay_sec"`
-	IncludeCursor     bool                     `json:"include_cursor"`
-	HideOnManualSave  bool                     `json:"hide_on_manual_save"`
-	ShadowEnabled     bool                     `json:"shadow_enabled"`
-	ShadowRadius      int                      `json:"shadow_radius"`
-	ShadowBorderWidth int                      `json:"shadow_border_width"`
-	CornerRadius      int                      `json:"corner_radius"`
-	DefaultThumbW     int                      `json:"default_thumb_w"`
-	DefaultThumbH     int                      `json:"default_thumb_h"`
-	PinAllWorkspaces  bool                     `json:"pin_all_workspaces"`
-	ExportQuality     int                      `json:"export_quality"` // 50..100 for JPEG; 100 = lossless PNG
-	TextFontFamily    string                   `json:"text_font_family,omitempty"`
-	Magnifier         MagnifierConfig          `json:"magnifier"`
-	Palette           *screencap.PaletteConfig `json:"palette,omitempty"`
-	ExternalApps      []ExternalAppTarget      `json:"external_apps,omitempty"`
+	AutoSave            bool                     `json:"auto_save"`
+	AutoSaveDir         string                   `json:"auto_save_dir"`
+	AutoSaveTemplate    string                   `json:"auto_save_template"`
+	AutoSaveFormat      string                   `json:"auto_save_format"` // "png" | "jpg"
+	QuickSaveTemplate   string                   `json:"quick_save_template"`
+	QuickSaveFormat     string                   `json:"quick_save_format"` // "png" | "jpg"
+	DefaultUnit         string                   `json:"default_unit"`      // "px" | "dip"
+	DefaultDelaySec     int                      `json:"default_delay_sec"`
+	IncludeCursor       bool                     `json:"include_cursor"`
+	HideOnManualSave    bool                     `json:"hide_on_manual_save"`
+	ShadowEnabled       bool                     `json:"shadow_enabled"`
+	ShadowRadius        int                      `json:"shadow_radius"`
+	ShadowBorderWidth   int                      `json:"shadow_border_width"`
+	CornerRadius        int                      `json:"corner_radius"`
+	DefaultThumbW       int                      `json:"default_thumb_w"`
+	DefaultThumbH       int                      `json:"default_thumb_h"`
+	PinAllWorkspaces    bool                     `json:"pin_all_workspaces"`
+	ExportQuality       int                      `json:"export_quality"` // 50..100 for JPEG; 100 = lossless PNG
+	TextFontFamily      string                   `json:"text_font_family,omitempty"`
+	DefaultTextSize     int                      `json:"default_text_size"`
+	DefaultStrokeWidth  int                      `json:"default_stroke_width"`
+	DefaultOutlineWidth int                      `json:"default_outline_width"`
+	HistoryMaxItems     int                      `json:"history_max_items"`
+	AutoDetectQR        bool                     `json:"auto_detect_qr"`
+	AutoDetectWindows   bool                     `json:"auto_detect_windows"`
+	Magnifier           MagnifierConfig          `json:"magnifier"`
+	Palette             *screencap.PaletteConfig `json:"palette,omitempty"`
+	ExternalApps        []ExternalAppTarget      `json:"external_apps,omitempty"`
+}
+
+// ScreenRecConfig stores default preferences for the Screen Recorder Studio and worker.
+type ScreenRecConfig struct {
+	DefaultFormat     string `json:"default_format"`     // "mp4" | "gif" | "webm"
+	DefaultFPS        int    `json:"default_fps"`        // 2..60
+	DefaultQuality    string `json:"default_quality"`    // "low" | "medium" | "high"
+	DefaultDelaySec   int    `json:"default_delay_sec"`  // 0..10
+	IncludeCursor     bool   `json:"include_cursor"`
+	RecordAudio       bool   `json:"record_audio"`
+	BackendPreference string `json:"backend_preference"` // "" | "portal-pipewire" | "ffmpeg-pipe" | "builtin-gif"
+	ShowFloatingHUD   bool   `json:"show_floating_hud"`
+}
+
+// DefaultScreenRecConfig returns sensible cross-platform defaults for screen recording.
+func DefaultScreenRecConfig() ScreenRecConfig {
+	return ScreenRecConfig{
+		DefaultFormat:     "mp4",
+		DefaultFPS:        24,
+		DefaultQuality:    "medium",
+		DefaultDelaySec:   3,
+		IncludeCursor:     true,
+		RecordAudio:       false,
+		BackendPreference: "",
+		ShowFloatingHUD:   true,
+	}
 }
 
 // DefaultScreenshotConfig returns sensible defaults for the refactored screenshot & pin suite.
 func DefaultScreenshotConfig() ScreenshotConfig {
 	pal := screencap.DefaultPaletteConfig()
 	return ScreenshotConfig{
-		AutoSave:          false,
-		AutoSaveDir:       "",
-		AutoSaveTemplate:  "Capture_{date}_{time}_{w}x{h}",
-		AutoSaveFormat:    "png",
-		QuickSaveTemplate: "Capture_{date}_{time}_{w}x{h}",
-		QuickSaveFormat:   "png",
-		DefaultUnit:       "px",
-		DefaultDelaySec:   0,
-		IncludeCursor:     false,
-		HideOnManualSave:  true,
-		ShadowEnabled:     false,
-		ShadowRadius:      18,
-		ShadowBorderWidth: 1,
-		CornerRadius:      0,
-		DefaultThumbW:     160,
-		DefaultThumbH:     100,
-		PinAllWorkspaces:  true,
-		ExportQuality:     100,
-		TextFontFamily:    "Auto",
-		Magnifier:         DefaultMagnifierConfig(),
-		Palette:           &pal,
+		AutoSave:            false,
+		AutoSaveDir:         "",
+		AutoSaveTemplate:    "Capture_{date}_{time}_{w}x{h}",
+		AutoSaveFormat:      "png",
+		QuickSaveTemplate:   "Capture_{date}_{time}_{w}x{h}",
+		QuickSaveFormat:     "png",
+		DefaultUnit:         "px",
+		DefaultDelaySec:     0,
+		IncludeCursor:       false,
+		HideOnManualSave:    true,
+		ShadowEnabled:       false,
+		ShadowRadius:        18,
+		ShadowBorderWidth:   1,
+		CornerRadius:        0,
+		DefaultThumbW:       160,
+		DefaultThumbH:       100,
+		PinAllWorkspaces:    true,
+		ExportQuality:       100,
+		TextFontFamily:      "Auto",
+		DefaultTextSize:     20,
+		DefaultStrokeWidth:  4,
+		DefaultOutlineWidth: 0,
+		HistoryMaxItems:     40,
+		AutoDetectQR:        true,
+		AutoDetectWindows:   true,
+		Magnifier:           DefaultMagnifierConfig(),
+		Palette:             &pal,
 	}
 }
 
@@ -179,6 +217,7 @@ type Config struct {
 	TrayDoubleClickAction   string              `json:"tray_double_click_action"`
 	TrayRightClickAction    string              `json:"tray_right_click_action"`
 	ScreenRecSaveDir        string              `json:"screenrec_save_dir"`
+	ScreenRec               ScreenRecConfig     `json:"screenrec"`
 }
 
 // DefaultWebBangs returns the built-in default web search bangs.
@@ -198,7 +237,7 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:           8,
+		ConfigVersion:           9,
 		Language:                "zh-CN",
 		ThemeMode:               "system",
 		ThemeScheme:             "Catppuccin Mocha",
@@ -243,6 +282,7 @@ func DefaultConfig() Config {
 		WebBangs:              DefaultWebBangs(),
 		OSSSync:               DefaultOSSSyncConfig(),
 		Screenshot:            DefaultScreenshotConfig(),
+		ScreenRec:             DefaultScreenRecConfig(),
 		HotCorners:            HotCornersConfig{Enabled: false, DwellMs: 250},
 		TrayLeftClickAction:   TrayActionToggleMain,
 		TrayDoubleClickAction: TrayActionSnip,
@@ -300,7 +340,7 @@ func NewConfigStore(filePath string) *ConfigStore {
 				}
 			}
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 8
+				migrated := loaded.ConfigVersion < 9
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -408,6 +448,14 @@ func normalizeConfig(c *Config) {
 			c.TrayRightClickAction = TrayActionMenu
 		}
 		c.ConfigVersion = 8
+	}
+	if c.ConfigVersion < 9 {
+		c.Screenshot.AutoDetectQR = true
+		c.Screenshot.AutoDetectWindows = true
+		if c.ScreenRec.DefaultFormat == "" {
+			c.ScreenRec = DefaultScreenRecConfig()
+		}
+		c.ConfigVersion = 9
 	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"
@@ -529,6 +577,45 @@ func normalizeConfig(c *Config) {
 	}
 	if c.Screenshot.Magnifier.Size < 120 || c.Screenshot.Magnifier.Size > 260 {
 		c.Screenshot.Magnifier.Size = 160
+	}
+	if c.Screenshot.ExportQuality < 50 || c.Screenshot.ExportQuality > 100 {
+		c.Screenshot.ExportQuality = 100
+	}
+	if strings.TrimSpace(c.Screenshot.TextFontFamily) == "" {
+		c.Screenshot.TextFontFamily = "Auto"
+	}
+	if c.Screenshot.DefaultTextSize < 10 || c.Screenshot.DefaultTextSize > 96 {
+		c.Screenshot.DefaultTextSize = 20
+	}
+	if c.Screenshot.DefaultStrokeWidth < 1 || c.Screenshot.DefaultStrokeWidth > 24 {
+		c.Screenshot.DefaultStrokeWidth = 4
+	}
+	if c.Screenshot.DefaultOutlineWidth < 0 || c.Screenshot.DefaultOutlineWidth > 5 {
+		c.Screenshot.DefaultOutlineWidth = 0
+	}
+	if c.Screenshot.HistoryMaxItems < 5 || c.Screenshot.HistoryMaxItems > 200 {
+		c.Screenshot.HistoryMaxItems = 40
+	}
+	switch c.ScreenRec.DefaultFormat {
+	case "mp4", "gif", "webm":
+	default:
+		c.ScreenRec.DefaultFormat = "mp4"
+	}
+	if c.ScreenRec.DefaultFPS < 2 || c.ScreenRec.DefaultFPS > 60 {
+		c.ScreenRec.DefaultFPS = 24
+	}
+	switch c.ScreenRec.DefaultQuality {
+	case "low", "medium", "high":
+	default:
+		c.ScreenRec.DefaultQuality = "medium"
+	}
+	if c.ScreenRec.DefaultDelaySec < 0 || c.ScreenRec.DefaultDelaySec > 10 {
+		c.ScreenRec.DefaultDelaySec = 3
+	}
+	switch c.ScreenRec.BackendPreference {
+	case "", "portal-pipewire", "ffmpeg-pipe", "builtin-gif":
+	default:
+		c.ScreenRec.BackendPreference = ""
 	}
 	if c.Screenshot.Palette == nil {
 		defPal := screencap.DefaultPaletteConfig()

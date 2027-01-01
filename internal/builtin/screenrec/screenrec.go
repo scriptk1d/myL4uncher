@@ -270,29 +270,70 @@ type screenRecSession struct {
 }
 
 func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSession {
-	saveDir := ""
-	if prov.cfgStore != nil {
-		saveDir = prov.cfgStore.Get().ScreenRecSaveDir
+	backends := screenrec.ProbeBackends()
+	backendAvail := func(f screenrec.OutputFormat) bool {
+		for _, b := range backends {
+			if b.Format == f && b.Available {
+				return true
+			}
+		}
+		return false
 	}
+
+	saveDir := ""
+	defFmt := screenrec.FormatMP4
+	defEngine := ""
+	defFPS := 24
+	defQual := screenrec.QualityMedium
+	defDelay := 3
+	defCursor := true
+	defAudio := false
+	if prov.cfgStore != nil {
+		cfg := prov.cfgStore.Get()
+		saveDir = cfg.ScreenRecSaveDir
+		rc := cfg.ScreenRec
+		if rc.DefaultFormat != "" {
+			defFmt = screenrec.OutputFormat(rc.DefaultFormat)
+		}
+		defEngine = rc.BackendPreference
+		if rc.DefaultFPS >= 2 && rc.DefaultFPS <= 60 {
+			defFPS = rc.DefaultFPS
+		}
+		if rc.DefaultQuality != "" {
+			defQual = screenrec.QualityPreset(rc.DefaultQuality)
+		}
+		if rc.DefaultDelaySec >= 0 && rc.DefaultDelaySec <= 10 {
+			defDelay = rc.DefaultDelaySec
+		}
+		defCursor = rc.IncludeCursor
+		defAudio = rc.RecordAudio
+	}
+	if !backendAvail(defFmt) {
+		defFmt = screenrec.FormatGIF
+		if defFPS > 15 {
+			defFPS = 12
+		}
+	}
+
 	ctrl := prov.ctrl()
 	ss := &screenRecSession{
 		prov:           prov,
 		ctx:            ctx,
 		confirm:        uikit.NewConfirmController(),
 		modeSig:        ui.NewSignal(screencap.ModeFullScreen),
-		formatSig:      ui.NewSignal(screenrec.FormatGIF),
-		engineSig:      ui.NewSignal(""),
-		fpsSig:         ui.NewSignal(12),
-		qualitySig:     ui.NewSignal(screenrec.QualityMedium),
-		delaySig:       ui.NewSignal(3),
-		cursorSig:      ui.NewSignal(true),
-		audioSig:       ui.NewSignal(false),
+		formatSig:      ui.NewSignal(defFmt),
+		engineSig:      ui.NewSignal(defEngine),
+		fpsSig:         ui.NewSignal(defFPS),
+		qualitySig:     ui.NewSignal(defQual),
+		delaySig:       ui.NewSignal(defDelay),
+		cursorSig:      ui.NewSignal(defCursor),
+		audioSig:       ui.NewSignal(defAudio),
 		regXSig:        ui.NewSignal("0"),
 		regYSig:        ui.NewSignal("0"),
 		regWSig:        ui.NewSignal("1280"),
 		regHSig:        ui.NewSignal("720"),
 		saveDirSig:     ui.NewSignal(saveDir),
-		backends:       screenrec.ProbeBackends(),
+		backends:       backends,
 		backendsRevSig: ui.NewSignal[uint64](1),
 		snapSig:        ui.NewSignal(ctrl.Snapshot()),
 		revSig:         ui.NewSignal[uint64](1),
@@ -553,7 +594,10 @@ func (ss *screenRecSession) Render() {
 
 					uikit.SecondaryButtonSM(i18n.T("悬浮标注层", "Live Overlay"), func() {
 						if ss.prov.controller != nil || ss.prov.overlayHost != nil {
-							ctrl.ToggleOverlay()
+							go func() {
+								defer func() { _ = recover() }()
+								ctrl.ToggleOverlay()
+							}()
 						} else {
 							ss.rightTabSig.Set("annotate")
 						}

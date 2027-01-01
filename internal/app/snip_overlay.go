@@ -568,7 +568,7 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 			if mode == screencap.ModeActiveWindow {
 				capMode = screencap.ModeActiveWindow
 			}
-			if capMode == screencap.ModeFullScreen && opts.AutoAction == "" {
+			if capMode == screencap.ModeFullScreen && opts.AutoAction == "" && scCfg.AutoDetectWindows {
 				winsCh = make(chan []screencap.DetectedWindow, 1)
 				needAsyncDetect = true
 				go func() {
@@ -899,18 +899,21 @@ type snipOverlaySession struct {
 	blurRadius     int
 
 	// Automatic background QR/barcode detection for the active selection
-	autoQRMu    sync.Mutex
-	autoQRText  string
-	autoQRGen   uint64
-	autoQRTimer *time.Timer
+	autoDetectQR bool
+	autoQRMu     sync.Mutex
+	autoQRText   string
+	autoQRGen    uint64
+	autoQRTimer  *time.Timer
 
-	// Inline popovers: floating text box, dimension editor, palette editor, OCR/QR result card
+	// Inline popovers: floating text box, dimension editor, palette editor, font dropdown, OCR/QR result card
 	textEditing    bool
 	textPosDIP     ui.Point
 	textDraftSig   *ui.Signal[string]
 	textEditSig    *ui.Signal[uint64]
 	textInputEl    ui.Element
 	focusCanvasFn  func()
+	fontPickerOpen bool
+	fontFilterSig  *ui.Signal[string]
 	dimEditing     bool
 	dimWSig        *ui.Signal[string]
 	dimHSig        *ui.Signal[string]
@@ -979,6 +982,10 @@ func newSnipOverlaySession(
 	fontFam := "Auto"
 	exportFmt := "png"
 	exportQual := 100
+	defaultTextSz := 22.0
+	defaultStrokeW := 0.0
+	defaultOutlineW := 1
+	autoDetectQR := true
 	if host != nil && host.deps.ConfigStore != nil {
 		sc := host.deps.ConfigStore.Get().Screenshot
 		if sc.Palette != nil {
@@ -1000,9 +1007,22 @@ func newSnipOverlaySession(
 		if sc.ExportQuality >= 50 && sc.ExportQuality <= 100 {
 			exportQual = sc.ExportQuality
 		}
+		if sc.DefaultTextSize >= 10 && sc.DefaultTextSize <= 96 {
+			defaultTextSz = float64(sc.DefaultTextSize)
+		}
+		if sc.DefaultStrokeWidth >= 1 && sc.DefaultStrokeWidth <= 24 {
+			defaultStrokeW = float64(sc.DefaultStrokeWidth)
+		}
+		if sc.DefaultOutlineWidth >= 0 && sc.DefaultOutlineWidth <= 5 {
+			defaultOutlineW = sc.DefaultOutlineWidth
+		}
+		autoDetectQR = sc.AutoDetectQR
 	}
 	pal.Normalize()
 	initPen := pal.ActivePenSize()
+	if defaultStrokeW >= 1 {
+		initPen = defaultStrokeW
+	}
 	if initPen < 1 {
 		initPen = 3
 	}
@@ -1036,7 +1056,7 @@ func newSnipOverlaySession(
 		penSlot:        pal.ActiveSlot,
 		strokeWidthDIP: initPen,
 		brushDiamDIP:   max(16, initPen*5.0),
-		textFontDIP:    22,
+		textFontDIP:    defaultTextSz,
 		numberDiamDIP:  22,
 		fontFamily:     fontFam,
 		exportFormat:   exportFmt,
@@ -1051,14 +1071,16 @@ func newSnipOverlaySession(
 			screencap.ToolBlur:    screencap.BrushFreehand,
 			screencap.ToolMagnify: screencap.BrushEllipse,
 		},
-		outlineWidth:  1,
+		outlineWidth:  defaultOutlineW,
 		outlineColor:  color.NRGBA{R: 0, G: 0, B: 0, A: 235},
 		fillColor:     color.NRGBA{R: 18, G: 22, B: 32, A: 225},
 		magnifyZoom:   2.5,
 		mosaicSize:    12,
 		blurRadius:    7,
+		autoDetectQR:  autoDetectQR,
 		textDraftSig:  ui.NewSignal(""),
 		textEditSig:   ui.NewSignal[uint64](1),
+		fontFilterSig: ui.NewSignal(""),
 		dimWSig:       ui.NewSignal(""),
 		dimHSig:       ui.NewSignal(""),
 		dimRadiusSig:  ui.NewSignal(strconv.Itoa(cornerRad)),
@@ -1144,7 +1166,7 @@ func (ss *snipOverlaySession) stopAutoQRScan() {
 // scheduleAutoQRScan debounces a fast pure-Go QR/barcode scan on the current locked selection
 // so recognized QR codes appear automatically in the dimmed-area top info bar without blocking UI.
 func (ss *snipOverlaySession) scheduleAutoQRScan() {
-	if !ss.selLocked || ss.doc == nil || ss.doc.Base == nil {
+	if !ss.autoDetectQR || !ss.selLocked || ss.doc == nil || ss.doc.Base == nil {
 		ss.stopAutoQRScan()
 		return
 	}
@@ -1211,28 +1233,37 @@ func (ss *snipOverlaySession) displayFontLabel() string {
 	return f
 }
 
-func (ss *snipOverlaySession) cycleFontFamily(step int) {
+func (ss *snipOverlaySession) ensureFontOptions() []screencap.FontOption {
 	if len(ss.fontOptions) == 0 {
 		ss.fontOptions = screencap.ListSystemFonts()
 	}
-	if len(ss.fontOptions) == 0 {
-		return
+	return ss.fontOptions
+}
+
+func (ss *snipOverlaySession) toggleFontPicker() {
+	ss.ensureFontOptions()
+	ss.fontPickerOpen = !ss.fontPickerOpen
+	if ss.fontFilterSig != nil {
+		ss.fontFilterSig.Set("")
 	}
-	cur := strings.TrimSpace(ss.fontFamily)
-	idx := 0
-	for i, opt := range ss.fontOptions {
-		if strings.EqualFold(opt.Name, cur) || (i == 0 && (cur == "" || strings.EqualFold(cur, "auto"))) {
-			idx = i
-			break
-		}
+	if ss.fontPickerOpen {
+		ss.dimEditing = false
+		ss.palEditing = false
 	}
-	next := (idx + step) % len(ss.fontOptions)
-	if next < 0 {
-		next += len(ss.fontOptions)
+	ss.bumpToolbar()
+}
+
+func (ss *snipOverlaySession) selectFontFamily(family string) {
+	fam := strings.TrimSpace(family)
+	if fam == "" {
+		fam = "Auto"
 	}
-	ss.fontFamily = ss.fontOptions[next].Name
+	ss.fontFamily = fam
+	ss.fontPickerOpen = false
+	if ss.fontFilterSig != nil {
+		ss.fontFilterSig.Set("")
+	}
 	if ss.host != nil && ss.host.deps.ConfigStore != nil {
-		fam := ss.fontFamily
 		_ = ss.host.deps.ConfigStore.Update(func(c *store.Config) {
 			c.Screenshot.TextFontFamily = fam
 		})
@@ -1241,6 +1272,29 @@ func (ss *snipOverlaySession) cycleFontFamily(step int) {
 	ss.statusBanner = fmt.Sprintf("%s %s", i18n.T("字体", "Font"), ss.displayFontLabel())
 	ss.requestRepaint()
 	ss.bumpToolbar()
+	if ss.focusCanvasFn != nil {
+		ss.focusCanvasFn()
+	}
+}
+
+func (ss *snipOverlaySession) cycleFontFamily(step int) {
+	opts := ss.ensureFontOptions()
+	if len(opts) == 0 {
+		return
+	}
+	cur := strings.TrimSpace(ss.fontFamily)
+	idx := 0
+	for i, opt := range opts {
+		if strings.EqualFold(opt.Name, cur) || (i == 0 && (cur == "" || strings.EqualFold(cur, "auto"))) {
+			idx = i
+			break
+		}
+	}
+	next := (idx + step) % len(opts)
+	if next < 0 {
+		next += len(opts)
+	}
+	ss.selectFontFamily(opts[next].Name)
 }
 
 type exportQualityPreset struct {
@@ -2503,10 +2557,14 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 		return false, false
 	}
 
-	if ss.dimEditing || ss.palEditing {
+	if ss.dimEditing || ss.palEditing || ss.fontPickerOpen {
 		if ev.Key == ui.KeyEscape {
 			ss.dimEditing = false
 			ss.palEditing = false
+			ss.fontPickerOpen = false
+			if ss.fontFilterSig != nil {
+				ss.fontFilterSig.Set("")
+			}
 			return true, true
 		}
 		return false, false
@@ -3532,20 +3590,32 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 	// 2. Crisp Selection Border (showing rounded corner preview when CornerRadius > 0) & 8 Resize Handles
 	accent := s.Palette.Accent
 	p.Border(targetScr, accent, 2, float32(ss.cornerRadius))
+	activeSelHandle := ss.activeSelectionHandle()
 	if ss.selLocked {
-		for _, pt := range [][2]float32{
-			{targetScr.X, targetScr.Y},
-			{targetScr.X + targetScr.W*0.5, targetScr.Y},
-			{targetScr.X + targetScr.W, targetScr.Y},
-			{targetScr.X + targetScr.W, targetScr.Y + targetScr.H*0.5},
-			{targetScr.X + targetScr.W, targetScr.Y + targetScr.H},
-			{targetScr.X + targetScr.W*0.5, targetScr.Y + targetScr.H},
-			{targetScr.X, targetScr.Y + targetScr.H},
-			{targetScr.X, targetScr.Y + targetScr.H*0.5},
-		} {
-			hr := ui.Rect{X: pt[0] - 4, Y: pt[1] - 4, W: 8, H: 8}
-			p.Fill(hr, s.RGB(255, 255, 255), 0)
-			p.Border(hr, accent, 1.5, 0)
+		handlePts := [8]struct {
+			h snipHandle
+			x float32
+			y float32
+		}{
+			{handleNW, targetScr.X, targetScr.Y},
+			{handleN, targetScr.X + targetScr.W*0.5, targetScr.Y},
+			{handleNE, targetScr.X + targetScr.W, targetScr.Y},
+			{handleE, targetScr.X + targetScr.W, targetScr.Y + targetScr.H*0.5},
+			{handleSE, targetScr.X + targetScr.W, targetScr.Y + targetScr.H},
+			{handleS, targetScr.X + targetScr.W*0.5, targetScr.Y + targetScr.H},
+			{handleSW, targetScr.X, targetScr.Y + targetScr.H},
+			{handleW, targetScr.X, targetScr.Y + targetScr.H*0.5},
+		}
+		for _, hp := range handlePts {
+			if hp.h == activeSelHandle {
+				hr := ui.Rect{X: hp.x - 5, Y: hp.y - 5, W: 10, H: 10}
+				p.Fill(hr, accent, 0)
+				p.Border(hr, s.RGB(255, 255, 255), 1.5, 0)
+			} else {
+				hr := ui.Rect{X: hp.x - 4, Y: hp.y - 4, W: 8, H: 8}
+				p.Fill(hr, s.RGB(255, 255, 255), 0)
+				p.Border(hr, accent, 1.5, 0)
+			}
 		}
 	}
 
@@ -3673,8 +3743,8 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 		}
 	}
 
-	// 6. Customizable / Hideable Pixel Magnifier Loupe
-	if ss.magCfg.Enabled && ss.hasMouse && (!ss.selLocked || ss.gesture == gestureRubberBand || ss.gesture == gestureResizeSel) && bmp != nil {
+	// 6. Customizable / Hideable Pixel-Matrix Magnifier Loupe (also shown when hovering or dragging any of the 8 selection handles)
+	if ss.shouldShowMagnifierLoupe() && bmp != nil {
 		ss.drawMagnifierLoupe(p, r, bmp)
 	}
 }
@@ -3929,6 +3999,75 @@ func (ss *snipOverlaySession) drawLiveAnnotationPreview(p *ui.Painter, r ui.Rect
 	}
 }
 
+func (ss *snipOverlaySession) activeSelectionHandle() snipHandle {
+	if !ss.selLocked {
+		return handleNone
+	}
+	if ss.gesture == gestureResizeSel {
+		return ss.activeHdl
+	}
+	if ss.gesture == gestureNone && ss.hasMouse {
+		return hitTestHandles(ss.selRect, ss.mouseX, ss.mouseY)
+	}
+	return handleNone
+}
+
+func (ss *snipOverlaySession) shouldShowMagnifierLoupe() bool {
+	if !ss.magCfg.Enabled || !ss.hasMouse {
+		return false
+	}
+	if !ss.selLocked || ss.gesture == gestureRubberBand || ss.gesture == gestureResizeSel {
+		return true
+	}
+	return ss.activeSelectionHandle() != handleNone
+}
+
+// loupeFocusDIP returns the logical DIP point that the pixel-matrix loupe centers on.
+// When hovering or dragging one of the 8 selection handles, it snaps to that exact corner or edge
+// so the user sees the exact pixel boundary being aligned.
+func (ss *snipOverlaySession) loupeFocusDIP() (float32, float32, snipHandle) {
+	h := ss.activeSelectionHandle()
+	if h == handleNone || !ss.selLocked {
+		return ss.mouseX, ss.mouseY, handleNone
+	}
+	sel := ss.selRect
+	dragging := ss.gesture == gestureResizeSel
+	clampX := max(sel.X, min(ss.mouseX, sel.X+sel.W))
+	clampY := max(sel.Y, min(ss.mouseY, sel.Y+sel.H))
+	switch h {
+	case handleNW:
+		return sel.X, sel.Y, h
+	case handleN:
+		if dragging {
+			return clampX, sel.Y, h
+		}
+		return sel.X + sel.W*0.5, sel.Y, h
+	case handleNE:
+		return sel.X + sel.W, sel.Y, h
+	case handleE:
+		if dragging {
+			return sel.X + sel.W, clampY, h
+		}
+		return sel.X + sel.W, sel.Y + sel.H*0.5, h
+	case handleSE:
+		return sel.X + sel.W, sel.Y + sel.H, h
+	case handleS:
+		if dragging {
+			return clampX, sel.Y + sel.H, h
+		}
+		return sel.X + sel.W*0.5, sel.Y + sel.H, h
+	case handleSW:
+		return sel.X, sel.Y + sel.H, h
+	case handleW:
+		if dragging {
+			return sel.X, clampY, h
+		}
+		return sel.X, sel.Y + sel.H*0.5, h
+	default:
+		return ss.mouseX, ss.mouseY, handleNone
+	}
+}
+
 func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *ui.Bitmap) {
 	loupeW := float32(clampInt(ss.magCfg.Size, 120, 240))
 	style := ss.magCfg.Style
@@ -3950,13 +4089,15 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *
 	}
 	loupeTotalH := loupeGridH + footerH
 
-	lx := r.X + ss.mouseX + 20
-	ly := r.Y + ss.mouseY + 20
+	focusX, focusY, activeHdl := ss.loupeFocusDIP()
+
+	lx := r.X + focusX + 22
+	ly := r.Y + focusY + 22
 	if lx+loupeW > r.X+r.W-8 {
-		lx = r.X + ss.mouseX - loupeW - 20
+		lx = r.X + focusX - loupeW - 22
 	}
 	if ly+loupeTotalH > r.Y+r.H-8 {
-		ly = r.Y + ss.mouseY - loupeTotalH - 20
+		ly = r.Y + focusY - loupeTotalH - 22
 	}
 	lx = max(r.X+6, lx)
 	ly = max(r.Y+6, ly)
@@ -3965,31 +4106,63 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *
 	p.Fill(outer, s.RGB(16, 18, 26), 0)
 	p.Border(outer, s.Palette.BorderStrong, 1, 0)
 
-	imgPt := ss.dipToImage(ss.mouseX, ss.mouseY)
-	ix, iy := int(imgPt.X), int(imgPt.Y)
+	imgPt := ss.dipToImage(focusX, focusY)
+	ix, iy := int(math.Round(imgPt.X)), int(math.Round(imgPt.Y))
+	baseImg := ss.doc.Base
+	if baseImg != nil {
+		b := baseImg.Bounds()
+		if b.Dx() > 0 && b.Dy() > 0 {
+			ix = clampInt(ix, b.Min.X, b.Max.X-1)
+			iy = clampInt(iy, b.Min.Y, b.Max.Y-1)
+		}
+	}
 
 	if loupeGridH > 0 {
 		zoom := clampInt(ss.magCfg.Zoom, 4, 16)
-		radiusPx := max(3, 44/zoom)
-		span := float32(radiusPx*2 + 1)
-		srcRect := ui.Rect{
-			X: float32(max(0, ix-radiusPx)),
-			Y: float32(max(0, iy-radiusPx)),
-			W: span,
-			H: span,
-		}
+		radiusPx := max(3, min(9, 44/zoom))
+		spanInt := radiusPx*2 + 1
+		span := float32(spanInt)
 		gridRect := ui.Rect{X: lx + 2, Y: ly + 2, W: loupeW - 4, H: loupeGridH - 2}
+		cellW := gridRect.W / span
+		cellH := gridRect.H / span
 		clipRad := float32(0)
 		if style == "circle" {
 			clipRad = min(gridRect.W, gridRect.H) * 0.5
 		}
 		p.Clip(gridRect, clipRad, func() {
-			p.ImageRegion(bmp, srcRect, gridRect)
+			p.Fill(gridRect, s.RGB(10, 12, 18), 0)
+			if baseImg != nil {
+				b := baseImg.Bounds()
+				// Render each sampled pixel as a razor-sharp nearest-neighbor cell (zero bilinear blur).
+				for dy := -radiusPx; dy <= radiusPx; dy++ {
+					py := iy + dy
+					if py < b.Min.Y || py >= b.Max.Y {
+						continue
+					}
+					cy := gridRect.Y + float32(dy+radiusPx)*cellH
+					for dx := -radiusPx; dx <= radiusPx; dx++ {
+						px := ix + dx
+						if px < b.Min.X || px >= b.Max.X {
+							continue
+						}
+						off := baseImg.PixOffset(px, py)
+						col := s.RGB(baseImg.Pix[off], baseImg.Pix[off+1], baseImg.Pix[off+2])
+						cx := gridRect.X + float32(dx+radiusPx)*cellW
+						p.Fill(ui.Rect{X: cx, Y: cy, W: cellW + 0.5, H: cellH + 0.5}, col, 0)
+					}
+				}
+			} else if bmp != nil {
+				srcRect := ui.Rect{
+					X: float32(max(0, ix-radiusPx)),
+					Y: float32(max(0, iy-radiusPx)),
+					W: span,
+					H: span,
+				}
+				p.ImageRegion(bmp, srcRect, gridRect)
+			}
 			if ss.magCfg.ShowGrid {
-				cellW := gridRect.W / span
-				cellH := gridRect.H / span
-				gridCol := s.RGBA(255, 255, 255, 0.14)
-				for i := 1; i < int(span); i++ {
+				gridCol := s.RGBA(255, 255, 255, 0.16)
+				for i := 1; i < spanInt; i++ {
 					gx := gridRect.X + float32(i)*cellW
 					gy := gridRect.Y + float32(i)*cellH
 					p.Line(gx, gridRect.Y, gx, gridRect.Y+gridRect.H, 0.5, gridCol)
@@ -3997,10 +4170,20 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *
 				}
 			}
 			if ss.magCfg.ShowCrosshair {
-				cx := gridRect.X + gridRect.W*0.5
-				cy := gridRect.Y + gridRect.H*0.5
-				p.Line(gridRect.X, cy, gridRect.X+gridRect.W, cy, 1, s.Palette.Accent)
-				p.Line(cx, gridRect.Y, cx, gridRect.Y+gridRect.H, 1, s.Palette.Accent)
+				centerCell := ui.Rect{
+					X: gridRect.X + float32(radiusPx)*cellW,
+					Y: gridRect.Y + float32(radiusPx)*cellH,
+					W: cellW,
+					H: cellH,
+				}
+				cx := centerCell.X + centerCell.W*0.5
+				cy := centerCell.Y + centerCell.H*0.5
+				p.Line(gridRect.X, cy, centerCell.X, cy, 1.0, s.Palette.Accent)
+				p.Line(centerCell.X+centerCell.W, cy, gridRect.X+gridRect.W, cy, 1.0, s.Palette.Accent)
+				p.Line(cx, gridRect.Y, cx, centerCell.Y, 1.0, s.Palette.Accent)
+				p.Line(cx, centerCell.Y+centerCell.H, cx, gridRect.Y+gridRect.H, 1.0, s.Palette.Accent)
+				p.Border(centerCell, s.RGB(255, 255, 255), 1.2, 0)
+				p.Border(ui.Rect{X: centerCell.X - 1, Y: centerCell.Y - 1, W: centerCell.W + 2, H: centerCell.H + 2}, s.Palette.Accent, 1.0, 0)
 			}
 		})
 		if style == "circle" {
@@ -4019,7 +4202,13 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *
 		p.Text(line1, lx+26, ly+loupeGridH+8, s.RGB(245, 247, 250))
 	}
 	if footerH >= 44 {
-		hint := i18n.T("C 复制色值 · M 隐藏 · F2 贴图", "C Color · M Hide · F2 Pin")
+		var hint string
+		if activeHdl != handleNone && ss.selLocked {
+			selImg := ss.dipRectToImageRect(ss.selRect)
+			hint = fmt.Sprintf("%s · %s", screencap.FormatDimension(selImg.Dx(), selImg.Dy(), ss.sizeUnit, ss.dispScale), i18n.T("拖动逐像素对齐", "Drag 1px align"))
+		} else {
+			hint = i18n.T("C 复制色值 · M 隐藏 · F2 贴图", "C Color · M Hide · F2 Pin")
+		}
 		line2 := p.ShapeText(hint, s.Of(s.FontSize(9.5)), loupeW-14)
 		if line2 != nil {
 			p.Text(line2, lx+8, ly+loupeGridH+28, s.RGB(168, 176, 194))
