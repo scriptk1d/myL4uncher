@@ -49,6 +49,7 @@ type Application struct {
 	noteStore *store.NotesStore
 	registry  *core.Registry
 	appsProv  *apps.Provider
+	snipHost  *snipOverlayHost
 
 	panelWin          *desktop.Window
 	panelPres         *desktop.PanelPresenter
@@ -88,15 +89,18 @@ type Application struct {
 	lastBlurHideAtNS   atomic.Int64
 	previewPanelActive atomic.Bool
 
-	hkMu             sync.Mutex
-	hkPausedAtomic   atomic.Bool
-	resumeSeq        atomic.Uint64
-	lastResumeAtNS   atomic.Int64
-	activeMainKey    string
-	activeSuperKey   string
-	activeToolKeys   map[string]string
-	portalHotkeyNote string
-	hotkeysPaused    bool
+	hkMu                 sync.Mutex
+	registerShortcutFn   func(accel string, opts desktop.GlobalShortcutOptions, fn func()) error
+	unregisterShortcutFn func(accel string)
+	unregisterAllShortFn func()
+	hkPausedAtomic       atomic.Bool
+	resumeSeq            atomic.Uint64
+	lastResumeAtNS       atomic.Int64
+	activeMainKey        string
+	activeSuperKey       string
+	activeToolKeys       map[string]string
+	portalHotkeyNote     string
+	hotkeysPaused        bool
 
 	clipMu          sync.RWMutex
 	clipDirty       atomic.Bool
@@ -109,6 +113,10 @@ type Application struct {
 
 // New initializes the launcher stores, theme/zoom signals, and built-in tool registry.
 func New() *Application {
+	return newApplication(true)
+}
+
+func newApplication(applyOSTheme bool) *Application {
 	dataDir := resolveDataDir()
 	cfgStore := store.NewConfigStore(filepath.Join(dataDir, "config.json"))
 	cfg := cfgStore.Get()
@@ -199,13 +207,16 @@ func New() *Application {
 			log.Printf("snip: %s", msg)
 		},
 	})
+	a.snipHost = snipHost
 	shotProv.SetSnipOverlayHost(snipHost)
 	registry.Register(shotProv)
 	recProv := screenrec.NewProvider(cfgStore, dataDir)
 	recProv.SetOverlayHost(newRecOverlayHost(recProv.LiveAnnotations()))
 	registry.Register(recProv)
 
-	applyThemeMode(cfg.ThemeMode)
+	if applyOSTheme {
+		applyThemeMode(cfg.ThemeMode)
+	}
 	return a
 }
 
@@ -242,7 +253,7 @@ func (a *Application) HandleStartupArgs(args []string) {
 // HandleCommandArgs dispatches second-instance CLI arguments so external WM bindings
 // (`myl4uncher --toggle`, `--show`, `--hide`, `--super`, `--settings`, `--feature <code>`) work seamlessly.
 func (a *Application) HandleCommandArgs(args []string) {
-	for i := 1; i < len(args); i++ {
+	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--toggle":
 			a.ToggleMain()
@@ -1077,6 +1088,10 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 		{Label: labelShare, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
 		{Label: labelSnip, Accelerator: snipKey, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.snip", core.Payload{}) }},
 		{Label: labelPin, Accelerator: pinKey, Click: func(*desktop.MenuItem, *desktop.Window) {
+			if a.snipHost != nil && a.snipHost.IsActive() {
+				a.ShowMainWithFeature("screenshot.pin_clipboard", core.Payload{})
+				return
+			}
 			a.ShowMainWithFeature("screenshot.pin_clipboard", a.readLiveClipboardPayload())
 		}},
 		{Label: labelPinsMgr, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.studio", core.Payload{}) }},

@@ -55,11 +55,21 @@ func detectVisibleWindowsNative(ctx context.Context, _ image.Rectangle, _ float6
 		}
 	}
 
-	// 4. X11 / XWayland fallback (`xwininfo -root -children`)
+	// 4. X11 / XWayland fallback (`xwininfo -root -children` filtered to Map State: IsViewable)
 	if os.Getenv("DISPLAY") != "" {
 		if bin, err := exec.LookPath("xwininfo"); err == nil {
 			if out, err := exec.CommandContext(cctx, bin, "-root", "-children").Output(); err == nil {
-				if wins := ParseXWinInfoChildren(string(out)); len(wins) > 0 {
+				cands := ParseXWinInfoCandidates(string(out))
+				var wins []DetectedWindow
+				for _, c := range cands {
+					if detail, dErr := exec.CommandContext(cctx, bin, "-id", c.ID).Output(); dErr == nil {
+						if !strings.Contains(string(detail), "IsViewable") {
+							continue
+						}
+					}
+					wins = append(wins, c.Window)
+				}
+				if len(wins) > 0 {
 					return wins
 				}
 			}

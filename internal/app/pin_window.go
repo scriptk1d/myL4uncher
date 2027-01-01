@@ -13,13 +13,18 @@ import (
 )
 
 type floatingPin struct {
-	id       string
-	winTitle string
-	win      *desktop.Window
-	revSig   *ui.Signal[uint64]
-	hoverSig *ui.Signal[bool]
-	bmpMu    sync.Mutex
-	bmp      *ui.Bitmap
+	id         string
+	winTitle   string
+	win        *desktop.Window
+	revSig     *ui.Signal[uint64]
+	hoverSig   *ui.Signal[bool]
+	bmpMu      sync.Mutex
+	bmp        *ui.Bitmap
+	lastPosX   int
+	lastPosY   int
+	lastW      int
+	lastH      int
+	hasLastPos bool
 }
 
 // pinWindowHost manages native 1:1 frameless always-on-top desktop stickers for F2 pinned captures.
@@ -83,6 +88,15 @@ func (h *pinWindowHost) mutatePin(id string, fn func(*screencap.PinItem)) {
 	fp.revSig.Set(fp.revSig.Peek() + 1)
 }
 
+func (h *pinWindowHost) dismissPin(id string) {
+	h.ClosePin(id)
+	if h.pm != nil {
+		h.pm.Update(id, func(p *screencap.PinItem) {
+			p.Visible = false
+		})
+	}
+}
+
 func (h *pinWindowHost) copyPinImage(id string) {
 	it := h.pm.Get(id)
 	if it == nil {
@@ -136,7 +150,7 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 			}).
 			OnPointer(func(ev ui.PointerEvent) {
 				if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
-					h.ClosePin(id)
+					h.dismissPin(id)
 				}
 			}).
 			OnKey(func(ev ui.KeyEvent) bool {
@@ -152,7 +166,7 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 				switch ev.Key {
 				case ui.KeyEscape, ui.KeyW:
 					if ev.Key == ui.KeyEscape || modPrimary {
-						h.ClosePin(id)
+						h.dismissPin(id)
 						return true
 					}
 				case ui.Key1:
@@ -230,7 +244,7 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 					})
 				}
 				m.Separator()
-				m.Item(i18n.T("关闭贴图 (Esc / 双击)", "Close Pin (Esc / Double-Click)")).OnClick(func() { h.ClosePin(id) })
+				m.Item(i18n.T("关闭贴图 (Esc / 双击)", "Close Pin (Esc / Double-Click)")).OnClick(func() { h.dismissPin(id) })
 			}).
 			Style(uikit.PageFill, s.Position(s.Relative), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0)).
 			Children(func() {
@@ -266,7 +280,7 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 						uikit.ChipButton("↻", i18n.T("旋转", "Rotate"), false, func() {
 							h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
 						})
-						uikit.ChipButton("×", i18n.T("关闭 (Esc)", "Close"), false, func() { h.ClosePin(id) })
+						uikit.ChipButton("×", i18n.T("关闭 (Esc)", "Close"), false, func() { h.dismissPin(id) })
 					})
 				})
 			})
@@ -286,26 +300,49 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 	w, hgt := computePinLogicalSize(item, eff.Bounds().Dx(), eff.Bounds().Dy())
 
 	if exists && fp != nil && fp.win != nil {
+		if fp.win.IsDestroyed() {
+			h.mu.Lock()
+			delete(h.wins, item.ID)
+			h.mu.Unlock()
+			return
+		}
 		fp.bmpMu.Lock()
 		fp.bmp = bmp
+		posChanged := !fp.hasLastPos || fp.lastPosX != item.ScreenX || fp.lastPosY != item.ScreenY || fp.lastW != w || fp.lastH != hgt
+		if item.HasScreenPos {
+			fp.lastPosX, fp.lastPosY = item.ScreenX, item.ScreenY
+			fp.lastW, fp.lastH = w, hgt
+			fp.hasLastPos = true
+		}
 		fp.bmpMu.Unlock()
-		fp.revSig.Set(fp.revSig.Peek() + 1)
-		fp.win.SetAlwaysOnTop(item.AlwaysOnTop)
-		fp.win.SetOpacity(item.Opacity)
-		fp.win.SetIgnoreMouseEvents(item.ClickThrough)
-		fp.win.SetSize(w, hgt)
-		if desktop.NeedsWaylandCompositorMove() && fp.winTitle != "" {
-			if item.HasScreenPos {
-				desktop.UpdateWaylandPanelPosition(fp.winTitle, item.ScreenX, item.ScreenY, w, hgt, item.AlwaysOnTop)
+
+		applySync := func() {
+			if fp.win == nil || fp.win.IsDestroyed() {
+				return
+			}
+			fp.revSig.Set(fp.revSig.Peek() + 1)
+			fp.win.SetAlwaysOnTop(item.AlwaysOnTop)
+			fp.win.SetOpacity(item.Opacity)
+			fp.win.SetIgnoreMouseEvents(item.ClickThrough)
+			fp.win.SetSize(w, hgt)
+			if desktop.NeedsWaylandCompositorMove() && fp.winTitle != "" {
+				if item.HasScreenPos && posChanged {
+					desktop.UpdateWaylandPanelPosition(fp.winTitle, item.ScreenX, item.ScreenY, w, hgt, item.AlwaysOnTop)
+				} else {
+					desktop.SetWaylandWindowKeepAbove(fp.winTitle, item.AlwaysOnTop)
+				}
+			}
+			if item.Visible {
+				fp.win.Show()
 			} else {
-				desktop.SetWaylandWindowKeepAbove(fp.winTitle, item.AlwaysOnTop)
+				fp.win.Hide()
 			}
 		}
-		if item.Visible {
-			fp.win.Show()
-		} else {
-			fp.win.Hide()
-		}
+		fp.win.Update(applySync)
+		return
+	}
+
+	if !item.Visible {
 		return
 	}
 
@@ -341,15 +378,27 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			p.HasScreenPos = true
 		})
 	}
+	fp.lastPosX, fp.lastPosY = sx, sy
+	fp.lastW, fp.lastH = w, hgt
+	fp.hasLastPos = true
 
 	if desktop.NeedsWaylandCompositorMove() {
 		desktop.EnsureWaylandPanelRule(winTitle, sx, sy, w, hgt, item.AlwaysOnTop)
 		desktop.OnWaylandPanelDragged(winTitle, func(nx, ny int) {
-			h.pm.Update(id, func(p *screencap.PinItem) {
-				p.ScreenX = nx
-				p.ScreenY = ny
-				p.HasScreenPos = true
-			})
+			fp.bmpMu.Lock()
+			fp.lastPosX = nx
+			fp.lastPosY = ny
+			fp.hasLastPos = true
+			fp.bmpMu.Unlock()
+			if fp.win != nil && !fp.win.IsDestroyed() {
+				fp.win.Update(func() {
+					h.pm.Update(id, func(p *screencap.PinItem) {
+						p.ScreenX = nx
+						p.ScreenY = ny
+						p.HasScreenPos = true
+					})
+				})
+			}
 		})
 	}
 
@@ -390,7 +439,7 @@ func (h *pinWindowHost) ClosePin(id string) {
 	fp := h.wins[id]
 	delete(h.wins, id)
 	h.mu.Unlock()
-	if fp != nil && fp.win != nil {
+	if fp != nil && fp.win != nil && !fp.win.IsDestroyed() {
 		fp.win.Close()
 	}
 }

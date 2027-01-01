@@ -4,6 +4,14 @@ Detailed changelog and release highlights across `myL4uncher` versions.
 
 ---
 
+## v0.6.2 -- Startup Custom Shortcut Fix, Linux Virtual Display Stability & CLI Second-Instance Routing
+
+- **Fixed Startup Crash on Custom Tool Shortcuts & Seamless `F1` Migration (`hotkeys.go`, `config.go`)**: Fixed an infinite recursion in `toolShortcutDescription` triggered on startup whenever `config.json` contained tool shortcuts beyond `screenshot.snip` and `screenshot.pin_clipboard`; prevented `DefaultConfig` map entries from ghost-merging into existing user shortcut maps during load; and added `ConfigVersion 7` migration automatically promoting legacy `"screenshot.studio": "F1"` bindings to the full-screen `screenshot.snip` mask.
+- **Linux Virtual Display (`virtio_gpu`) Renderer Consistency (`linux_runtime.go`, `main.go`)**: Synchronized `MYGO_GPU=0` whenever `PrepareLinuxRuntime` selects Cairo / disables Vulkan on virtualized Linux displays, preventing redundant `libvulkan_virtio.so` ICD probing against Cairo surfaces and flushing startup errors cleanly before exit.
+- **Fixed Second-Instance CLI Command Routing (`app.go`)**: Fixed `HandleCommandArgs` to inspect forwarded arguments starting at index `0` (`os.Args[1:]`), restoring `--super`, `--settings`, `--show`, `--hide`, and `--feature <code>` invocations when `myL4uncher` is already running in the background.
+- **Hardened `F1` Visible Window Filtering & Linux Capture Fallbacks (`windows_linux.go`, `capture_linux.go`, `pin_window.go`)**: Filtered X11 `xwininfo` window enumeration by `IsViewable` map state and excluded hidden launcher panels so `F1` hover snapping never highlights unmapped windows; added dependency-free `libgio` fallback for Wayland `org.freedesktop.portal.Screenshot` plus lossless `ffmpeg -f x11grab` capture on X11; and ensured UI-thread safety and visibility sync on floating `F2` pin windows.
+
+
 ## v0.6.1 -- F1 Full-Screen Mask Snip & Direct On-Screen Annotation Rewrite, 1:1 F2 Desktop Stickers & Wayland Hardening
 
 - **Direct `F1` Full-Screen Mask Snip & In-Place Annotation (`snip_overlay.go`)**: Rebuilt the capture workflow around an instant full-screen frozen screen mask bound to **`F1`** out of the box—eliminating intermediate studio windows. Hovering automatically highlights visible desktop windows (KDE Plasma 5/6 Wayland `KWin`, Hyprland, Sway, X11, Windows DWM, and macOS CoreGraphics) alongside a live 11x11 pixel magnifier loupe (`C` to copy `HEX`/`RGB`, `Tab` to switch format); clicking locks the window, dragging selects a custom box (`Shift` for `1:1`, `Ctrl/Cmd+A` for full screen) with 8 resize handles, and the floating toolbar lets you draw rectangles, ellipses, arrows, lines, freehand strokes, markers, mosaic, blur, step badges, on-spot text, and eraser directly on the screen at full HiDPI physical resolution.

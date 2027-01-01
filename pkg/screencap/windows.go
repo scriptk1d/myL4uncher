@@ -32,7 +32,10 @@ func DetectVisibleWindows(ctx context.Context, displayBounds image.Rectangle, sc
 		if excludePID > 0 && w.PID == excludePID {
 			continue
 		}
-		if strings.Contains(w.Title, "myL4uncher Snip Overlay") || strings.Contains(w.Title, "Live Recording Annotations") {
+		titleTrim := strings.TrimSpace(w.Title)
+		if titleTrim == "myL4uncher" || titleTrim == "myL4uncher Super Panel" ||
+			strings.Contains(titleTrim, "myL4uncher Snip Overlay") ||
+			strings.Contains(titleTrim, "Live Recording Annotations") {
 			continue
 		}
 		local := w.Bounds.Sub(displayBounds.Min).Intersect(dispLocal)
@@ -85,7 +88,7 @@ func HitTestWindow(windows []DetectedWindow, x, y int, displayW, displayH int) (
 
 var (
 	reKWinGeom = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+([0-9]+(?:\.\d+)?)\s*x\s*([0-9]+(?:\.\d+)?)`)
-	reXWinLine = regexp.MustCompile(`^\s*0x[0-9a-fA-F]+\s+(?:"([^"]*)"|\(has no name\)).*?:\s+\([^\)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)`)
+	reXWinLine = regexp.MustCompile(`^\s*(0x[0-9a-fA-F]+)\s+(?:"([^"]*)"|\(has no name\)).*?:\s+\([^\)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)`)
 )
 
 // ParseKWinSupportInfo parses visible normal windows from `org.kde.KWin.supportInformation` output
@@ -304,26 +307,36 @@ func ParseSwayTreeJSON(data []byte) []DetectedWindow {
 	return append(floating, tiled...)
 }
 
-// ParseXWinInfoChildren parses top-level X11 windows from `xwininfo -root -children` (frontmost first).
-func ParseXWinInfoChildren(out string) []DetectedWindow {
+// XWinCandidate holds a parsed X11 child window and its hex window ID for viewability filtering.
+type XWinCandidate struct {
+	ID     string
+	Window DetectedWindow
+}
+
+// ParseXWinInfoCandidates parses top-level X11 windows and their hex IDs from `xwininfo -root -children` (frontmost first).
+func ParseXWinInfoCandidates(out string) []XWinCandidate {
 	lines := strings.Split(out, "\n")
-	var parsed []DetectedWindow
+	var parsed []XWinCandidate
 	for _, line := range lines {
 		m := reXWinLine.FindStringSubmatch(line)
-		if len(m) != 8 {
+		if len(m) != 9 {
 			continue
 		}
-		title := m[1]
-		w, _ := strconv.Atoi(m[2])
-		h, _ := strconv.Atoi(m[3])
-		absX, _ := strconv.Atoi(m[6])
-		absY, _ := strconv.Atoi(m[7])
+		wid := m[1]
+		title := m[2]
+		w, _ := strconv.Atoi(m[3])
+		h, _ := strconv.Atoi(m[4])
+		absX, _ := strconv.Atoi(m[7])
+		absY, _ := strconv.Atoi(m[8])
 		if w < 32 || h < 32 {
 			continue
 		}
-		parsed = append(parsed, DetectedWindow{
-			Title:  title,
-			Bounds: image.Rect(absX, absY, absX+w, absY+h),
+		parsed = append(parsed, XWinCandidate{
+			ID: wid,
+			Window: DetectedWindow{
+				Title:  title,
+				Bounds: image.Rect(absX, absY, absX+w, absY+h),
+			},
 		})
 	}
 	// xwininfo -root -children outputs stacking order bottom-to-top; reverse for frontmost-first.
@@ -331,4 +344,14 @@ func ParseXWinInfoChildren(out string) []DetectedWindow {
 		parsed[i], parsed[j] = parsed[j], parsed[i]
 	}
 	return parsed
+}
+
+// ParseXWinInfoChildren parses top-level X11 windows from `xwininfo -root -children` (frontmost first).
+func ParseXWinInfoChildren(out string) []DetectedWindow {
+	cands := ParseXWinInfoCandidates(out)
+	wins := make([]DetectedWindow, 0, len(cands))
+	for _, c := range cands {
+		wins = append(wins, c.Window)
+	}
+	return wins
 }

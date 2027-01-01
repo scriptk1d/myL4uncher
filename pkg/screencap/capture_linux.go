@@ -29,6 +29,7 @@ func ProbeCaptureBackends() []BackendInfo {
 		{"maim", "X11 fast region/window capture"},
 		{"scrot", "X11 lightweight capture"},
 		{"import", "ImageMagick X11 capture"},
+		{"ffmpeg", "X11 x11grab lossless frame capture"},
 	}
 	out := make([]BackendInfo, 0, len(candidates))
 	for _, c := range candidates {
@@ -83,6 +84,9 @@ func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, stri
 		}
 		if img, err := captureWithGnomeScreenshot(ctx, opts); err == nil {
 			return img, "gnome-screenshot", img.Bounds(), nil
+		}
+		if img, err := captureWithFFmpegX11(ctx, opts); err == nil {
+			return img, "ffmpeg-x11grab", img.Bounds(), nil
 		}
 	}
 
@@ -280,41 +284,134 @@ func captureWithGnomeShellDBus(ctx context.Context, opts CaptureOptions) (*image
 }
 
 const xdgPortalPyScript = `
-import sys, gi
-gi.require_version('Gio', '2.0')
-from gi.repository import Gio, GLib
+import sys
+try:
+    import gi
+    gi.require_version('Gio', '2.0')
+    from gi.repository import Gio, GLib
 
-bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-loop = GLib.MainLoop()
-uri_out = []
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    loop = GLib.MainLoop()
+    uri_out = []
 
-def on_resp(conn, sender, path, iface, sig, params):
-    code, res = params.unpack()
-    if code == 0 and 'uri' in res:
-        uri_out.append(res['uri'])
-    loop.quit()
+    def on_resp(conn, sender, path, iface, sig, params):
+        code, res = params.unpack()
+        if code == 0 and 'uri' in res:
+            uri_out.append(res['uri'])
+        loop.quit()
 
-sub = bus.signal_subscribe(
-    'org.freedesktop.portal.Desktop',
-    'org.freedesktop.portal.Request',
-    'Response',
-    None, None, Gio.DBusSignalFlags.NONE, on_resp
-)
-GLib.timeout_add(3500, lambda: (loop.quit(), False)[1])
-bus.call_sync(
-    'org.freedesktop.portal.Desktop',
-    '/org/freedesktop/portal/desktop',
-    'org.freedesktop.portal.Screenshot',
-    'Screenshot',
-    GLib.Variant('(sa{sv})', ('', {'interactive': GLib.Variant('b', False)})),
-    GLib.VariantType('(o)'),
-    Gio.DBusCallFlags.NONE, 3000, None
-)
-loop.run()
-bus.signal_unsubscribe(sub)
-if not uri_out:
-    sys.exit(1)
-print(uri_out[0])
+    sub = bus.signal_subscribe(
+        'org.freedesktop.portal.Desktop',
+        'org.freedesktop.portal.Request',
+        'Response',
+        None, None, Gio.DBusSignalFlags.NONE, on_resp
+    )
+    GLib.timeout_add(3500, lambda: (loop.quit(), False)[1])
+    bus.call_sync(
+        'org.freedesktop.portal.Desktop',
+        '/org/freedesktop/portal/desktop',
+        'org.freedesktop.portal.Screenshot',
+        'Screenshot',
+        GLib.Variant('(sa{sv})', ('', {'interactive': GLib.Variant('b', False)})),
+        GLib.VariantType('(o)'),
+        Gio.DBusCallFlags.NONE, 3000, None
+    )
+    loop.run()
+    bus.signal_unsubscribe(sub)
+    if not uri_out:
+        sys.exit(1)
+    print(uri_out[0])
+except ImportError:
+    import ctypes, os, time
+    gio = ctypes.CDLL('libgio-2.0.so.0')
+    glib = ctypes.CDLL('libglib-2.0.so.0')
+    gobj = ctypes.CDLL('libgobject-2.0.so.0')
+
+    gio.g_bus_get_sync.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    gio.g_bus_get_sync.restype = ctypes.c_void_p
+    gio.g_dbus_connection_get_unique_name.argtypes = [ctypes.c_void_p]
+    gio.g_dbus_connection_get_unique_name.restype = ctypes.c_char_p
+    gio.g_dbus_connection_signal_subscribe.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p
+    ]
+    gio.g_dbus_connection_signal_subscribe.restype = ctypes.c_uint
+    gio.g_dbus_connection_signal_unsubscribe.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    gio.g_dbus_connection_call_sync.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+    ]
+    gio.g_dbus_connection_call_sync.restype = ctypes.c_void_p
+
+    glib.g_variant_new_parsed.restype = ctypes.c_void_p
+    glib.g_variant_get_child_value.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    glib.g_variant_get_child_value.restype = ctypes.c_void_p
+    glib.g_variant_get_uint32.argtypes = [ctypes.c_void_p]
+    glib.g_variant_get_uint32.restype = ctypes.c_uint32
+    glib.g_variant_lookup_value.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    glib.g_variant_lookup_value.restype = ctypes.c_void_p
+    glib.g_variant_get_string.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    glib.g_variant_get_string.restype = ctypes.c_char_p
+    glib.g_variant_unref.argtypes = [ctypes.c_void_p]
+    glib.g_main_context_default.restype = ctypes.c_void_p
+    glib.g_main_context_iteration.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    glib.g_main_context_iteration.restype = ctypes.c_int
+
+    bus = gio.g_bus_get_sync(2, None, None)
+    if not bus:
+        sys.exit(1)
+    uniq = gio.g_dbus_connection_get_unique_name(bus).decode('utf-8').lstrip(':').replace('.', '_')
+    tok = f'myl4cap_{os.getpid()}'
+    req_path = f'/org/freedesktop/portal/desktop/request/{uniq}/{tok}'.encode('utf-8')
+    uri_out = []
+    done = [False]
+
+    CBTYPE = ctypes.CFUNCTYPE(
+        None, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p
+    )
+    def on_sig(conn, sender, path, iface, sig, params, udata):
+        c0 = glib.g_variant_get_child_value(params, 0)
+        c1 = glib.g_variant_get_child_value(params, 1)
+        code = glib.g_variant_get_uint32(c0)
+        if code == 0 and c1:
+            uv = glib.g_variant_lookup_value(c1, b'uri', None)
+            if uv:
+                s = glib.g_variant_get_string(uv, None)
+                if s:
+                    uri_out.append(s.decode('utf-8'))
+                glib.g_variant_unref(uv)
+        glib.g_variant_unref(c0)
+        glib.g_variant_unref(c1)
+        done[0] = True
+
+    cb = CBTYPE(on_sig)
+    sub_id = gio.g_dbus_connection_signal_subscribe(
+        bus, b'org.freedesktop.portal.Desktop', b'org.freedesktop.portal.Request',
+        b'Response', req_path, None, 0, cb, None, None
+    )
+    parsed = glib.g_variant_new_parsed(
+        f"('', {{'interactive': <false>, 'handle_token': <'{tok}'>}})".encode('utf-8')
+    )
+    ret = gio.g_dbus_connection_call_sync(
+        bus, b'org.freedesktop.portal.Desktop', b'/org/freedesktop/portal/desktop',
+        b'org.freedesktop.portal.Screenshot', b'Screenshot',
+        parsed, None, 0, 3000, None, None
+    )
+    if not ret:
+        gio.g_dbus_connection_signal_unsubscribe(bus, sub_id)
+        sys.exit(1)
+    glib.g_variant_unref(ret)
+    ctx_def = glib.g_main_context_default()
+    deadline = time.monotonic() + 3.5
+    while not done[0] and time.monotonic() < deadline:
+        glib.g_main_context_iteration(ctx_def, 1)
+    gio.g_dbus_connection_signal_unsubscribe(bus, sub_id)
+    if not uri_out:
+        sys.exit(1)
+    print(uri_out[0])
 `
 
 func captureWithXDGPortal(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
@@ -469,4 +566,51 @@ func captureWithImport(ctx context.Context, opts CaptureOptions) (*image.NRGBA, 
 		return Crop(img, opts.Region), nil
 	}
 	return cropForDisplayBounds(img, opts), nil
+}
+
+func captureWithFFmpegX11(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
+	bin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, err
+	}
+	disp := strings.TrimSpace(os.Getenv("DISPLAY"))
+	if disp == "" {
+		return nil, errors.New("DISPLAY is empty")
+	}
+
+	var target image.Rectangle
+	if opts.Mode == ModeRegion && !opts.Region.Empty() {
+		target = opts.Region.Canon()
+	} else if !opts.DisplayBounds.Empty() {
+		sf := opts.ScaleFactor
+		if sf <= 0 {
+			sf = 1.0
+		}
+		db := opts.DisplayBounds.Canon()
+		target = image.Rect(
+			int(float64(db.Min.X)*sf),
+			int(float64(db.Min.Y)*sf),
+			int(float64(db.Max.X)*sf),
+			int(float64(db.Max.Y)*sf),
+		)
+	}
+
+	drawMouse := "0"
+	if opts.IncludeCursor {
+		drawMouse = "1"
+	}
+
+	args := []string{"-nostdin", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", drawMouse}
+	inputSpec := disp
+	if target.Dx() >= 16 && target.Dy() >= 16 && target.Min.X >= 0 && target.Min.Y >= 0 {
+		args = append(args, "-video_size", fmt.Sprintf("%dx%d", target.Dx(), target.Dy()))
+		inputSpec = fmt.Sprintf("%s+%d,%d", disp, target.Min.X, target.Min.Y)
+	}
+	args = append(args, "-i", inputSpec, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
+
+	out, err := exec.CommandContext(ctx, bin, args...).Output()
+	if err != nil {
+		return nil, err
+	}
+	return decodeToNRGBA(out)
 }

@@ -428,7 +428,9 @@ func (a *Application) ShowMainWithFeature(featureCode string, payload core.Paylo
 			if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
 				a.hideMainPanel()
 			}
-			if payload.IsEmpty() && featureCode != "screenshot.snip" {
+			skipClip := featureCode == "screenshot.snip" ||
+				(featureCode == "screenshot.pin_clipboard" && a.snipHost != nil && a.snipHost.IsActive())
+			if payload.IsEmpty() && !skipClip {
 				payload = a.readLiveClipboardPayload()
 			}
 			prov.ExecuteInstant(featureCode, "", payload, core.HostContext{

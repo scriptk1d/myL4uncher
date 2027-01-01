@@ -1,6 +1,7 @@
 package store
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -39,6 +40,36 @@ func TestConfigStoreCloneAndExcludedPatterns(t *testing.T) {
 	}
 	if !slices.Equal(reloaded.CustomAliases["codec.json"], []string{"j", "fmt"}) {
 		t.Fatalf("reloaded CustomAliases mismatch: %v", reloaded.CustomAliases["codec.json"])
+	}
+}
+
+func TestConfigMigration_LegacyStudioF1MigratesToSnip(t *testing.T) {
+	for _, ver := range []string{"5", "6"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		raw := `{
+  "config_version": ` + ver + `,
+  "feature_shortcuts": {
+    "screenshot.studio": "F1",
+    "clipboard.history": "Alt+V"
+  }
+}`
+		if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		got := NewConfigStore(path).Get()
+		if got.ConfigVersion != 7 {
+			t.Fatalf("ver=%s: expected ConfigVersion=7, got %d", ver, got.ConfigVersion)
+		}
+		if got.FeatureShortcuts["screenshot.snip"] != "F1" {
+			t.Fatalf("ver=%s: expected screenshot.snip=F1, got %+v", ver, got.FeatureShortcuts)
+		}
+		if _, exists := got.FeatureShortcuts["screenshot.studio"]; exists {
+			t.Fatalf("ver=%s: expected legacy screenshot.studio F1 removed, got %+v", ver, got.FeatureShortcuts)
+		}
+		if got.FeatureShortcuts["clipboard.history"] != "Alt+V" {
+			t.Fatalf("ver=%s: expected custom clipboard.history=Alt+V preserved, got %+v", ver, got.FeatureShortcuts)
+		}
 	}
 }
 

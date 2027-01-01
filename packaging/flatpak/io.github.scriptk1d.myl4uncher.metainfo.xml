@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.6.2" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.6.2</url>
+      <description>
+        <p>Fixed a startup crash when upgrading configurations with custom tool shortcuts and automatically migrated legacy F1 studio bindings to full-screen snipping; improved startup stability on Linux virtualized displays; restored second-instance command-line actions (--super, --settings, --feature); filtered hidden X11 windows during F1 auto-window selection; and expanded Linux Wayland and X11 screen capture fallbacks.</p>
+      </description>
+    </release>
     <release version="0.6.1" date="2027-01-01">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.6.1</url>
       <description>

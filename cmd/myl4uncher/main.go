@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"os"
+	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/app"
 	"github.com/scriptk1d/myL4uncher/internal/appicon"
@@ -17,6 +18,7 @@ func main() {
 		Comment:     "Desktop Launcher, Calculator, Clipboard History, Password Vault, Notes, and LAN File Sharing",
 		Categories:  "Utility;Development;System;Network;",
 	})
+	app.SyncLinuxRendererEnv()
 	appicon.EnsureLinuxPortalIdentity()
 
 	desktop.App.SetName("myL4uncher")
@@ -42,6 +44,8 @@ func main() {
 	})
 
 	if err := desktop.App.Run(); err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		time.Sleep(25 * time.Millisecond)
+		os.Exit(1)
 	}
 }

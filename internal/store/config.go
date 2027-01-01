@@ -85,7 +85,7 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:          6,
+		ConfigVersion:          7,
 		Language:               "zh-CN",
 		ThemeMode:              "system",
 		ThemeScheme:            "Catppuccin Mocha",
@@ -161,8 +161,23 @@ func NewConfigStore(filePath string) *ConfigStore {
 		if data, err := os.ReadFile(filePath); err == nil {
 			loaded := DefaultConfig()
 			loaded.ConfigVersion = 0
+			var rawKeys map[string]json.RawMessage
+			if json.Unmarshal(data, &rawKeys) == nil {
+				if _, ok := rawKeys["feature_shortcuts"]; ok {
+					loaded.FeatureShortcuts = nil
+				}
+				if _, ok := rawKeys["custom_aliases"]; ok {
+					loaded.CustomAliases = nil
+				}
+				if _, ok := rawKeys["disabled_features"]; ok {
+					loaded.DisabledFeatures = nil
+				}
+				if _, ok := rawKeys["pinned_super_panel"]; ok {
+					loaded.PinnedSuperPanel = nil
+				}
+			}
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 6
+				migrated := loaded.ConfigVersion < 7
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -217,6 +232,10 @@ func normalizeConfig(c *Config) {
 		if c.FeatureShortcuts == nil {
 			c.FeatureShortcuts = map[string]string{}
 		}
+		if c.FeatureShortcuts["screenshot.snip"] == "" && strings.EqualFold(strings.TrimSpace(c.FeatureShortcuts["screenshot.studio"]), "F1") {
+			delete(c.FeatureShortcuts, "screenshot.studio")
+			c.FeatureShortcuts["screenshot.snip"] = "F1"
+		}
 		used := map[string]bool{c.MainShortcut: true, c.SuperPanelShortcut: true}
 		for _, v := range c.FeatureShortcuts {
 			if v != "" {
@@ -235,6 +254,19 @@ func normalizeConfig(c *Config) {
 			c.PinnedSuperPanel["screenshot.pin_clipboard"] = true
 		}
 		c.ConfigVersion = 6
+	}
+	if c.ConfigVersion < 7 {
+		if c.FeatureShortcuts == nil {
+			c.FeatureShortcuts = map[string]string{}
+		}
+		if strings.EqualFold(strings.TrimSpace(c.FeatureShortcuts["screenshot.studio"]), "F1") {
+			snipCur := strings.TrimSpace(c.FeatureShortcuts["screenshot.snip"])
+			if snipCur == "" || strings.EqualFold(snipCur, "F1") {
+				delete(c.FeatureShortcuts, "screenshot.studio")
+				c.FeatureShortcuts["screenshot.snip"] = "F1"
+			}
+		}
+		c.ConfigVersion = 7
 	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"

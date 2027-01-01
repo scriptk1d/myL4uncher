@@ -80,13 +80,17 @@ Window 0x1004:
 		t.Fatalf("expected Floating Dialog first in Sway windows, got %+v", swayWins)
 	}
 
-	// 4. X11 xwininfo -root -children
+	// 4. X11 xwininfo -root -children (including candidate window ID extraction)
 	xwinOut := `
 xwininfo: Window id: 0x400 (the root window) (has no name)
   2 children:
      0x1800003 "Background Browser": ("firefox" "Firefox")  1200x800+50+40  +50+40
      0x2200007 "Top Calculator": ("calc" "Calc")  360x480+300+200  +300+200
 `
+	xCands := ParseXWinInfoCandidates(xwinOut)
+	if len(xCands) != 2 || xCands[0].ID != "0x2200007" || xCands[1].ID != "0x1800003" {
+		t.Fatalf("unexpected X11 window IDs: %+v", xCands)
+	}
 	xWins := ParseXWinInfoChildren(xwinOut)
 	if len(xWins) != 2 || xWins[0].Title != "Top Calculator" || xWins[0].Bounds != image.Rect(300, 200, 660, 680) {
 		t.Fatalf("unexpected X11 parsed windows: %+v", xWins)

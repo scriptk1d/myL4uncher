@@ -23,6 +23,29 @@ var (
 	defaultSuperShortcuts = []string{"Alt+Shift+C", "Ctrl+Space", "CmdOrCtrl+Shift+Space"}
 )
 
+func (a *Application) regShortcut(accel string, opts desktop.GlobalShortcutOptions, fn func()) error {
+	if a != nil && a.registerShortcutFn != nil {
+		return a.registerShortcutFn(accel, opts, fn)
+	}
+	return desktop.GlobalShortcut.RegisterWith(accel, opts, fn)
+}
+
+func (a *Application) unregShortcut(accel string) {
+	if a != nil && a.unregisterShortcutFn != nil {
+		a.unregisterShortcutFn(accel)
+		return
+	}
+	desktop.GlobalShortcut.Unregister(accel)
+}
+
+func (a *Application) unregAllShortcuts() {
+	if a != nil && a.unregisterAllShortFn != nil {
+		a.unregisterAllShortFn()
+		return
+	}
+	desktop.GlobalShortcut.UnregisterAll()
+}
+
 func toolShortcutID(featureCode string) string {
 	return "tool-" + strings.ReplaceAll(featureCode, ".", "-")
 }
@@ -52,15 +75,28 @@ func (a *Application) onSuperHotkeyPressed() {
 	a.ToggleSuperPanel()
 }
 
-func toolShortcutDescription(featureCode string) string {
+func formatToolShortcutDescription(featureCode, featureTitle string) string {
 	switch featureCode {
 	case "screenshot.snip":
 		return "Screen Snip & Annotate (F1)"
 	case "screenshot.pin_clipboard":
 		return "Pin Screenshot or Clipboard to Screen (F2)"
 	default:
-		return toolShortcutDescription(featureCode)
+		if title := strings.TrimSpace(featureTitle); title != "" {
+			return "Open myL4uncher tool: " + title
+		}
+		return "Open myL4uncher tool: " + featureCode
 	}
+}
+
+func (a *Application) toolShortcutDescription(featureCode string) string {
+	var title string
+	if a != nil && a.registry != nil {
+		if feat, _, _, ok := a.registry.LookupFeature(featureCode); ok {
+			title = feat.Title
+		}
+	}
+	return formatToolShortcutDescription(featureCode, title)
 }
 
 func (a *Application) onToolHotkeyPressed(featureCode string) {
@@ -68,6 +104,10 @@ func (a *Application) onToolHotkeyPressed(featureCode string) {
 		return
 	}
 	if featureCode == "screenshot.snip" {
+		a.ShowMainWithFeature(featureCode, core.Payload{})
+		return
+	}
+	if featureCode == "screenshot.pin_clipboard" && a.snipHost != nil && a.snipHost.IsActive() {
 		a.ShowMainWithFeature(featureCode, core.Payload{})
 		return
 	}
@@ -153,7 +193,7 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 	mainCands := buildShortcutCandidates(strings.TrimSpace(cfg.MainShortcut), defaultMainShortcuts, allowFallbacks)
 	var mainBound string
 	for idx, acc := range mainCands {
-		if err := desktop.GlobalShortcut.RegisterWith(acc, a.mainShortcutOpts(acc), a.onMainHotkeyPressed); err == nil {
+		if err := a.regShortcut(acc, a.mainShortcutOpts(acc), a.onMainHotkeyPressed); err == nil {
 			mainBound = acc
 			if idx > 0 && !a.waylandSession {
 				first := mainCands[0]
@@ -187,7 +227,7 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		if acc == a.activeMainKey {
 			continue
 		}
-		if err := desktop.GlobalShortcut.RegisterWith(acc, a.superShortcutOpts(), a.onSuperHotkeyPressed); err == nil {
+		if err := a.regShortcut(acc, a.superShortcutOpts(), a.onSuperHotkeyPressed); err == nil {
 			a.activeSuperKey = acc
 			if a.superCtrl != nil {
 				a.superCtrl.ShortcutHint.Set(acc)
@@ -204,9 +244,9 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		cCopy := code
 		opts := desktop.GlobalShortcutOptions{
 			ID:          toolShortcutID(cCopy),
-			Description: toolShortcutDescription(cCopy),
+			Description: a.toolShortcutDescription(cCopy),
 		}
-		if err := desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+		if err := a.regShortcut(acc, opts, func() {
 			a.onToolHotkeyPressed(cCopy)
 		}); err == nil {
 			a.activeToolKeys[cCopy] = acc
@@ -229,32 +269,32 @@ func (a *Application) pauseHotkeys(paused bool) {
 	}
 	if paused {
 		if a.activeMainKey != "" {
-			desktop.GlobalShortcut.Unregister(a.activeMainKey)
+			a.unregShortcut(a.activeMainKey)
 		}
 		if a.activeSuperKey != "" {
-			desktop.GlobalShortcut.Unregister(a.activeSuperKey)
+			a.unregShortcut(a.activeSuperKey)
 		}
 		for _, acc := range a.activeToolKeys {
 			if acc != "" {
-				desktop.GlobalShortcut.Unregister(acc)
+				a.unregShortcut(acc)
 			}
 		}
 		return
 	}
 	if a.activeMainKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.onMainHotkeyPressed)
+		_ = a.regShortcut(a.activeMainKey, a.mainShortcutOpts(a.activeMainKey), a.onMainHotkeyPressed)
 	}
 	if a.activeSuperKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(a.activeSuperKey, a.superShortcutOpts(), a.onSuperHotkeyPressed)
+		_ = a.regShortcut(a.activeSuperKey, a.superShortcutOpts(), a.onSuperHotkeyPressed)
 	}
 	for code, acc := range a.activeToolKeys {
 		cCopy := code
 		if acc != "" {
 			opts := desktop.GlobalShortcutOptions{
 				ID:          toolShortcutID(cCopy),
-				Description: toolShortcutDescription(cCopy),
+				Description: a.toolShortcutDescription(cCopy),
 			}
-			_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+			_ = a.regShortcut(acc, opts, func() {
 				a.onToolHotkeyPressed(cCopy)
 			})
 		}
@@ -271,7 +311,7 @@ func (a *Application) rebindMainHotkey(accel string) error {
 	}
 	live := !a.hotkeysPaused || a.waylandSession
 	if prev != "" && live {
-		desktop.GlobalShortcut.Unregister(prev)
+		a.unregShortcut(prev)
 	}
 	if a.waylandSession {
 		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, mainShortcutID)
@@ -290,9 +330,9 @@ func (a *Application) rebindMainHotkey(accel string) error {
 		return nil
 	}
 	if live {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, a.mainShortcutOpts(accel), a.onMainHotkeyPressed); err != nil {
+		if err := a.regShortcut(accel, a.mainShortcutOpts(accel), a.onMainHotkeyPressed); err != nil {
 			if prev != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.mainShortcutOpts(prev), a.onMainHotkeyPressed); rbErr != nil {
+				if rbErr := a.regShortcut(prev, a.mainShortcutOpts(prev), a.onMainHotkeyPressed); rbErr != nil {
 					a.activeMainKey = ""
 				}
 			}
@@ -322,7 +362,7 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 	}
 	live := !a.hotkeysPaused || a.waylandSession
 	if prev != "" && live {
-		desktop.GlobalShortcut.Unregister(prev)
+		a.unregShortcut(prev)
 	}
 	if a.waylandSession {
 		desktop.ResetLinuxPortalShortcut(linuxAppDesktopSlug, superShortcutID)
@@ -337,9 +377,9 @@ func (a *Application) rebindSuperHotkey(accel string) error {
 		return nil
 	}
 	if live {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, a.superShortcutOpts(), a.onSuperHotkeyPressed); err != nil {
+		if err := a.regShortcut(accel, a.superShortcutOpts(), a.onSuperHotkeyPressed); err != nil {
 			if prev != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(prev, a.superShortcutOpts(), a.onSuperHotkeyPressed); rbErr != nil {
+				if rbErr := a.regShortcut(prev, a.superShortcutOpts(), a.onSuperHotkeyPressed); rbErr != nil {
 					a.activeSuperKey = ""
 				}
 			}
@@ -366,7 +406,7 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	}
 	live := !a.hotkeysPaused || a.waylandSession
 	if old != "" && live {
-		desktop.GlobalShortcut.Unregister(old)
+		a.unregShortcut(old)
 	}
 	scID := toolShortcutID(featureCode)
 	if a.waylandSession {
@@ -378,14 +418,14 @@ func (a *Application) rebindToolHotkey(featureCode, accel string) error {
 	}
 	opts := desktop.GlobalShortcutOptions{
 		ID:          scID,
-		Description: toolShortcutDescription(featureCode),
+		Description: a.toolShortcutDescription(featureCode),
 	}
 	if live {
-		if err := desktop.GlobalShortcut.RegisterWith(accel, opts, func() {
+		if err := a.regShortcut(accel, opts, func() {
 			a.onToolHotkeyPressed(featureCode)
 		}); err != nil {
 			if old != "" {
-				if rbErr := desktop.GlobalShortcut.RegisterWith(old, opts, func() {
+				if rbErr := a.regShortcut(old, opts, func() {
 					a.onToolHotkeyPressed(featureCode)
 				}); rbErr != nil {
 					delete(a.activeToolKeys, featureCode)
@@ -463,21 +503,21 @@ func (a *Application) recoverAfterSystemResume(reason string) {
 	}
 
 	log.Printf("myL4uncher refreshing global shortcuts after %s", reason)
-	desktop.GlobalShortcut.UnregisterAll()
+	a.unregAllShortcuts()
 
 	if mainKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(mainKey, a.mainShortcutOpts(mainKey), a.onMainHotkeyPressed)
+		_ = a.regShortcut(mainKey, a.mainShortcutOpts(mainKey), a.onMainHotkeyPressed)
 	}
 	if superKey != "" {
-		_ = desktop.GlobalShortcut.RegisterWith(superKey, a.superShortcutOpts(), a.onSuperHotkeyPressed)
+		_ = a.regShortcut(superKey, a.superShortcutOpts(), a.onSuperHotkeyPressed)
 	}
 	for code, acc := range toolKeys {
 		cCopy := code
 		opts := desktop.GlobalShortcutOptions{
 			ID:          toolShortcutID(cCopy),
-			Description: toolShortcutDescription(cCopy),
+			Description: a.toolShortcutDescription(cCopy),
 		}
-		_ = desktop.GlobalShortcut.RegisterWith(acc, opts, func() {
+		_ = a.regShortcut(acc, opts, func() {
 			a.onToolHotkeyPressed(cCopy)
 		})
 	}
