@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.7.0" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.7.0</url>
+      <description>
+        <p>Refactored the screenshot, desktop pinning, annotation, and desktop customization suite: added UI sub-element hierarchy detection with parent/child stepping, pixel-precise cursor and selection nudging, Super Snip scroll-stitching, delayed capture, custom and editable dimensions (px/dip), fixed aspect ratios, rounded-corner and drop-shadow export, solid/transparent whiteboards, active window capture, screenshot history replay, refresh preserving annotations, auto-save/quick-save, hide-on-manual-save, Windows Share UI, and external app CLI dispatch; expanded floating pins with multi-select batch actions, interactive cropping, fixed and free-size thumbnails, group management, virtual desktop pinning, live editable color cards, and web image/file drag-and-drop; upgraded all 15 annotation tools with anti-aliased OpenType text fill/outline, 7 arrow styles, freehand brush shapes, rotation, secondary editing, 1-5 pen tips, draggable palette reordering, wheel opacity, and JSON palette sharing; added Screen Hot Corners, rich CLI options, universal per-feature global shortcuts with per-app ignore lists, customizable/hideable magnifier, custom tray mouse actions, and system accent color sync.</p>
+      </description>
+    </release>
     <release version="0.6.2" date="2027-01-01">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.6.2</url>
       <description>

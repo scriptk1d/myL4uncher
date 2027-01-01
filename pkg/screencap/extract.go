@@ -18,18 +18,12 @@ type ExtractResult struct {
 	Warning string
 }
 
-// ExtractText runs local OCR on img using installed platform OCR tools (e.g. tesseract).
+// ExtractText runs local OCR on img using tesseract or native OS OCR fallback (Windows 10+ WinRT OCR).
 func ExtractText(ctx context.Context, img image.Image, lang string) (ExtractResult, error) {
 	if img == nil {
 		return ExtractResult{}, errors.New("no image to extract text from")
 	}
-	bin, err := exec.LookPath("tesseract")
-	if err != nil {
-		return ExtractResult{
-			Warning: "Install tesseract-ocr to enable offline OCR text extraction",
-		}, errors.New("tesseract OCR engine not found in PATH")
-	}
-	tmp := filepath.Join(os.TempDir(), "myl4uncher-ocr-input.png")
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("myl4uncher-ocr-%d.png", os.Getpid()))
 	data, err := EncodePNG(img)
 	if err != nil {
 		return ExtractResult{}, err
@@ -39,36 +33,67 @@ func ExtractText(ctx context.Context, img image.Image, lang string) (ExtractResu
 	}
 	defer os.Remove(tmp)
 
-	args := []string{tmp, "stdout"}
-	if strings.TrimSpace(lang) != "" {
-		args = append(args, "-l", strings.TrimSpace(lang))
+	if bin, err := exec.LookPath("tesseract"); err == nil {
+		args := []string{tmp, "stdout"}
+		if strings.TrimSpace(lang) != "" {
+			args = append(args, "-l", strings.TrimSpace(lang))
+		}
+		out, err := exec.CommandContext(ctx, bin, args...).Output()
+		if err != nil && strings.TrimSpace(lang) != "" {
+			// Retry with default language if requested pack is not installed.
+			out, err = exec.CommandContext(ctx, bin, tmp, "stdout").Output()
+		}
+		if err == nil {
+			return ExtractResult{
+				Text:   strings.TrimSpace(string(out)),
+				Engine: "tesseract",
+			}, nil
+		}
 	}
-	out, err := exec.CommandContext(ctx, bin, args...).Output()
-	if err != nil && strings.TrimSpace(lang) != "" {
-		// Retry with default language if requested pack is not installed.
-		out, err = exec.CommandContext(ctx, bin, tmp, "stdout").Output()
+
+	// Windows 10+ built-in WinRT OCR engine fallback (zero external dependencies).
+	if ps, err := exec.LookPath("powershell"); err == nil {
+		escaped := strings.ReplaceAll(tmp, "'", "''")
+		script := fmt.Sprintf(`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+function Await($WinRtTask, $ResultType) {
+  $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`+"`"+`1' })[0].MakeGenericMethod($ResultType)
+  $t = $asTask.Invoke($null, @($WinRtTask))
+  $t.Wait() | Out-Null
+  return $t.Result
+}
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('%s')) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+$res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Write-Output $res.Text
+`, escaped)
+		if out, err := exec.CommandContext(ctx, ps, "-NoProfile", "-NonInteractive", "-Command", script).Output(); err == nil {
+			txt := strings.TrimSpace(string(out))
+			if txt != "" {
+				return ExtractResult{Text: txt, Engine: "winrt-ocr"}, nil
+			}
+		}
 	}
-	if err != nil {
-		return ExtractResult{}, fmt.Errorf("ocr failed: %w", err)
-	}
+
 	return ExtractResult{
-		Text:   strings.TrimSpace(string(out)),
-		Engine: "tesseract",
-	}, nil
+		Warning: "Install tesseract-ocr to enable offline OCR text extraction",
+	}, errors.New("OCR engine unavailable (install tesseract-ocr)")
 }
 
-// DecodeBarcode scans img for QR codes or 1D/2D barcodes using installed local decoders (zbarimg).
+// DecodeBarcode scans img for QR codes or 1D/2D barcodes using zbarimg or python3 cv2/pyzbar fallback.
 func DecodeBarcode(ctx context.Context, img image.Image) (ExtractResult, error) {
 	if img == nil {
 		return ExtractResult{}, errors.New("no image to scan")
 	}
-	bin, err := exec.LookPath("zbarimg")
-	if err != nil {
-		return ExtractResult{
-			Warning: "Install zbar (zbarimg) to enable local QR & barcode decoding",
-		}, errors.New("zbarimg decoder not found in PATH")
-	}
-	tmp := filepath.Join(os.TempDir(), "myl4uncher-qr-input.png")
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("myl4uncher-qr-%d.png", os.Getpid()))
 	data, err := EncodePNG(img)
 	if err != nil {
 		return ExtractResult{}, err
@@ -78,18 +103,53 @@ func DecodeBarcode(ctx context.Context, img image.Image) (ExtractResult, error) 
 	}
 	defer os.Remove(tmp)
 
-	out, err := exec.CommandContext(ctx, bin, "--quiet", "--raw", tmp).Output()
-	if err != nil {
+	if bin, err := exec.LookPath("zbarimg"); err == nil {
+		out, err := exec.CommandContext(ctx, bin, "--quiet", "--raw", tmp).Output()
+		if err == nil {
+			if text := strings.TrimSpace(string(out)); text != "" {
+				return ExtractResult{
+					Text:   text,
+					Engine: "zbarimg",
+				}, nil
+			}
+		}
 		return ExtractResult{}, errors.New("no QR code or barcode detected in image")
 	}
-	text := strings.TrimSpace(string(out))
-	if text == "" {
-		return ExtractResult{}, errors.New("no QR code or barcode detected in image")
+
+	if py, err := exec.LookPath("python3"); err == nil {
+		pyScript := `import sys
+path = sys.argv[1]
+try:
+    from PIL import Image
+    from pyzbar.pyzbar import decode
+    res = [d.data.decode("utf-8", "replace") for d in decode(Image.open(path))]
+    if res:
+        print("\n".join(res))
+        sys.exit(0)
+except Exception:
+    pass
+try:
+    import cv2
+    img = cv2.imread(path)
+    det = cv2.QRCodeDetector()
+    val, _, _ = det.detectAndDecode(img)
+    if val:
+        print(val)
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+`
+		if out, err := exec.CommandContext(ctx, py, "-c", pyScript, tmp).Output(); err == nil {
+			if text := strings.TrimSpace(string(out)); text != "" {
+				return ExtractResult{Text: text, Engine: "python-qr"}, nil
+			}
+		}
 	}
+
 	return ExtractResult{
-		Text:   text,
-		Engine: "zbarimg",
-	}, nil
+		Warning: "Install zbar (zbarimg) to enable local QR & barcode decoding",
+	}, errors.New("zbarimg decoder not found in PATH")
 }
 
 // SendToExternalApp dispatches a saved screenshot file path to a user-configured command template.

@@ -9,12 +9,13 @@ import (
 	"time"
 )
 
-// PinKind differentiates image pins, text cards, and editable color cards.
+// PinKind differentiates image pins, text cards, file cards, and editable color cards.
 type PinKind string
 
 const (
 	PinImage     PinKind = "image"
 	PinText      PinKind = "text"
+	PinFile      PinKind = "file"
 	PinColorCard PinKind = "color_card"
 )
 
@@ -27,7 +28,9 @@ type PinItem struct {
 	SourceImage   *image.NRGBA
 	ColorCard     color.NRGBA
 	TextContent   string
+	FilePaths     []string
 	AlwaysOnTop   bool
+	AllWorkspaces bool // True = visible across all virtual desktops
 	Opacity       float64 // 0.10 .. 1.00
 	ZoomPct       int     // 10 .. 500
 	RotationSteps int     // 0, 1, 2, 3 (multiples of 90 deg CW)
@@ -37,7 +40,8 @@ type PinItem struct {
 	Inverted      bool
 	ClickThrough  bool
 	ThumbnailMode bool
-	ThumbnailW    int // 0 = fixed default 160px; >0 = free-size thumbnail width
+	ThumbnailFree bool // True = free-size thumbnail; false = fixed-size thumbnail
+	ThumbnailW    int  // 0 = fixed default 160px; >0 = custom thumbnail width
 	ThumbnailH    int
 	AlphaBgMode   AlphaBackgroundMode
 	CropRect      image.Rectangle
@@ -146,17 +150,18 @@ func (m *PinManager) AddImagePin(title string, img *image.NRGBA) *PinItem {
 		title = fmt.Sprintf("Pin #%d", m.nextSeq)
 	}
 	it := &PinItem{
-		ID:          id,
-		Kind:        PinImage,
-		Title:       title,
-		Group:       m.activeGroup,
-		SourceImage: CloneNRGBA(img),
-		AlwaysOnTop: true,
-		Opacity:     1.0,
-		ZoomPct:     100,
-		AlphaBgMode: AlphaBgCheckerboard,
-		Visible:     true,
-		CreatedAt:   time.Now(),
+		ID:            id,
+		Kind:          PinImage,
+		Title:         title,
+		Group:         m.activeGroup,
+		SourceImage:   CloneNRGBA(img),
+		AlwaysOnTop:   true,
+		AllWorkspaces: true,
+		Opacity:       1.0,
+		ZoomPct:       100,
+		AlphaBgMode:   AlphaBgCheckerboard,
+		Visible:       true,
+		CreatedAt:     time.Now(),
 	}
 	m.items = append([]*PinItem{it}, m.items...)
 	m.mu.Unlock()
@@ -170,17 +175,18 @@ func (m *PinManager) AddColorCardPin(c color.NRGBA) *PinItem {
 	m.nextSeq++
 	id := fmt.Sprintf("pin-%d", m.nextSeq)
 	it := &PinItem{
-		ID:          id,
-		Kind:        PinColorCard,
-		Title:       fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B),
-		Group:       m.activeGroup,
-		ColorCard:   c,
-		AlwaysOnTop: true,
-		Opacity:     1.0,
-		ZoomPct:     100,
-		AlphaBgMode: AlphaBgTransparent,
-		Visible:     true,
-		CreatedAt:   time.Now(),
+		ID:            id,
+		Kind:          PinColorCard,
+		Title:         fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B),
+		Group:         m.activeGroup,
+		ColorCard:     c,
+		AlwaysOnTop:   true,
+		AllWorkspaces: true,
+		Opacity:       1.0,
+		ZoomPct:       100,
+		AlphaBgMode:   AlphaBgTransparent,
+		Visible:       true,
+		CreatedAt:     time.Now(),
 	}
 	m.items = append([]*PinItem{it}, m.items...)
 	m.mu.Unlock()
@@ -195,6 +201,24 @@ func (m *PinManager) AddTextPin(text string, dark bool) *PinItem {
 	m.mu.Lock()
 	it.Kind = PinText
 	it.TextContent = text
+	m.mu.Unlock()
+	m.notify()
+	return it
+}
+
+// AddFilePin renders one or more local files onto a reference card and pins it.
+func (m *PinManager) AddFilePin(paths []string, dark bool) *PinItem {
+	img := RenderFileCard(paths, dark)
+	title := "File Pin"
+	if len(paths) == 1 {
+		title = paths[0]
+	} else if len(paths) > 1 {
+		title = fmt.Sprintf("%d files", len(paths))
+	}
+	it := m.AddImagePin(title, img)
+	m.mu.Lock()
+	it.Kind = PinFile
+	it.FilePaths = append([]string(nil), paths...)
 	m.mu.Unlock()
 	m.notify()
 	return it
@@ -383,4 +407,258 @@ func (m *PinManager) AddImagePinAt(title string, img *image.NRGBA, screenX, scre
 		p.LogicalH = logicalH
 	})
 	return m.Get(it.ID)
+}
+
+// RenameGroup renames an existing pin group and migrates all member pins to newName.
+func (m *PinManager) RenameGroup(oldName, newName string) bool {
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if oldName == "" || newName == "" || oldName == "Default" || strings.EqualFold(oldName, newName) {
+		return false
+	}
+	m.mu.Lock()
+	for _, g := range m.groups {
+		if strings.EqualFold(g, newName) {
+			m.mu.Unlock()
+			return false
+		}
+	}
+	idx := -1
+	for i, g := range m.groups {
+		if g == oldName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return false
+	}
+	m.groups[idx] = newName
+	if m.activeGroup == oldName {
+		m.activeGroup = newName
+	}
+	for _, it := range m.items {
+		if it.Group == oldName {
+			it.Group = newName
+		}
+	}
+	m.mu.Unlock()
+	m.notify()
+	return true
+}
+
+// DeleteGroup removes a non-default group, moving its pins to moveTo (defaults to "Default")
+// or deleting them when moveTo == "" and deletePins is true.
+func (m *PinManager) DeleteGroup(name string, deletePins bool) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "Default" {
+		return false
+	}
+	m.mu.Lock()
+	idx := -1
+	for i, g := range m.groups {
+		if g == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return false
+	}
+	m.groups = append(m.groups[:idx], m.groups[idx+1:]...)
+	if m.activeGroup == name {
+		m.activeGroup = "Default"
+	}
+	if deletePins {
+		kept := m.items[:0]
+		for _, it := range m.items {
+			if it.Group != name {
+				kept = append(kept, it)
+			}
+		}
+		m.items = kept
+	} else {
+		for _, it := range m.items {
+			if it.Group == name {
+				it.Group = "Default"
+			}
+		}
+	}
+	m.mu.Unlock()
+	m.notify()
+	return true
+}
+
+// MovePinToGroup moves a pin into targetGroup (creating targetGroup if needed).
+func (m *PinManager) MovePinToGroup(id, targetGroup string) bool {
+	targetGroup = strings.TrimSpace(targetGroup)
+	if targetGroup == "" {
+		return false
+	}
+	m.mu.Lock()
+	hasGrp := false
+	for _, g := range m.groups {
+		if g == targetGroup {
+			hasGrp = true
+			break
+		}
+	}
+	if !hasGrp {
+		m.groups = append(m.groups, targetGroup)
+	}
+	var moved bool
+	for _, it := range m.items {
+		if it.ID == id {
+			it.Group = targetGroup
+			moved = true
+			break
+		}
+	}
+	m.mu.Unlock()
+	if moved {
+		m.notify()
+	}
+	return moved
+}
+
+// ToggleSelected flips the multi-select state of pin id and returns the new selection flag.
+func (m *PinManager) ToggleSelected(id string) bool {
+	m.mu.Lock()
+	var next bool
+	var found bool
+	for _, it := range m.items {
+		if it.ID == id {
+			it.Selected = !it.Selected
+			next = it.Selected
+			found = true
+			break
+		}
+	}
+	m.mu.Unlock()
+	if found {
+		m.notify()
+	}
+	return next
+}
+
+// SelectAll sets Selected on all pins in group (empty = all groups).
+func (m *PinManager) SelectAll(group string, selected bool) {
+	m.mu.Lock()
+	for _, it := range m.items {
+		if group == "" || it.Group == group {
+			it.Selected = selected
+		}
+	}
+	m.mu.Unlock()
+	m.notify()
+}
+
+// SelectedItems returns all currently multi-selected pins.
+func (m *PinManager) SelectedItems() []*PinItem {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []*PinItem
+	for _, it := range m.items {
+		if it.Selected {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// UpdateSelected applies fn to every multi-selected pin and returns the mutated count.
+func (m *PinManager) UpdateSelected(fn func(*PinItem)) int {
+	m.mu.Lock()
+	cnt := 0
+	for _, it := range m.items {
+		if it.Selected {
+			fn(it)
+			if it.Opacity < 0.10 {
+				it.Opacity = 0.10
+			}
+			if it.Opacity > 1.0 {
+				it.Opacity = 1.0
+			}
+			if it.ZoomPct < 10 {
+				it.ZoomPct = 10
+			}
+			if it.ZoomPct > 500 {
+				it.ZoomPct = 500
+			}
+			cnt++
+		}
+	}
+	m.mu.Unlock()
+	if cnt > 0 {
+		m.notify()
+	}
+	return cnt
+}
+
+// RemoveSelected removes all multi-selected pins and returns the removed IDs.
+func (m *PinManager) RemoveSelected() []string {
+	m.mu.Lock()
+	var removed []string
+	kept := m.items[:0]
+	for _, it := range m.items {
+		if it.Selected {
+			removed = append(removed, it.ID)
+			if m.soloID == it.ID {
+				m.soloID = ""
+				m.preSoloVis = nil
+			}
+			continue
+		}
+		kept = append(kept, it)
+	}
+	m.items = kept
+	m.mu.Unlock()
+	if len(removed) > 0 {
+		m.notify()
+	}
+	return removed
+}
+
+// SetPinDimensions sets exact display dimensions (in logical px) or zoom percentage for pin id.
+func (m *PinManager) SetPinDimensions(id string, targetW, targetH int, keepAspect bool) bool {
+	if targetW <= 0 && targetH <= 0 {
+		return false
+	}
+	return m.Update(id, func(p *PinItem) {
+		baseW, baseH := p.LogicalW, p.LogicalH
+		if baseW <= 0 || baseH <= 0 {
+			if p.SourceImage != nil {
+				baseW, baseH = p.SourceImage.Bounds().Dx(), p.SourceImage.Bounds().Dy()
+			} else {
+				baseW, baseH = 260, 156
+			}
+		}
+		if baseW <= 0 {
+			baseW = 240
+		}
+		if baseH <= 0 {
+			baseH = 160
+		}
+		if p.ThumbnailMode {
+			if targetW <= 0 {
+				targetW = max(32, (baseW*targetH)/baseH)
+			}
+			if targetH <= 0 || keepAspect {
+				targetH = max(32, (baseH*targetW)/baseW)
+			}
+			p.ThumbnailFree = true
+			p.ThumbnailW = clampInt(targetW, 32, 1200)
+			p.ThumbnailH = clampInt(targetH, 32, 1200)
+			return
+		}
+		if targetW > 0 {
+			pct := (targetW * 100) / baseW
+			p.ZoomPct = clampInt(pct, 10, 500)
+		} else if targetH > 0 {
+			pct := (targetH * 100) / baseH
+			p.ZoomPct = clampInt(pct, 10, 500)
+		}
+	})
 }

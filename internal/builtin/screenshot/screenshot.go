@@ -38,6 +38,11 @@ type PinWindowHost interface {
 // SnipOverlayHost abstracts the F1 full-screen frozen screen-mask snip & direct annotation overlay.
 type SnipOverlayHost interface {
 	StartSnip()
+	StartDelayedSnip(delaySec int)
+	StartRepeatLast()
+	StartActiveWindowSnip()
+	StartWhiteboardSnip(transparent bool)
+	StartSuperSnip()
 	PinActiveSelection() bool
 }
 
@@ -106,22 +111,22 @@ func (p *Provider) HistoryStore() *screencap.HistoryStore {
 	return p.history
 }
 
-// Manifest declares Screenshot & Pin Studio, Pin Clipboard, and Editable Color Card features.
+// Manifest declares the complete Screenshot, Super Snip, Whiteboard, and Pin Studio feature suite.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
 		ID:            "screenshot",
 		Name:          "Screenshot & Pin Studio",
 		NameZH:        "截图与贴图工作台",
-		Description:   "Screen capture, full annotation studio, OCR/QR extraction, history replay, and always-on-top floating pins",
-		DescriptionZH: "专业级屏幕截图、全套标注编辑、文字与二维码识别、历史重放及置顶浮窗贴图管理",
+		Description:   "Screen capture, UI element detection, full 15-tool annotation, OCR/QR extraction, history replay, scroll stitch, and floating pins",
+		DescriptionZH: "专业级屏幕截图、界面父/子元素检测、全套标注编辑、文字/二维码识别、历史重放、滚动长图与置顶贴图管理",
 		Icon:          uikit.IconCamera,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "screenshot.snip",
 				Title:      "Screen Snip & Annotate (F1)",
 				TitleZH:    "屏幕框选截屏与标注 (F1)",
-				Subtitle:   "Freeze screen mask to auto-pick windows or drag regions, annotate directly on screen, press F2 to pin or Enter to copy",
-				SubtitleZH: "全屏遮罩自动识别窗口或自由框选，直接在屏幕上绘制标注，按 F2 原位贴图、Enter 复制到剪贴板",
+				Subtitle:   "Freeze screen mask to detect windows & UI elements, annotate directly on screen, press F2 to pin or Enter to copy",
+				SubtitleZH: "全屏遮罩智能识别窗口与界面父/子元素，直接标注，按 F2 原位贴图、Enter 复制到剪贴板",
 				Keywords:   []string{"screenshot", "snip", "capture", "f1", "jietu", "截图", "截屏", "框选截图", "区域截屏"},
 				Mode:       core.ModeInstantAction,
 				SuperPanel: true,
@@ -136,8 +141,8 @@ func (p *Provider) Manifest() core.ToolManifest {
 				Code:       "screenshot.pin_clipboard",
 				Title:      "Pin to Screen (F2)",
 				TitleZH:    "置顶贴图到屏幕 (F2)",
-				Subtitle:   "Pin active F1 snip selection or clipboard image, hex color, or text directly onto the desktop",
-				SubtitleZH: "将当前框选区域或剪贴板中的图片、颜色、文本一键贴为无边框置顶桌面贴纸",
+				Subtitle:   "Pin active snip selection or clipboard image, web image URL, file, hex color, or text directly onto the desktop",
+				SubtitleZH: "将当前框选区域或剪贴板中的图片、网页图片、文件、色值或文本贴为无边框置顶贴图",
 				Keywords:   []string{"pin", "paste", "sticker", "f2", "tietu", "贴图", "置顶贴图", "剪贴板贴图"},
 				Mode:       core.ModeInstantAction,
 				SuperPanel: true,
@@ -147,11 +152,102 @@ func (p *Provider) Manifest() core.ToolManifest {
 				},
 			},
 			{
+				Code:       "screenshot.repeat_last",
+				Title:      "Repeat Last Capture Region",
+				TitleZH:    "重复上一次截屏区域",
+				Subtitle:   "Re-open the snip overlay pre-locked to the exact previous capture rectangle",
+				SubtitleZH: "按上一次截屏区域一键复用框选位置并立即截屏或标注",
+				Keywords:   []string{"repeat", "last", "snip", "重复截屏", "上次区域"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "sniplast"},
+				},
+			},
+			{
+				Code:       "screenshot.snip_delay",
+				Title:      "Delayed Screen Capture",
+				TitleZH:    "延时截屏",
+				Subtitle:   "Start a countdown delayed screen snip to capture hover menus and popups",
+				SubtitleZH: "倒计时延时后自动冻结屏幕，适合截取悬停菜单与弹出层",
+				Keywords:   []string{"delay", "timer", "countdown", "延时截屏", "倒计时截图"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "snipdelay"},
+				},
+			},
+			{
+				Code:       "screenshot.active_window",
+				Title:      "Active Window Capture",
+				TitleZH:    "活动窗口截屏",
+				Subtitle:   "Capture the currently focused foreground window directly for annotation or pinning",
+				SubtitleZH: "一键截取当前活动前景窗口进入标注与导出",
+				Keywords:   []string{"active window", "window capture", "活动窗口", "窗口截屏"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "activewin"},
+				},
+			},
+			{
+				Code:       "screenshot.super_snip",
+				Title:      "Super Snip & Scroll Stitch",
+				TitleZH:    "超级截屏与长图拼接",
+				Subtitle:   "Launch assisted Super Snip with UI element stepping and multi-frame scroll stitching",
+				SubtitleZH: "启动超级截屏，支持父/子界面元素定位与多帧滚动长图拼接",
+				Keywords:   []string{"super snip", "scroll", "stitch", "long screenshot", "超级截屏", "长截图", "滚动截屏"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "supersnip"},
+				},
+			},
+			{
+				Code:       "screenshot.whiteboard",
+				Title:      "Whiteboard Annotation Mode",
+				TitleZH:    "白板模式",
+				Subtitle:   "Open a clean full-screen solid whiteboard canvas with all 15 annotation tools",
+				SubtitleZH: "打开纯色白板画布并直接使用全套 15 种标注工具绘图",
+				Keywords:   []string{"whiteboard", "draw", "sketch", "白板", "白板模式"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "whiteboard"},
+				},
+			},
+			{
+				Code:       "screenshot.transparent_whiteboard",
+				Title:      "Transparent Whiteboard Mode",
+				TitleZH:    "透明白板模式",
+				Subtitle:   "Open a transparent RGBA whiteboard canvas to export transparent annotated overlays",
+				SubtitleZH: "打开透明背景白板画布，导出带透明通道的标注图层或贴图",
+				Keywords:   []string{"transparent whiteboard", "alpha board", "透明白板"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "alphaboard"},
+				},
+			},
+			{
+				Code:       "screenshot.toggle_pins",
+				Title:      "Show / Hide All Floating Pins",
+				TitleZH:    "一键显示 / 隐藏全部贴图",
+				Subtitle:   "Toggle visibility of all floating desktop pin windows at once",
+				SubtitleZH: "批量切换桌面上所有置顶贴图窗口的显示与隐藏状态",
+				Keywords:   []string{"toggle pins", "hide pins", "show pins", "隐藏贴图", "显示贴图"},
+				Mode:       core.ModeInstantAction,
+				SuperPanel: false,
+				Triggers: []core.TriggerRule{
+					{Kind: core.TriggerKeyword, Keyword: "togglepins"},
+				},
+			},
+			{
 				Code:       "screenshot.studio",
 				Title:      "Pin Groups & Capture History",
 				TitleZH:    "贴图分组与截图历史管理",
-				Subtitle:   "Manage floating pin groups, un-ghost click-through pins, replay capture history, whiteboard, and OCR/QR",
-				SubtitleZH: "管理悬浮贴图分组、恢复穿透贴图、重放历史截图、白板绘图标注与文字/二维码识别",
+				Subtitle:   "Manage pin groups, multi-select batch edits, un-ghost click-through pins, replay capture history, and OCR/QR",
+				SubtitleZH: "管理悬浮贴图分组、多选批处理、恢复穿透贴图、重放历史截图与文字/二维码识别",
 				Keywords:   []string{"pins", "screenshot history", "whiteboard", "ocr", "贴图管理", "截图历史", "白板"},
 				Mode:       core.ModeWindow,
 				SuperPanel: false,
@@ -180,65 +276,175 @@ func (p *Provider) Manifest() core.ToolManifest {
 // DynamicCandidates is unused for Screenshot & Pin Studio.
 func (p *Provider) DynamicCandidates(string, core.Payload) []core.Candidate { return nil }
 
-// ExecuteInstant handles immediate F1 screen-mask snip and F2 desktop pin actions without opening a studio window.
+// ExecuteInstant handles immediate snip, repeat-last, delayed, active-window, whiteboard, super-snip, and pin actions.
 func (p *Provider) ExecuteInstant(featureCode, _ string, payload core.Payload, hostCtx core.HostContext) bool {
 	p.mu.Lock()
 	snipH := p.snipHost
 	pinH := p.pinHost
 	p.mu.Unlock()
 
-	switch featureCode {
-	case "screenshot.snip":
+	hide := func() {
 		if hostCtx.HideLauncher != nil {
 			hostCtx.HideLauncher()
 		}
+	}
+
+	switch featureCode {
+	case "screenshot.snip":
+		hide()
 		if snipH != nil {
 			snipH.StartSnip()
 			return true
 		}
-		return false
-
+	case "screenshot.repeat_last":
+		hide()
+		if snipH != nil {
+			snipH.StartRepeatLast()
+			return true
+		}
+	case "screenshot.snip_delay":
+		hide()
+		if snipH != nil {
+			delay := 3
+			if p.cfgStore != nil {
+				if d := p.cfgStore.Get().Screenshot.DefaultDelaySec; d > 0 {
+					delay = d
+				}
+			}
+			snipH.StartDelayedSnip(delay)
+			return true
+		}
+	case "screenshot.active_window":
+		hide()
+		if snipH != nil {
+			snipH.StartActiveWindowSnip()
+			return true
+		}
+	case "screenshot.super_snip":
+		hide()
+		if snipH != nil {
+			snipH.StartSuperSnip()
+			return true
+		}
+	case "screenshot.whiteboard":
+		hide()
+		if snipH != nil {
+			snipH.StartWhiteboardSnip(false)
+			return true
+		}
+	case "screenshot.transparent_whiteboard":
+		hide()
+		if snipH != nil {
+			snipH.StartWhiteboardSnip(true)
+			return true
+		}
+	case "screenshot.toggle_pins":
+		hide()
+		items := p.pins.Items("")
+		anyVisible := false
+		for _, it := range items {
+			if it.Visible {
+				anyVisible = true
+				break
+			}
+		}
+		p.pins.SetGroupVisible("", !anyVisible)
+		return true
 	case "screenshot.pin_clipboard":
 		// 1. If F1 Snip Mask is currently open, F2 pins the active selection 1:1 in place!
 		if snipH != nil && snipH.PinActiveSelection() {
 			return true
 		}
-		if hostCtx.HideLauncher != nil {
-			hostCtx.HideLauncher()
-		}
+		hide()
 		return p.pinPayloadOrLiveClipboard(payload, pinH)
 	}
 	return false
 }
 
+// PinFromCLI pins a file path, web image URL, hex color, or plain text directly from CLI flags.
+func (p *Provider) PinFromCLI(arg string) bool {
+	p.mu.Lock()
+	pinH := p.pinHost
+	p.mu.Unlock()
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return p.pinPayloadOrLiveClipboard(core.Payload{}, pinH)
+	}
+	if _, err := os.Stat(arg); err == nil {
+		return p.pinPayloadOrLiveClipboard(core.InspectFiles([]string{arg}), pinH)
+	}
+	return p.pinPayloadOrLiveClipboard(core.InspectText(arg), pinH)
+}
+
 func (p *Provider) pinPayloadOrLiveClipboard(payload core.Payload, pinH PinWindowHost) bool {
+	allWS := true
+	thumbW, thumbH := 160, 100
+	if p.cfgStore != nil {
+		sc := p.cfgStore.Get().Screenshot
+		allWS = sc.PinAllWorkspaces
+		if sc.DefaultThumbW >= 48 {
+			thumbW = sc.DefaultThumbW
+		}
+		if sc.DefaultThumbH >= 48 {
+			thumbH = sc.DefaultThumbH
+		}
+	}
 	spawn := func(it *screencap.PinItem) bool {
 		if it == nil {
 			return false
 		}
+		p.pins.Update(it.ID, func(item *screencap.PinItem) {
+			item.AllWorkspaces = allWS
+			item.ThumbnailW = thumbW
+			item.ThumbnailH = thumbH
+		})
+		it = p.pins.Get(it.ID)
 		if pinH != nil {
 			pinH.OpenOrSyncPin(it)
 		}
 		return true
 	}
 
-	// 1. Image bytes already in payload
+	// 1. Local files in payload (image files open as image pins; other files render as File Cards)
+	if len(payload.Files) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		var nonImage []string
+		pinnedAny := false
+		for _, f := range payload.Files {
+			if img, err := screencap.LoadImageFromFile(ctx, f); err == nil && img != nil {
+				if spawn(p.pins.AddImagePin(filepath.Base(f), img)) {
+					pinnedAny = true
+				}
+			} else {
+				nonImage = append(nonImage, f)
+			}
+		}
+		if len(nonImage) > 0 {
+			if spawn(p.pins.AddFilePin(nonImage, uikit.IsThemeDark())) {
+				pinnedAny = true
+			}
+		}
+		if pinnedAny {
+			return true
+		}
+	}
+
+	// 2. Image bytes already in payload
 	if len(payload.ImagePNG) > 0 {
-		if src, _, err := image.Decode(bytes.NewReader(payload.ImagePNG)); err == nil {
-			img := screencap.ToNRGBA(src)
+		if img, err := screencap.DecodeImageBytes(payload.ImagePNG); err == nil {
 			return spawn(p.pins.AddImagePin(fmt.Sprintf("%dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
 		}
 	}
 
-	// 2. Wayland / X11 background clipboard read fallback (wl-paste / xclip when app has no focused surface)
+	// 3. Wayland / X11 background clipboard read fallback (wl-paste / xclip when app has no focused surface)
 	if rawPNG, err := screencap.ReadImageFromClipboard(nil); err == nil && len(rawPNG) > 0 {
-		if src, _, err := image.Decode(bytes.NewReader(rawPNG)); err == nil {
-			img := screencap.ToNRGBA(src)
+		if img, err := screencap.DecodeImageBytes(rawPNG); err == nil {
 			return spawn(p.pins.AddImagePin(fmt.Sprintf("%dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
 		}
 	}
 
-	// 3. Text or Hex Color in payload or live clipboard
+	// 4. Text, Web Image URL/data-URI/HTML <img>, or Hex Color in payload or live clipboard
 	txt := strings.TrimSpace(payload.Text)
 	if txt == "" {
 		if liveTxt, err := screencap.ReadTextFromClipboard(nil); err == nil {
@@ -246,13 +452,20 @@ func (p *Provider) pinPayloadOrLiveClipboard(payload core.Payload, pinH PinWindo
 		}
 	}
 	if txt != "" {
+		if imgSrc := screencap.ExtractImageURLOrDataURI(txt); imgSrc != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if img, err := screencap.FetchWebImage(ctx, imgSrc); err == nil && img != nil {
+				return spawn(p.pins.AddImagePin(fmt.Sprintf("Web %dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
+			}
+		}
 		if strings.HasPrefix(txt, "#") && (len(txt) == 4 || len(txt) == 7) {
 			return spawn(p.pins.AddColorCardPin(parseHexColor(txt)))
 		}
-		return spawn(p.pins.AddTextPin(txt, true))
+		return spawn(p.pins.AddTextPin(txt, uikit.IsThemeDark()))
 	}
 
-	// 4. Fallback to most recent capture in history so F2 always pins something useful right after a capture
+	// 5. Fallback to most recent capture in history so F2 always pins something useful right after a capture
 	if entries := p.history.List(); len(entries) > 0 {
 		if img, err := p.history.LoadImage(entries[0]); err == nil && img != nil {
 			return spawn(p.pins.AddImagePin(fmt.Sprintf("%dx%d", img.Bounds().Dx(), img.Bounds().Dy()), img))
@@ -1409,6 +1622,7 @@ func (ss *screenshotSession) Render() {
 func (ss *screenshotSession) renderPinsPane() {
 	groups, activeGroup := ss.prov.pins.Groups()
 	soloID := ss.prov.pins.SoloID()
+	selectedPins := ss.prov.pins.SelectedItems()
 
 	ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
 		for _, g := range groups {
@@ -1421,13 +1635,26 @@ func (ss *screenshotSession) renderPinsPane() {
 	})
 
 	ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Align(s.Center)).Children(func() {
-		ui.TextInput(ss.groupNameSig).Placeholder(i18n.T("新建贴图组名", "New group")).Style(s.Grow(1), s.Height(26), uikit.SquareInput)
+		ui.TextInput(ss.groupNameSig).Placeholder(i18n.T("新建或重命名分组", "New / rename group")).Style(s.Grow(1), s.Height(26), uikit.SquareInput)
 		uikit.SecondaryButtonSM(i18n.T("建组", "Add"), func() {
 			if ss.prov.pins.CreateGroup(ss.groupNameSig.Peek()) {
 				ss.groupNameSig.Set("")
 				ss.revSig.Set(ss.revSig.Peek() + 1)
 			}
 		})
+		if activeGroup != "Default" {
+			uikit.ChipButton(i18n.T("改名", "Ren"), "", false, func() {
+				if ss.prov.pins.RenameGroup(activeGroup, ss.groupNameSig.Peek()) {
+					ss.groupNameSig.Set("")
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				}
+			})
+			uikit.DangerButtonSM(i18n.T("删组", "Del"), func() {
+				if ss.prov.pins.DeleteGroup(activeGroup, false) {
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				}
+			})
+		}
 	})
 
 	ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Align(s.Center)).Children(func() {
@@ -1440,7 +1667,7 @@ func (ss *screenshotSession) renderPinsPane() {
 		})
 	})
 
-	ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
+	ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
 		uikit.ChipButton(i18n.T("显示本组", "Show Grp"), "", false, func() {
 			ss.prov.pins.SetGroupVisible(activeGroup, true)
 			ss.revSig.Set(ss.revSig.Peek() + 1)
@@ -1449,7 +1676,54 @@ func (ss *screenshotSession) renderPinsPane() {
 			ss.prov.pins.SetGroupVisible(activeGroup, false)
 			ss.revSig.Set(ss.revSig.Peek() + 1)
 		})
+		uikit.ChipButton(i18n.T("全选", "Sel All"), "", false, func() {
+			ss.prov.pins.SelectAll(activeGroup, true)
+			ss.revSig.Set(ss.revSig.Peek() + 1)
+		})
+		if len(selectedPins) > 0 {
+			uikit.ChipButton(i18n.T("取消选", "Clear"), "", false, func() {
+				ss.prov.pins.SelectAll("", false)
+				ss.revSig.Set(ss.revSig.Peek() + 1)
+			})
+		}
 	})
+
+	if len(selectedPins) > 0 {
+		ui.Column().Style(uikit.CardBox, s.Padding(6), s.Gap(4), s.BorderColor(s.Palette.Accent)).Children(func() {
+			ui.Text(fmt.Sprintf(i18n.T("多选批处理 (%d 项)", "Batch Actions (%d selected)"), len(selectedPins))).
+				Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(3), s.Wrap(true)).Children(func() {
+				uikit.ChipButton(i18n.T("旋转", "Rot"), "", false, func() {
+					ss.prov.pins.UpdateSelected(func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				})
+				uikit.ChipButton(i18n.T("灰度", "Gray"), "", false, func() {
+					ss.prov.pins.UpdateSelected(func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				})
+				uikit.ChipButton(i18n.T("置顶", "Top"), "", false, func() {
+					ss.prov.pins.UpdateSelected(func(p *screencap.PinItem) { p.AlwaysOnTop = !p.AlwaysOnTop })
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				})
+				uikit.ChipButton(i18n.T("透明-20%", "Op-20%"), "", false, func() {
+					ss.prov.pins.UpdateSelected(func(p *screencap.PinItem) { p.Opacity -= 0.20 })
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				})
+				uikit.DangerButtonSM(i18n.T("删所选", "Del Sel"), func() {
+					removed := ss.prov.pins.RemoveSelected()
+					ss.prov.mu.Lock()
+					host := ss.prov.pinHost
+					ss.prov.mu.Unlock()
+					if host != nil {
+						for _, id := range removed {
+							host.ClosePin(id)
+						}
+					}
+					ss.revSig.Set(ss.revSig.Peek() + 1)
+				})
+			})
+		})
+	}
 
 	items := ss.prov.pins.Items(activeGroup)
 	if len(items) == 0 {
@@ -1462,8 +1736,20 @@ func (ss *screenshotSession) renderPinsPane() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			for _, it := range items {
 				item := it
-				ui.Column().Style(uikit.CardBox, s.Padding(8), s.Gap(4)).Children(func() {
+				borderAttr := s.BorderColor(s.Palette.Border)
+				if item.Selected {
+					borderAttr = s.BorderColor(s.Palette.Accent)
+				}
+				ui.Column().Style(uikit.CardBox, s.Padding(8), s.Gap(4), borderAttr).Children(func() {
 					ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
+						selMark := "☐"
+						if item.Selected {
+							selMark = "☑"
+						}
+						uikit.ChipButton(selMark, i18n.T("多选切换", "Toggle multi-select"), item.Selected, func() {
+							ss.prov.pins.ToggleSelected(item.ID)
+							ss.revSig.Set(ss.revSig.Peek() + 1)
+						})
 						ui.Text(item.Title).Style(s.FontSize(12), s.FontWeight(s.Semibold))
 						ui.Box().Style(s.Grow(1))
 						if soloID == item.ID {
@@ -1494,6 +1780,10 @@ func (ss *screenshotSession) renderPinsPane() {
 						})
 						uikit.ChipButton(i18n.T("置顶", "Top"), "", item.AlwaysOnTop, func() {
 							ss.prov.pins.Update(item.ID, func(p *screencap.PinItem) { p.AlwaysOnTop = !p.AlwaysOnTop })
+							ss.revSig.Set(ss.revSig.Peek() + 1)
+						})
+						uikit.ChipButton(i18n.T("全桌面", "AllWS"), "", item.AllWorkspaces, func() {
+							ss.prov.pins.Update(item.ID, func(p *screencap.PinItem) { p.AllWorkspaces = !p.AllWorkspaces })
 							ss.revSig.Set(ss.revSig.Peek() + 1)
 						})
 						uikit.ChipButton(i18n.T("穿透", "Ghost"), "", item.ClickThrough, func() {

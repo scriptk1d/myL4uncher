@@ -1,10 +1,19 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"image"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
+	"github.com/scriptk1d/myL4uncher/internal/store"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 	"github.com/scriptk1d/nothing/desktop"
@@ -25,14 +34,30 @@ type floatingPin struct {
 	lastW      int
 	lastH      int
 	hasLastPos bool
+
+	// Interactive inline modes on floating pin
+	cropMode      bool
+	cropDragging  bool
+	cropStart     ui.Point
+	cropCurr      ui.Point
+	sizeEditing   bool
+	sizeWSig      *ui.Signal[string]
+	sizeHSig      *ui.Signal[string]
+	sizeZoomSig   *ui.Signal[string]
+	colorEditing  bool
+	colorHexSig   *ui.Signal[string]
+	lastCanvasBox ui.Rect
+	repaintFn     func()
 }
 
 // pinWindowHost manages native 1:1 frameless always-on-top desktop stickers for F2 pinned captures.
 type pinWindowHost struct {
-	pm      *screencap.PinManager
-	saveDir func() string
-	mu      sync.Mutex
-	wins    map[string]*floatingPin
+	pm       *screencap.PinManager
+	cfgStore *store.ConfigStore
+	saveDir  func() string
+	copyText func(string)
+	mu       sync.Mutex
+	wins     map[string]*floatingPin
 }
 
 func newPinWindowHost(pm *screencap.PinManager, saveDir ...func() string) *pinWindowHost {
@@ -45,6 +70,18 @@ func newPinWindowHost(pm *screencap.PinManager, saveDir ...func() string) *pinWi
 		saveDir: sd,
 		wins:    map[string]*floatingPin{},
 	}
+}
+
+func (h *pinWindowHost) SetConfigStore(cs *store.ConfigStore) {
+	h.mu.Lock()
+	h.cfgStore = cs
+	h.mu.Unlock()
+}
+
+func (h *pinWindowHost) SetCopyText(fn func(string)) {
+	h.mu.Lock()
+	h.copyText = fn
+	h.mu.Unlock()
 }
 
 func computePinLogicalSize(item *screencap.PinItem, effBoundsW, effBoundsH int) (int, int) {
@@ -62,6 +99,17 @@ func computePinLogicalSize(item *screencap.PinItem, effBoundsW, effBoundsH int) 
 		h = (lh * zoom) / 100
 	}
 	return max(48, min(2560, w)), max(36, min(1600, h))
+}
+
+// mutatePinOrSelected mutates id, or every selected pin when id is part of a multi-selection.
+func (h *pinWindowHost) mutatePinOrSelected(id string, fn func(*screencap.PinItem)) {
+	cur := h.pm.Get(id)
+	if cur != nil && cur.Selected && len(h.pm.SelectedItems()) > 1 {
+		h.pm.UpdateSelected(fn)
+		h.SyncAllPins(h.pm.Items(""))
+		return
+	}
+	h.mutatePin(id, fn)
 }
 
 func (h *pinWindowHost) mutatePin(id string, fn func(*screencap.PinItem)) {
@@ -89,11 +137,29 @@ func (h *pinWindowHost) mutatePin(id string, fn func(*screencap.PinItem)) {
 }
 
 func (h *pinWindowHost) dismissPin(id string) {
+	cur := h.pm.Get(id)
+	if cur != nil && cur.Selected && len(h.pm.SelectedItems()) > 1 {
+		for _, sel := range h.pm.SelectedItems() {
+			h.ClosePin(sel.ID)
+			h.pm.Update(sel.ID, func(p *screencap.PinItem) {
+				p.Visible = false
+				p.Selected = false
+			})
+		}
+		return
+	}
 	h.ClosePin(id)
 	if h.pm != nil {
 		h.pm.Update(id, func(p *screencap.PinItem) {
 			p.Visible = false
 		})
+	}
+}
+
+func (h *pinWindowHost) destroyPin(id string) {
+	h.ClosePin(id)
+	if h.pm != nil {
+		h.pm.Remove(id)
 	}
 }
 
@@ -105,6 +171,19 @@ func (h *pinWindowHost) copyPinImage(id string) {
 	img := it.EffectiveImage()
 	if pngBytes, err := screencap.EncodePNG(img); err == nil {
 		_ = screencap.WriteImageToClipboard(img, pngBytes, desktop.Clipboard.WriteImage)
+	}
+}
+
+func (h *pinWindowHost) copyPinAsFile(id string) {
+	it := h.pm.Get(id)
+	if it == nil {
+		return
+	}
+	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
+	if outPath, err := screencap.SaveImage(it.EffectiveImage(), tmpDir, "Pin_{date}_{time}_{w}x{h}", "png"); err == nil {
+		if err := screencap.WriteFileToClipboard(outPath, desktop.Clipboard.WriteFiles); err != nil && h.copyText != nil {
+			h.copyText(outPath)
+		}
 	}
 }
 
@@ -120,8 +199,73 @@ func (h *pinWindowHost) savePinImage(id string) {
 	_, _ = screencap.SaveImage(it.EffectiveImage(), dir, "Pin_{date}_{time}_{w}x{h}", "png")
 }
 
+func (h *pinWindowHost) savePinImageAs(id string) {
+	it := h.pm.Get(id)
+	if it == nil {
+		return
+	}
+	img := it.EffectiveImage()
+	defaultDir := ""
+	if h.saveDir != nil {
+		defaultDir = h.saveDir()
+	}
+	go func() {
+		name := fmt.Sprintf("Pin_%s.png", time.Now().Format("20060102_150405"))
+		if defaultDir != "" {
+			name = filepath.Join(defaultDir, name)
+		}
+		if chosen, err := desktop.Dialog.Save(desktop.SaveDialogOptions{
+			Title:       i18n.T("贴图另存为", "Save Pin As"),
+			DefaultPath: name,
+		}); err == nil && strings.TrimSpace(chosen) != "" {
+			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(chosen)), ".")
+			base := strings.TrimSuffix(filepath.Base(chosen), filepath.Ext(chosen))
+			if ext == "" {
+				ext = "png"
+			}
+			_, _ = screencap.SaveImage(img, filepath.Dir(chosen), base, ext)
+		}
+	}()
+}
+
+func (h *pinWindowHost) sharePinImage(id string) {
+	it := h.pm.Get(id)
+	if it == nil {
+		return
+	}
+	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
+	if outPath, err := screencap.SaveImage(it.EffectiveImage(), tmpDir, "PinShare_{date}_{time}", "png"); err == nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = screencap.ShareImageNative(ctx, outPath, it.Title)
+		}()
+	}
+}
+
+func (h *pinWindowHost) sendPinExternal(id string) {
+	it := h.pm.Get(id)
+	if it == nil || h.cfgStore == nil {
+		return
+	}
+	cfg := h.cfgStore.Get()
+	tpl := cfg.ScreenshotExtCmd
+	if tpl == "" && len(cfg.Screenshot.ExternalApps) > 0 {
+		tpl = cfg.Screenshot.ExternalApps[0].Command
+	}
+	if strings.TrimSpace(tpl) == "" {
+		return
+	}
+	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
+	if outPath, err := screencap.SaveImage(it.EffectiveImage(), tmpDir, "PinExt_{date}_{time}", "png"); err == nil {
+		go func() {
+			_ = screencap.SendToExternalApp(context.Background(), outPath, tpl)
+		}()
+	}
+}
+
 func (h *pinWindowHost) cycleAlphaBG(id string) {
-	h.mutatePin(id, func(p *screencap.PinItem) {
+	h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
 		switch p.AlphaBgMode {
 		case screencap.AlphaBgCheckerboard:
 			p.AlphaBgMode = screencap.AlphaBgWhite
@@ -135,11 +279,170 @@ func (h *pinWindowHost) cycleAlphaBG(id string) {
 	})
 }
 
-// buildPinView constructs the 1:1 borderless sticker view with hover-revealed corner controls and context menu.
+func (h *pinWindowHost) toggleThumbnail(id string, freeSize bool) {
+	defW, defH := 160, 100
+	if h.cfgStore != nil {
+		sc := h.cfgStore.Get().Screenshot
+		if sc.DefaultThumbW >= 48 {
+			defW = sc.DefaultThumbW
+		}
+		if sc.DefaultThumbH >= 48 {
+			defH = sc.DefaultThumbH
+		}
+	}
+	h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
+		if p.ThumbnailMode && p.ThumbnailFree == freeSize {
+			p.ThumbnailMode = false
+			return
+		}
+		p.ThumbnailMode = true
+		p.ThumbnailFree = freeSize
+		if p.ThumbnailW <= 0 || !freeSize {
+			p.ThumbnailW = defW
+			p.ThumbnailH = defH
+		}
+	})
+}
+
+func (h *pinWindowHost) handleFileOrURLDrop(paths []string) {
+	if h.pm == nil || len(paths) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var nonImageFiles []string
+	for _, p := range paths {
+		if img, err := screencap.LoadImageFromFile(ctx, p); err == nil && img != nil {
+			it := h.pm.AddImagePin(filepath.Base(p), img)
+			h.OpenOrSyncPin(it)
+		} else {
+			nonImageFiles = append(nonImageFiles, p)
+		}
+	}
+	if len(nonImageFiles) > 0 {
+		it := h.pm.AddFilePin(nonImageFiles, uikit.IsThemeDark())
+		h.OpenOrSyncPin(it)
+	}
+}
+
+func (h *pinWindowHost) openSizeEditor(id string, fp *floatingPin) {
+	cur := h.pm.Get(id)
+	if cur == nil {
+		return
+	}
+	eff := cur.EffectiveImage()
+	w, hgt := computePinLogicalSize(cur, eff.Bounds().Dx(), eff.Bounds().Dy())
+	fp.sizeWSig.Set(strconv.Itoa(w))
+	fp.sizeHSig.Set(strconv.Itoa(hgt))
+	fp.sizeZoomSig.Set(strconv.Itoa(cur.ZoomPct))
+	fp.sizeEditing = true
+	fp.colorEditing = false
+	fp.revSig.Set(fp.revSig.Peek() + 1)
+}
+
+func (h *pinWindowHost) applySizeEditor(id string, fp *floatingPin) {
+	cur := h.pm.Get(id)
+	if cur == nil {
+		fp.sizeEditing = false
+		return
+	}
+	w, errW := strconv.Atoi(strings.TrimSpace(fp.sizeWSig.Peek()))
+	hgt, errH := strconv.Atoi(strings.TrimSpace(fp.sizeHSig.Peek()))
+	zoom, errZ := strconv.Atoi(strings.TrimSpace(fp.sizeZoomSig.Peek()))
+	fp.sizeEditing = false
+	if errZ == nil && zoom >= 10 && zoom <= 500 && zoom != cur.ZoomPct {
+		h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
+			p.ThumbnailMode = false
+			p.ZoomPct = zoom
+		})
+	} else if errW == nil && errH == nil && w >= 32 && hgt >= 32 {
+		h.pm.SetPinDimensions(id, w, hgt, !cur.ThumbnailMode)
+		h.OpenOrSyncPin(h.pm.Get(id))
+	}
+	fp.revSig.Set(fp.revSig.Peek() + 1)
+}
+
+func (h *pinWindowHost) openColorEditor(id string, fp *floatingPin) {
+	cur := h.pm.Get(id)
+	if cur == nil || cur.Kind != screencap.PinColorCard {
+		return
+	}
+	fp.colorHexSig.Set(fmt.Sprintf("#%02X%02X%02X", cur.ColorCard.R, cur.ColorCard.G, cur.ColorCard.B))
+	fp.colorEditing = true
+	fp.sizeEditing = false
+	fp.revSig.Set(fp.revSig.Peek() + 1)
+}
+
+func (h *pinWindowHost) applyColorEditor(id string, fp *floatingPin) {
+	c := parseHexColorSimple(fp.colorHexSig.Peek())
+	fp.colorEditing = false
+	h.mutatePin(id, func(p *screencap.PinItem) {
+		p.ColorCard = c
+	})
+}
+
+func (h *pinWindowHost) commitPinCrop(id string, fp *floatingPin) {
+	cur := h.pm.Get(id)
+	if cur == nil || cur.SourceImage == nil || fp.lastCanvasBox.W <= 0 || fp.lastCanvasBox.H <= 0 {
+		fp.cropMode = false
+		fp.cropDragging = false
+		return
+	}
+	x0 := min(fp.cropStart.X, fp.cropCurr.X)
+	y0 := min(fp.cropStart.Y, fp.cropCurr.Y)
+	x1 := max(fp.cropStart.X, fp.cropCurr.X)
+	y1 := max(fp.cropStart.Y, fp.cropCurr.Y)
+	if x1-x0 < 12 || y1-y0 < 12 {
+		fp.cropMode = false
+		fp.cropDragging = false
+		fp.revSig.Set(fp.revSig.Peek() + 1)
+		return
+	}
+	baseBounds := cur.SourceImage.Bounds()
+	if !cur.CropRect.Empty() {
+		baseBounds = cur.CropRect
+	}
+	sx := float64(baseBounds.Dx()) / float64(fp.lastCanvasBox.W)
+	sy := float64(baseBounds.Dy()) / float64(fp.lastCanvasBox.H)
+	nextCrop := image.Rect(
+		baseBounds.Min.X+int(math.Round(float64(x0)*sx)),
+		baseBounds.Min.Y+int(math.Round(float64(y0)*sy)),
+		baseBounds.Min.X+int(math.Round(float64(x1)*sx)),
+		baseBounds.Min.Y+int(math.Round(float64(y1)*sy)),
+	).Intersect(cur.SourceImage.Bounds())
+	fp.cropMode = false
+	fp.cropDragging = false
+	if nextCrop.Dx() >= 16 && nextCrop.Dy() >= 16 {
+		h.mutatePin(id, func(p *screencap.PinItem) {
+			p.CropRect = nextCrop
+			if p.LogicalW > 0 && p.LogicalH > 0 {
+				p.LogicalW = max(48, int(math.Round(float64(x1-x0))))
+				p.LogicalH = max(36, int(math.Round(float64(y1-y0))))
+			}
+		})
+	}
+	fp.revSig.Set(fp.revSig.Peek() + 1)
+}
+
+// buildPinView constructs the 1:1 borderless sticker view with multi-select, inline crop,
+// size/zoom editor, live editable color card, virtual desktop toggle, and full context menu.
 func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 	if fp.hoverSig == nil {
 		fp.hoverSig = ui.NewSignal(false)
 	}
+	if fp.sizeWSig == nil {
+		fp.sizeWSig = ui.NewSignal("")
+	}
+	if fp.sizeHSig == nil {
+		fp.sizeHSig = ui.NewSignal("")
+	}
+	if fp.sizeZoomSig == nil {
+		fp.sizeZoomSig = ui.NewSignal("100")
+	}
+	if fp.colorHexSig == nil {
+		fp.colorHexSig = ui.NewSignal("#38BDF8")
+	}
+
 	return func() {
 		uikit.ApplyRootSurface(ui.Current(), false)
 		ui.Box().
@@ -149,49 +452,157 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 				fp.hoverSig.Set(inside)
 			}).
 			OnPointer(func(ev ui.PointerEvent) {
-				if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
-					h.dismissPin(id)
+				if fp.cropMode {
+					switch ev.Kind {
+					case ui.PointerPress:
+						if ev.Button == 0 {
+							fp.cropDragging = true
+							fp.cropStart = ui.Point{X: ev.X, Y: ev.Y}
+							fp.cropCurr = ui.Point{X: ev.X, Y: ev.Y}
+							if fp.repaintFn != nil {
+								fp.repaintFn()
+							}
+						} else if ev.Button == 1 {
+							fp.cropMode = false
+							fp.cropDragging = false
+							fp.revSig.Set(fp.revSig.Peek() + 1)
+						}
+					case ui.PointerMove:
+						if fp.cropDragging {
+							fp.cropCurr = ui.Point{X: ev.X, Y: ev.Y}
+							if fp.repaintFn != nil {
+								fp.repaintFn()
+							}
+						}
+					case ui.PointerRelease:
+						if fp.cropDragging {
+							h.commitPinCrop(id, fp)
+						}
+					}
+					return
+				}
+				if ev.Kind == ui.PointerPress && ev.Button == 0 {
+					// Ctrl+Click toggles multi-select across floating pin windows!
+					if ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0 {
+						h.pm.ToggleSelected(id)
+						fp.revSig.Set(fp.revSig.Peek() + 1)
+						return
+					}
+					if ev.Clicks >= 2 {
+						if ev.Mods&ui.Shift != 0 {
+							h.toggleThumbnail(id, false)
+						} else {
+							h.dismissPin(id)
+						}
+					}
 				}
 			}).
 			OnKey(func(ev ui.KeyEvent) bool {
 				modPrimary := ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0
-				if modPrimary && ev.Key == ui.KeyC {
-					h.copyPinImage(id)
-					return true
+				if fp.sizeEditing || fp.colorEditing {
+					if ev.Key == ui.KeyEscape {
+						fp.sizeEditing = false
+						fp.colorEditing = false
+						fp.revSig.Set(fp.revSig.Peek() + 1)
+						return true
+					}
+					return false
 				}
-				if modPrimary && ev.Key == ui.KeyS {
-					h.savePinImage(id)
-					return true
+				if fp.cropMode {
+					if ev.Key == ui.KeyEscape {
+						fp.cropMode = false
+						fp.cropDragging = false
+						fp.revSig.Set(fp.revSig.Peek() + 1)
+						return true
+					}
+					if ev.Key == ui.KeyEnter {
+						h.commitPinCrop(id, fp)
+						return true
+					}
 				}
-				switch ev.Key {
-				case ui.KeyEscape, ui.KeyW:
-					if ev.Key == ui.KeyEscape || modPrimary {
+				if modPrimary {
+					switch ev.Key {
+					case ui.KeyC:
+						if ev.Mods&ui.Shift != 0 {
+							h.copyPinAsFile(id)
+						} else {
+							h.copyPinImage(id)
+						}
+						return true
+					case ui.KeyS:
+						if ev.Mods&ui.Shift != 0 {
+							h.savePinImageAs(id)
+						} else {
+							h.savePinImage(id)
+						}
+						return true
+					case ui.KeyW:
 						h.dismissPin(id)
 						return true
 					}
+				}
+				switch ev.Key {
+				case ui.KeyEscape:
+					h.dismissPin(id)
+					return true
 				case ui.Key1:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 3) % 4 })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 3) % 4 })
 					return true
 				case ui.Key2:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
 					return true
 				case ui.Key3:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
 					return true
 				case ui.Key4:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.FlipV = !p.FlipV })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.FlipV = !p.FlipV })
 					return true
 				case ui.KeyG:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
 					return true
 				case ui.KeyI:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
 					return true
 				case ui.KeyT:
-					h.mutatePin(id, func(p *screencap.PinItem) { p.ThumbnailMode = !p.ThumbnailMode })
+					h.toggleThumbnail(id, ev.Mods&ui.Shift != 0)
 					return true
 				case ui.KeyA:
 					h.cycleAlphaBG(id)
+					return true
+				case ui.KeyP:
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.AlwaysOnTop = !p.AlwaysOnTop })
+					return true
+				case ui.KeyV:
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.AllWorkspaces = !p.AllWorkspaces })
+					return true
+				case ui.KeyS:
+					h.pm.ToggleSolo(id)
+					h.SyncAllPins(h.pm.Items(""))
+					return true
+				case ui.KeyX:
+					fp.cropMode = !fp.cropMode
+					fp.cropDragging = false
+					fp.revSig.Set(fp.revSig.Peek() + 1)
+					return true
+				case ui.KeyZ:
+					h.openSizeEditor(id, fp)
+					return true
+				case ui.KeyE:
+					h.openColorEditor(id, fp)
+					return true
+				case ui.KeyMinus:
+					if modPrimary {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Opacity -= 0.10 })
+					} else {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.ZoomPct -= 10 })
+					}
+					return true
+				case ui.KeyEqual:
+					if modPrimary {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Opacity += 0.10 })
+					} else {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.ZoomPct += 10 })
+					}
 					return true
 				}
 				return false
@@ -206,81 +617,232 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 					if se.DY > 0 {
 						delta = -0.10
 					}
-					h.mutatePin(id, func(p *screencap.PinItem) { p.Opacity += delta })
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Opacity += delta })
+					return true
+				}
+				cur := h.pm.Get(id)
+				if cur != nil && cur.ThumbnailMode && cur.ThumbnailFree {
+					step := 16
+					if se.DY > 0 {
+						step = -16
+					}
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
+						p.ThumbnailW = clampInt(p.ThumbnailW+step, 48, 800)
+						p.ThumbnailH = clampInt(p.ThumbnailH+(step*10)/16, 36, 600)
+					})
 					return true
 				}
 				delta := 10
 				if se.DY > 0 {
 					delta = -10
 				}
-				h.mutatePin(id, func(p *screencap.PinItem) { p.ZoomPct += delta })
+				h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.ZoomPct += delta })
 				return true
 			}).
 			ContextMenu(func(m *ui.Menu) {
 				uikit.StyleMenu(m)
 				cur := h.pm.Get(id)
 				m.Item(i18n.T("复制贴图 (Ctrl+C)", "Copy Image (Ctrl+C)")).OnClick(func() { h.copyPinImage(id) })
-				m.Item(i18n.T("另存为 PNG (Ctrl+S)", "Save PNG (Ctrl+S)")).OnClick(func() { h.savePinImage(id) })
+				m.Item(i18n.T("复制为文件 (Ctrl+Shift+C)", "Copy as File (Ctrl+Shift+C)")).OnClick(func() { h.copyPinAsFile(id) })
+				m.Item(i18n.T("快速保存 (Ctrl+S)", "Quick Save (Ctrl+S)")).OnClick(func() { h.savePinImage(id) })
+				m.Item(i18n.T("另存为… (Ctrl+Shift+S)", "Save As… (Ctrl+Shift+S)")).OnClick(func() { h.savePinImageAs(id) })
+				m.Item(i18n.T("原生分享", "Native Share")).OnClick(func() { h.sharePinImage(id) })
+				m.Item(i18n.T("发送到外部程序", "Send to External App")).OnClick(func() { h.sendPinExternal(id) })
 				m.Separator()
-				m.Item(i18n.T("顺时针旋转 90° (2)", "Rotate 90° CW (2)")).OnClick(func() {
-					h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+				if cur != nil && cur.Kind == screencap.PinColorCard {
+					m.Item(i18n.T("编辑颜色卡片 (E)", "Edit Color Card (E)")).OnClick(func() { h.openColorEditor(id, fp) })
+					m.Item(i18n.T("复制 HEX 色值", "Copy HEX")).OnClick(func() {
+						if h.copyText != nil {
+							h.copyText(fmt.Sprintf("#%02X%02X%02X", cur.ColorCard.R, cur.ColorCard.G, cur.ColorCard.B))
+						}
+					})
+					m.Separator()
+				}
+				m.Item(i18n.T("输入尺寸 / 缩放比例 (Z)", "Set Size / Zoom (Z)")).OnClick(func() { h.openSizeEditor(id, fp) })
+				m.Item(i18n.T("裁剪贴图 (X)", "Crop Pin (X)")).OnClick(func() {
+					fp.cropMode = !fp.cropMode
+					fp.cropDragging = false
+					fp.revSig.Set(fp.revSig.Peek() + 1)
 				})
-				m.Item(i18n.T("水平镜像 (3)", "Flip Horizontal (3)")).OnClick(func() {
-					h.mutatePin(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
-				})
-				m.Item(i18n.T("灰度开关 (G)", "Toggle Grayscale (G)")).OnClick(func() {
-					h.mutatePin(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
-				})
-				m.Item(i18n.T("反色开关 (I)", "Invert Colors (I)")).OnClick(func() {
-					h.mutatePin(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
-				})
-				m.Item(i18n.T("缩略图折叠 (T)", "Thumbnail Mode (T)")).OnClick(func() {
-					h.mutatePin(id, func(p *screencap.PinItem) { p.ThumbnailMode = !p.ThumbnailMode })
-				})
-				m.Item(i18n.T("切换透明底色 (A)", "Cycle Alpha Background (A)")).OnClick(func() { h.cycleAlphaBG(id) })
-				if cur != nil {
-					m.Item(i18n.T("鼠标穿透（可在贴图管理恢复）", "Ghost Click-Through")).OnClick(func() {
-						h.mutatePin(id, func(p *screencap.PinItem) { p.ClickThrough = !p.ClickThrough })
+				if cur != nil && !cur.CropRect.Empty() {
+					m.Item(i18n.T("重置裁剪", "Reset Crop")).OnClick(func() {
+						h.mutatePin(id, func(p *screencap.PinItem) { p.CropRect = image.Rectangle{} })
 					})
 				}
+				m.Item(i18n.T("逆时针旋转 90° (1)", "Rotate 90° CCW (1)")).OnClick(func() {
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 3) % 4 })
+				})
+				m.Item(i18n.T("顺时针旋转 90° (2)", "Rotate 90° CW (2)")).OnClick(func() {
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+				})
+				m.Item(i18n.T("水平镜像 (3)", "Flip Horizontal (3)")).OnClick(func() {
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.FlipH = !p.FlipH })
+				})
+				m.Item(i18n.T("垂直镜像 (4)", "Flip Vertical (4)")).OnClick(func() {
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.FlipV = !p.FlipV })
+				})
+				m.Item(i18n.T("灰度转换 (G)", "Grayscale (G)")).OnClick(func() {
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Grayscale = !p.Grayscale })
+				})
+				m.Item(i18n.T("反色 (I)", "Invert Colors (I)")).OnClick(func() {
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Inverted = !p.Inverted })
+				})
 				m.Separator()
-				m.Item(i18n.T("关闭贴图 (Esc / 双击)", "Close Pin (Esc / Double-Click)")).OnClick(func() { h.dismissPin(id) })
+				m.Item(i18n.T("固定尺寸缩略图 (T)", "Fixed-Size Thumbnail (T)")).OnClick(func() { h.toggleThumbnail(id, false) })
+				m.Item(i18n.T("自由尺寸缩略图 (Shift+T)", "Free-Size Thumbnail (Shift+T)")).OnClick(func() { h.toggleThumbnail(id, true) })
+				m.Item(i18n.T("切换透明底色 (A)", "Cycle Alpha Background (A)")).OnClick(func() { h.cycleAlphaBG(id) })
+				if cur != nil {
+					topLbl := i18n.T("取消窗口置顶 (P)", "Disable Always-on-Top (P)")
+					if !cur.AlwaysOnTop {
+						topLbl = i18n.T("启用窗口置顶 (P)", "Enable Always-on-Top (P)")
+					}
+					m.Item(topLbl).OnClick(func() {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.AlwaysOnTop = !p.AlwaysOnTop })
+					})
+					wsLbl := i18n.T("仅在当前虚拟桌面显示 (V)", "Current Virtual Desktop Only (V)")
+					if !cur.AllWorkspaces {
+						wsLbl = i18n.T("在所有虚拟桌面显示 (V)", "Show on All Virtual Desktops (V)")
+					}
+					m.Item(wsLbl).OnClick(func() {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.AllWorkspaces = !p.AllWorkspaces })
+					})
+					m.Item(i18n.T("Solo 独显模式 (S)", "Solo Mode (S)")).OnClick(func() {
+						h.pm.ToggleSolo(id)
+						h.SyncAllPins(h.pm.Items(""))
+					})
+					selLbl := i18n.T("加入多选 (Ctrl+点击)", "Add to Multi-Select (Ctrl+Click)")
+					if cur.Selected {
+						selLbl = i18n.T("取消多选 (Ctrl+点击)", "Remove from Multi-Select")
+					}
+					m.Item(selLbl).OnClick(func() {
+						h.pm.ToggleSelected(id)
+						fp.revSig.Set(fp.revSig.Peek() + 1)
+					})
+					m.Item(i18n.T("鼠标穿透（可在贴图管理恢复）", "Ghost Click-Through")).OnClick(func() {
+						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.ClickThrough = !p.ClickThrough })
+					})
+					groups, _ := h.pm.Groups()
+					if len(groups) > 1 {
+						m.Separator()
+						for _, g := range groups {
+							grp := g
+							if grp == cur.Group {
+								continue
+							}
+							m.Item(i18n.T("移至分组: ", "Move to Group: ") + grp).OnClick(func() {
+								h.pm.MovePinToGroup(id, grp)
+							})
+						}
+					}
+				}
+				m.Separator()
+				m.Item(i18n.T("隐藏贴图 (Esc / 双击)", "Hide Pin (Esc / Double-Click)")).OnClick(func() { h.dismissPin(id) })
+				m.Item(i18n.T("销毁贴图", "Destroy Pin")).OnClick(func() { h.destroyPin(id) })
 			}).
-			Style(uikit.PageFill, s.Position(s.Relative), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0)).
+			Style(s.Dynamic(func() s.Attr {
+				_ = fp.revSig.Get()
+				cur := h.pm.Get(id)
+				bw := float32(1)
+				bc := s.Palette.Accent
+				if cur != nil && cur.Selected {
+					bw = 3
+					bc = s.RGB(245, 158, 11)
+				}
+				return s.Of(uikit.PageFill, s.Position(s.Relative), s.BorderWidth(bw), s.BorderColor(bc), s.Radius(0))
+			})).
 			Children(func() {
-				// 1:1 full-bleed draggable pinned image surface (no permanent title bar shifting coordinates)
-				ui.Box().
+				// 1:1 full-bleed draggable pinned image surface
+				var pinCanvas ui.Element
+				pinCanvas = ui.Box().
 					Draw(func(p *ui.Painter, r ui.Rect) {
+						fp.lastCanvasBox = r
 						fp.bmpMu.Lock()
 						b := fp.bmp
 						fp.bmpMu.Unlock()
 						if b != nil {
 							p.Image(b, r, ui.FillBox)
 						}
+						if fp.cropMode {
+							p.Fill(r, s.RGBA(0, 0, 0, 0.28), 0)
+							if fp.cropDragging {
+								x0 := min(fp.cropStart.X, fp.cropCurr.X)
+								y0 := min(fp.cropStart.Y, fp.cropCurr.Y)
+								w := float32(math.Abs(float64(fp.cropCurr.X - fp.cropStart.X)))
+								hgt := float32(math.Abs(float64(fp.cropCurr.Y - fp.cropStart.Y)))
+								p.Border(ui.Rect{X: r.X + x0, Y: r.Y + y0, W: w, H: hgt}, s.Palette.Accent, 2, 0)
+							}
+						}
 					}).
 					DragWindow().
 					Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Radius(0))
+				fp.repaintFn = func() { pinCanvas.Repaint() }
 
-				// Hover-only compact corner control pill
+				// Inline Size / Zoom Input Bar or Editable Color Card Overlay or Hover Corner Pill
 				ui.Dynamic(func() {
 					_ = fp.revSig.Get()
-					if !fp.hoverSig.Get() {
-						return
-					}
 					cur := h.pm.Get(id)
 					if cur == nil {
 						return
 					}
+
+					if fp.sizeEditing {
+						ui.Row().Style(
+							s.Position(s.Absolute), s.Left(4), s.Top(4),
+							s.Direction(s.Horizontal), s.Padding(4, 6), s.Gap(4), s.Align(s.Center), s.Wrap(true),
+							s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+						).Children(func() {
+							ui.Text("W:").Style(s.FontSize(10.5))
+							ui.TextInput(fp.sizeWSig).OnSubmit(func() { h.applySizeEditor(id, fp) }).Style(s.Width(50), s.Height(22), uikit.SquareInput)
+							ui.Text("H:").Style(s.FontSize(10.5))
+							ui.TextInput(fp.sizeHSig).OnSubmit(func() { h.applySizeEditor(id, fp) }).Style(s.Width(50), s.Height(22), uikit.SquareInput)
+							ui.Text("%:").Style(s.FontSize(10.5))
+							ui.TextInput(fp.sizeZoomSig).OnSubmit(func() { h.applySizeEditor(id, fp) }).Style(s.Width(44), s.Height(22), uikit.SquareInput)
+							uikit.PrimaryButtonSM("OK", func() { h.applySizeEditor(id, fp) })
+						})
+						return
+					}
+
+					if fp.colorEditing && cur.Kind == screencap.PinColorCard {
+						ui.Row().Style(
+							s.Position(s.Absolute), s.Left(4), s.Top(4),
+							s.Direction(s.Horizontal), s.Padding(4, 6), s.Gap(4), s.Align(s.Center),
+							s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+						).Children(func() {
+							ui.TextInput(fp.colorHexSig).
+								Placeholder("#38BDF8").
+								OnSubmit(func() { h.applyColorEditor(id, fp) }).
+								AutoFocus().
+								Style(s.Width(86), s.Height(22), uikit.SquareInput)
+							uikit.PrimaryButtonSM("OK", func() { h.applyColorEditor(id, fp) })
+						})
+						return
+					}
+
+					if !fp.hoverSig.Get() && !cur.Selected && !fp.cropMode {
+						return
+					}
+
 					ui.Row().Style(
 						s.Position(s.Absolute), s.Right(4), s.Top(4),
 						s.Direction(s.Horizontal), s.Padding(2, 4), s.Gap(2), s.Align(s.Center),
 						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
 					).Children(func() {
-						uikit.ChipButton("⧉", i18n.T("复制", "Copy"), false, func() { h.copyPinImage(id) })
-						uikit.ChipButton("↻", i18n.T("旋转", "Rotate"), false, func() {
-							h.mutatePin(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
+						if cur.Selected {
+							ui.Text("✓").Style(s.FontSize(10.5), s.FontWeight(s.Bold), s.TextColor(s.RGB(245, 158, 11)))
+						}
+						if cur.Kind == screencap.PinColorCard {
+							uikit.ChipButton("✎", i18n.T("编辑颜色 (E)", "Edit Color (E)"), false, func() { h.openColorEditor(id, fp) })
+						}
+						uikit.ChipButton("⧉", i18n.T("复制 (Ctrl+C)", "Copy"), false, func() { h.copyPinImage(id) })
+						uikit.ChipButton("↻", i18n.T("旋转 (2)", "Rotate"), false, func() {
+							h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.RotationSteps = (p.RotationSteps + 1) % 4 })
 						})
-						uikit.ChipButton("×", i18n.T("关闭 (Esc)", "Close"), false, func() { h.dismissPin(id) })
+						uikit.ChipButton("✂", i18n.T("裁剪 (X)", "Crop (X)"), fp.cropMode, func() {
+							fp.cropMode = !fp.cropMode
+							fp.cropDragging = false
+							fp.revSig.Set(fp.revSig.Peek() + 1)
+						})
+						uikit.ChipButton("×", i18n.T("隐藏 (Esc)", "Hide"), false, func() { h.dismissPin(id) })
 					})
 				})
 			})
@@ -322,6 +884,7 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			}
 			fp.revSig.Set(fp.revSig.Peek() + 1)
 			fp.win.SetAlwaysOnTop(item.AlwaysOnTop)
+			fp.win.SetVisibleOnAllWorkspaces(item.AllWorkspaces)
 			fp.win.SetOpacity(item.Opacity)
 			fp.win.SetIgnoreMouseEvents(item.ClickThrough)
 			fp.win.SetSize(w, hgt)
@@ -418,7 +981,12 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 	}
 	win.SetOpacity(item.Opacity)
 	win.SetIgnoreMouseEvents(item.ClickThrough)
-	win.SetVisibleOnAllWorkspaces(true)
+	win.SetVisibleOnAllWorkspaces(item.AllWorkspaces)
+	win.OnFileDrop(func(e *desktop.FileDropEvent) {
+		if len(e.Paths) > 0 {
+			h.handleFileOrURLDrop(e.Paths)
+		}
+	})
 	win.OnClosed(func() {
 		h.mu.Lock()
 		delete(h.wins, id)
@@ -463,5 +1031,15 @@ func (h *pinWindowHost) SyncAllPins(items []*screencap.PinItem) {
 			continue
 		}
 		h.OpenOrSyncPin(it)
+	}
+	for _, it := range items {
+		if it.Visible {
+			h.mu.Lock()
+			_, open := h.wins[it.ID]
+			h.mu.Unlock()
+			if !open {
+				h.OpenOrSyncPin(it)
+			}
+		}
 	}
 }

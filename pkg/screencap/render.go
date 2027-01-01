@@ -68,7 +68,12 @@ func renderAnnotation(dst, orig *image.NRGBA, a Annotation) {
 		if mc.A > 180 {
 			mc.A = 128
 		}
-		if a.BrushShape == BrushEllipse {
+		if a.BrushShape == BrushFreehand && len(a.Points) >= 2 {
+			mw := math.Max(10, sw*2.4)
+			for i := 0; i < len(a.Points)-1; i++ {
+				drawPatternLine(dst, a.Points[i], a.Points[i+1], mw, mc, PatternSolid)
+			}
+		} else if a.BrushShape == BrushEllipse {
 			fillShapeEllipse(dst, a, mc)
 		} else {
 			fillShapeRect(dst, a, mc)
@@ -177,6 +182,18 @@ func drawArrowHead(img *image.NRGBA, from, tip PointF, size, sw float64, c color
 		pL2 := PointF{tip.X - size*1.2*math.Cos(ang-0.52), tip.Y - size*1.2*math.Sin(ang-0.52)}
 		pR2 := PointF{tip.X - size*1.2*math.Cos(ang+0.52), tip.Y - size*1.2*math.Sin(ang+0.52)}
 		fillTriangle(img, tip, pL2, pR2, c)
+	case ArrowStealth:
+		notch := PointF{tip.X - size*0.72*math.Cos(ang), tip.Y - size*0.72*math.Sin(ang)}
+		pL2 := PointF{tip.X - size*1.25*math.Cos(ang-0.42), tip.Y - size*1.25*math.Sin(ang-0.42)}
+		pR2 := PointF{tip.X - size*1.25*math.Cos(ang+0.42), tip.Y - size*1.25*math.Sin(ang+0.42)}
+		fillTriangle(img, tip, pL2, notch, c)
+		fillTriangle(img, tip, notch, pR2, c)
+	case ArrowCircle:
+		drawDisc(img, tip.X, tip.Y, math.Max(4, size*0.42), c)
+	case ArrowHollow:
+		drawPatternLine(img, tip, pL, sw, c, PatternSolid)
+		drawPatternLine(img, tip, pR, sw, c, PatternSolid)
+		drawPatternLine(img, pL, pR, sw, c, PatternSolid)
 	default: // ArrowClassic
 		fillTriangle(img, tip, pL, pR, c)
 	}
@@ -367,6 +384,16 @@ func fillShapeEllipse(img *image.NRGBA, a Annotation, c color.NRGBA) {
 }
 
 func pointInAnnotationMask(a Annotation, x, y int) bool {
+	if a.BrushShape == BrushFreehand && len(a.Points) >= 2 {
+		rad := math.Max(10, a.StrokeWidth*1.6)
+		fx, fy := float64(x), float64(y)
+		for i := 0; i < len(a.Points)-1; i++ {
+			if distPointToSegment(fx, fy, a.Points[i].X, a.Points[i].Y, a.Points[i+1].X, a.Points[i+1].Y) <= rad {
+				return true
+			}
+		}
+		return false
+	}
 	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
 	cx, cy := (x0+x1)*0.5, (y0+y1)*0.5
 	hw, hh := (x1-x0)*0.5, (y1-y0)*0.5
@@ -385,8 +412,23 @@ func pointInAnnotationMask(a Annotation, x, y int) bool {
 	return math.Abs(lx) <= hw && math.Abs(ly) <= hh
 }
 
-func applyMosaicRegion(dst *image.NRGBA, a Annotation) {
+func maskBounds(a Annotation) (float64, float64, float64, float64) {
+	if a.BrushShape == BrushFreehand && len(a.Points) >= 2 {
+		x0, y0, x1, y1 := AnnotationBounds(a)
+		pad := math.Max(12, a.StrokeWidth*2.0)
+		return x0 - pad, y0 - pad, x1 + pad, y1 + pad
+	}
 	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
+	if a.RotationDeg != 0 {
+		cx, cy := (x0+x1)*0.5, (y0+y1)*0.5
+		diag := math.Hypot((x1-x0)*0.5, (y1-y0)*0.5) + 2
+		return cx - diag, cy - diag, cx + diag, cy + diag
+	}
+	return x0, y0, x1, y1
+}
+
+func applyMosaicRegion(dst *image.NRGBA, a Annotation) {
+	x0, y0, x1, y1 := maskBounds(a)
 	block := clampInt(a.MosaicSize, 4, 48)
 	b := dst.Bounds()
 	minX := clampInt(int(math.Floor(x0))-block, b.Min.X, b.Max.X)
@@ -428,7 +470,7 @@ func applyMosaicRegion(dst *image.NRGBA, a Annotation) {
 }
 
 func applyBlurRegion(dst *image.NRGBA, a Annotation) {
-	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
+	x0, y0, x1, y1 := maskBounds(a)
 	rad := clampInt(a.BlurRadius, 2, 24)
 	r := image.Rect(int(math.Floor(x0))-rad, int(math.Floor(y0))-rad, int(math.Ceil(x1))+rad, int(math.Ceil(y1))+rad).Intersect(dst.Bounds())
 	if r.Empty() {
@@ -459,11 +501,12 @@ func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
 	if zoom < 1.5 {
 		zoom = 2.0
 	}
+	mx0, my0, mx1, my1 := maskBounds(a)
 	b := dst.Bounds()
-	minX := clampInt(int(math.Floor(x0)), b.Min.X, b.Max.X-1)
-	maxX := clampInt(int(math.Ceil(x1)), b.Min.X, b.Max.X-1)
-	minY := clampInt(int(math.Floor(y0)), b.Min.Y, b.Max.Y-1)
-	maxY := clampInt(int(math.Ceil(y1)), b.Min.Y, b.Max.Y-1)
+	minX := clampInt(int(math.Floor(mx0)), b.Min.X, b.Max.X-1)
+	maxX := clampInt(int(math.Ceil(mx1)), b.Min.X, b.Max.X-1)
+	minY := clampInt(int(math.Floor(my0)), b.Min.Y, b.Max.Y-1)
+	maxY := clampInt(int(math.Ceil(my1)), b.Min.Y, b.Max.Y-1)
 	for y := minY; y <= maxY; y++ {
 		for x := minX; x <= maxX; x++ {
 			if !pointInAnnotationMask(a, x, y) {
@@ -491,7 +534,7 @@ func applyEraserRegion(dst, orig *image.NRGBA, a Annotation) {
 	if orig == nil {
 		return
 	}
-	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
+	x0, y0, x1, y1 := maskBounds(a)
 	b := dst.Bounds()
 	minX := clampInt(int(math.Floor(x0)), b.Min.X, b.Max.X-1)
 	maxX := clampInt(int(math.Ceil(x1)), b.Min.X, b.Max.X-1)
@@ -520,25 +563,7 @@ func drawStepBadge(dst *image.NRGBA, a Annotation, c color.NRGBA) {
 }
 
 func drawTextAnnotation(dst *image.NRGBA, a Annotation, c color.NRGBA) {
-	txt := a.Text
-	if txt == "" {
-		txt = "Note"
-	}
-	scale := clampInt(a.FontScale, 1, 6)
-	padX, padY := 6, 4
-	tw := len([]rune(txt))*6*scale + padX*2
-	th := 7*scale + padY*2
-	if a.Filled {
-		bg := a.FillColor.ToNRGBA()
-		if bg.A == 0 {
-			bg = color.NRGBA{R: 18, G: 20, B: 28, A: 215}
-		}
-		box := a
-		box.W = float64(tw)
-		box.H = float64(th)
-		fillShapeRect(dst, box, bg)
-	}
-	drawBitmapText(dst, int(math.Round(a.X))+padX, int(math.Round(a.Y))+padY, txt, scale, c, a.OutlineColor.ToNRGBA(), int(math.Round(a.OutlineWidth)))
+	drawRichTextAnnotation(dst, a, c)
 }
 
 func boxBlurNRGBA(src *image.NRGBA, radius int) *image.NRGBA {

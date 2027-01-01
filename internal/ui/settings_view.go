@@ -68,29 +68,34 @@ type SettingsController struct {
 	section *ui.Signal[string]
 
 	// General & Appearance signals
-	langMode      *ui.Signal[string]  // "zh-CN" | "en-US"
-	themeMode     *ui.Signal[string]  // "system" | "light" | "dark" | "scheme"
-	themeScheme   *ui.Signal[string]  // nothing/theme built-in scheme name
-	zoomPct       *ui.Signal[string]  // "80" .. "150"
-	posMode       *ui.Signal[string]  // "top-center" | "center" | "cursor" | "custom"
-	posOffsetYPct *ui.Signal[float64] // 1 .. 75
-	customX       *ui.Signal[int]
-	customY       *ui.Signal[int]
-	customXInput  *ui.Signal[string]
-	customYInput  *ui.Signal[string]
-	customXYErr   *ui.Signal[string]
-	silentStartup *ui.Signal[bool]
-	hideBlur      *ui.Signal[bool]
-	openLogin     *ui.Signal[bool]
-	autoClip      *ui.Signal[string]
-	maxClip       *ui.Signal[string]
-	extraDirs     *ui.Signal[string]
-	excludedApps  *ui.Signal[string]
+	langMode        *ui.Signal[string]  // "zh-CN" | "en-US"
+	themeMode       *ui.Signal[string]  // "system" | "light" | "dark" | "scheme"
+	themeScheme     *ui.Signal[string]  // nothing/theme built-in scheme name
+	followSysAccent *ui.Signal[bool]    // follow OS accent color
+	zoomPct         *ui.Signal[string]  // "80" .. "150"
+	posMode         *ui.Signal[string]  // "top-center" | "center" | "cursor" | "custom"
+	posOffsetYPct   *ui.Signal[float64] // 1 .. 75
+	customX         *ui.Signal[int]
+	customY         *ui.Signal[int]
+	customXInput    *ui.Signal[string]
+	customYInput    *ui.Signal[string]
+	customXYErr     *ui.Signal[string]
+	silentStartup   *ui.Signal[bool]
+	hideBlur        *ui.Signal[bool]
+	openLogin       *ui.Signal[bool]
+	autoClip        *ui.Signal[string]
+	maxClip         *ui.Signal[string]
+	extraDirs       *ui.Signal[string]
+	excludedApps    *ui.Signal[string]
+	trayLeftAct     *ui.Signal[string]
+	trayDoubleAct   *ui.Signal[string]
+	trayRightAct    *ui.Signal[string]
 
-	// Shortcut signals
-	mainKey  *ui.Signal[ui.KeyShortcut]
-	superKey *ui.Signal[ui.KeyShortcut]
-	toolKeys map[string]*ui.Signal[ui.KeyShortcut]
+	// Shortcut signals (dynamically covers EVERY registered feature)
+	mainKey        *ui.Signal[ui.KeyShortcut]
+	superKey       *ui.Signal[ui.KeyShortcut]
+	toolKeys       map[string]*ui.Signal[ui.KeyShortcut]
+	shortcutFilter *ui.Signal[string]
 
 	// Built-in Tools filter & per-feature reactive toggles (persisted across re-renders)
 	toolFilter     *ui.Signal[string]
@@ -98,13 +103,14 @@ type SettingsController struct {
 	featPinnedSig  map[string]*ui.Signal[bool]
 	featAliasSig   map[string]*ui.Signal[string]
 
-	// Web Bangs signals
+	// Web Bangs, OSS & Screenshot/HotCorners state
 	bangPrefix  *ui.Signal[string]
 	bangName    *ui.Signal[string]
 	bangURL     *ui.Signal[string]
 	bangFormErr *ui.Signal[string]
 	bangsList   *ui.Signal[[]store.WebBang]
 	oss         ossSettingsState
+	shot        screenshotSettingsState
 
 	// Online Update signals
 	updChannel       *ui.Signal[string]
@@ -131,23 +137,36 @@ type SettingsController struct {
 	suppressLoginWatch bool
 }
 
-var directHotkeyTargets = []struct {
+type hotkeyTarget struct {
 	Code    string
 	LabelZH string
 	LabelEN string
-}{
-	{"clipboard.history", "剪贴板历史管理器", "Clipboard History"},
-	{"notes.scratchpad", "树形便签与加密 Markdown 笔记", "Markdown Notes & Scratchpad"},
-	{"crypto.workbench", "密码学与编码工作台", "Crypto & Encoding Workbench"},
-	{"keepass.vault", "KeePass 密码库管理器 (.kdbx)", "KeePass Vault Manager"},
-	{"fileshare.http", "HTTP 局域网文件共享服务", "HTTP Local File Share"},
-	{"nettopo.local", "本地网络信息与拓扑图", "Local Network Topology"},
-	{"crypto.json", "JSON 格式化与路径查询", "JSON Formatter & Query"},
-	{"crypto.diff", "文本与代码 Diff 对比", "Text & Code Diff"},
-	{"calc.pad", "智能计算与进制转换", "Calculator Workbench"},
-	{"color.convert", "取色与颜色转换器", "Color Picker & Converter"},
-	{"color.image_info", "图片分析与主色板提取", "Image Inspector & Palette"},
-	{"navigator.files", "本地文件快速浏览", "Quick File Navigator"},
+}
+
+func (sc *SettingsController) allHotkeyTargets() []hotkeyTarget {
+	if sc.registry == nil {
+		return nil
+	}
+	var out []hotkeyTarget
+	seen := map[string]bool{}
+	for _, man := range sc.registry.Manifests() {
+		for _, feat := range man.Features {
+			if feat.Code == "" || seen[feat.Code] {
+				continue
+			}
+			seen[feat.Code] = true
+			zh := feat.TitleZH
+			if zh == "" {
+				zh = feat.Title
+			}
+			out = append(out, hotkeyTarget{
+				Code:    feat.Code,
+				LabelZH: zh,
+				LabelEN: feat.Title,
+			})
+		}
+	}
+	return out
 }
 
 // NewSettingsController initializes reactive signals from ConfigStore.
@@ -171,16 +190,13 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 	superParsed, _ := ui.ParseKeyShortcut(superAccel)
 
 	tKeys := map[string]*ui.Signal[ui.KeyShortcut]{}
-	for _, dt := range directHotkeyTargets {
-		ks, _ := ui.ParseKeyShortcut(cfg.FeatureShortcuts[dt.Code])
-		tKeys[dt.Code] = ui.NewSignal(ks)
-	}
-
 	enabledMap := map[string]*ui.Signal[bool]{}
 	pinnedMap := map[string]*ui.Signal[bool]{}
 	aliasMap := map[string]*ui.Signal[string]{}
 	for _, man := range registry.Manifests() {
 		for _, feat := range man.Features {
+			ks, _ := ui.ParseKeyShortcut(cfg.FeatureShortcuts[feat.Code])
+			tKeys[feat.Code] = ui.NewSignal(ks)
 			enabledMap[feat.Code] = ui.NewSignal(!cfg.DisabledFeatures[feat.Code])
 			pinnedMap[feat.Code] = ui.NewSignal(cfg.PinnedSuperPanel[feat.Code])
 			aliasMap[feat.Code] = ui.NewSignal(strings.Join(cfg.CustomAliases[feat.Code], ", "))
@@ -196,6 +212,7 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		langMode:         ui.NewSignal(cfg.Language),
 		themeMode:        ui.NewSignal(cfg.ThemeMode),
 		themeScheme:      ui.NewSignal(cfg.ThemeScheme),
+		followSysAccent:  ui.NewSignal(cfg.ThemeFollowSystemAccent),
 		zoomPct:          ui.NewSignal(strconv.Itoa(cfg.UIZoomPct)),
 		posMode:          ui.NewSignal(cfg.PanelPositionMode),
 		posOffsetYPct:    ui.NewSignal(float64(cfg.PanelOffsetYPct)),
@@ -211,9 +228,13 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		maxClip:          ui.NewSignal(strconv.Itoa(cfg.ClipboardMaxItems)),
 		extraDirs:        ui.NewSignal(strings.Join(cfg.ExtraAppDirs, "\n")),
 		excludedApps:     ui.NewSignal(strings.Join(cfg.ExcludedAppPatterns, "\n")),
+		trayLeftAct:      ui.NewSignal(cfg.TrayLeftClickAction),
+		trayDoubleAct:    ui.NewSignal(cfg.TrayDoubleClickAction),
+		trayRightAct:     ui.NewSignal(cfg.TrayRightClickAction),
 		mainKey:          ui.NewSignal(mainParsed),
 		superKey:         ui.NewSignal(superParsed),
 		toolKeys:         tKeys,
+		shortcutFilter:   ui.NewSignal(""),
 		toolFilter:       ui.NewSignal(""),
 		featEnabledSig:   enabledMap,
 		featPinnedSig:    pinnedMap,
@@ -241,6 +262,7 @@ func NewSettingsController(cfgStore *store.ConfigStore, registry *core.Registry,
 		bangFormErr:      ui.NewSignal(""),
 		bangsList:        ui.NewSignalFunc(slices.Clone(cfg.WebBangs), nil),
 		oss:              newOSSSettingsState(cfg),
+		shot:             newScreenshotSettingsState(cfg),
 	}
 	return sc
 }
@@ -375,6 +397,7 @@ func (sc *SettingsController) View() {
 					})
 
 					sc.renderNavButton("general", uikit.IconSettings, "常规与外观", "General & Appearance")
+					sc.renderNavButton("screenshot", uikit.IconCamera, "截屏与贴图", "Screenshot & Pin")
 					sc.renderNavButton("shortcuts", uikit.IconKey, "全局快捷键", "Global Shortcuts")
 					sc.renderNavButton("tools", uikit.IconApps, "内建工具与触发词", "Built-in Tools")
 					sc.renderNavButton("bangs", uikit.IconGlobe, "网页快搜 (Bangs)", "Web Search Bangs")
@@ -399,6 +422,11 @@ func (sc *SettingsController) View() {
 						ui.Text(func() string {
 							zh := i18n.IsZH()
 							switch sc.section.Get() {
+							case "screenshot":
+								if zh {
+									return "截屏、贴图、放大镜与触发角"
+								}
+								return "Screenshot, Pin, Magnifier & Hot Corners"
 							case "shortcuts":
 								if zh {
 									return "全局快捷键"
@@ -465,6 +493,8 @@ func (sc *SettingsController) View() {
 						ui.DynamicOn(sc.section.Get, func(sec string) {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 								switch sec {
+								case "screenshot":
+									sc.renderScreenshotPage(c)
 								case "shortcuts":
 									sc.renderShortcutsPage(c)
 								case "tools":
@@ -576,6 +606,22 @@ func (sc *SettingsController) installWatchers(c *ui.Context) {
 		uikit.SyncThemeManager()
 		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeScheme = scheme })
 	})
+
+	watchChange(sc.followSysAccent.Get, func(val, _ bool) {
+		uikit.FollowSystemAccentSignal.Set(val)
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.ThemeFollowSystemAccent = val })
+	})
+
+	watchChange(sc.trayLeftAct.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.TrayLeftClickAction = v })
+	})
+	watchChange(sc.trayDoubleAct.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.TrayDoubleClickAction = v })
+	})
+	watchChange(sc.trayRightAct.Get, func(v, _ string) {
+		_ = sc.cfgStore.Update(func(cfg *store.Config) { cfg.TrayRightClickAction = v })
+	})
+	sc.installScreenshotWatchers()
 
 	watchChange(sc.zoomPct.Get, func(raw, _ string) {
 		pct := uikit.ZoomCtrl.Set(components.ParseZoomPct(raw))
@@ -713,6 +759,12 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 			})
 		})
 
+		// Follow System Accent Color
+		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Text(i18n.TFunc("主题强调色跟随系统主题", "Follow System Theme Accent Color")).Style(s.Grow(1), s.FontSize(12.5))
+			uikit.ToggleSwitch(sc.followSysAccent, "Follow System Accent", "", nil)
+		})
+
 		// UI Zoom
 		ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text(i18n.TFunc("界面缩放比例", "Interface Zoom Scale")).Style(s.Grow(1), s.MinWidth(150), s.FontSize(12.5))
@@ -721,6 +773,27 @@ func (sc *SettingsController) renderGeneralPage(c *ui.Context) {
 				return components.FormatZoomMultiplier(p)
 			}).Label("UI Zoom").Style(s.Width(160), uikit.SquareControl)
 		})
+	}, s.Gap(10))
+
+	// 1b. Custom Tray Icon Mouse Actions Card
+	uikit.Card(func() {
+		ui.Dynamic(func() {
+			uikit.SectionHeader(
+				uikit.IconBolt,
+				i18n.T("托盘图标鼠标动作", "System Tray Mouse Actions"),
+				i18n.T("自定义单击、双击与右键点击系统托盘图标时执行的动作", "Customize actions triggered by left-click, double-click, and right-click on the tray icon"),
+				nil,
+			)
+		})
+		trayRow := func(zh, en string, sig *ui.Signal[string]) {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(i18n.TFunc(zh, en)).Style(s.Grow(1), s.FontSize(12.5))
+				ui.SelectNamed(sig, quickActionOptions, formatQuickActionLabel).Label(en).Style(s.Width(210), uikit.SquareControl)
+			})
+		}
+		trayRow("左键单击托盘图标", "Tray Left-Click", sc.trayLeftAct)
+		trayRow("左键双击托盘图标", "Tray Double-Click", sc.trayDoubleAct)
+		trayRow("右键点击托盘图标", "Tray Right-Click", sc.trayRightAct)
 	}, s.Gap(10))
 
 	// 2. Summon Position & Drag Memory Card
@@ -951,6 +1024,8 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 		}
 	}
 
+	targets := sc.allHotkeyTargets()
+
 	ui.Dynamic(func() {
 		bindings := map[string]string{}
 		if a := sc.mainKey.Get().Accelerator(); a != "" {
@@ -959,7 +1034,7 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 		if a := sc.superKey.Get().Accelerator(); a != "" {
 			bindings["super"] = a
 		}
-		for _, dt := range directHotkeyTargets {
+		for _, dt := range targets {
 			if sig := sc.toolKeys[dt.Code]; sig != nil {
 				if a := sig.Get().Accelerator(); a != "" {
 					bindings[dt.Code] = a
@@ -1011,34 +1086,50 @@ func (sc *SettingsController) renderShortcutsPage(c *ui.Context) {
 
 	uikit.Card(func() {
 		ui.Dynamic(func() {
-			uikit.SectionHeader(uikit.IconKey, i18n.T("内建效率工具全局直达热键", "Direct Built-in Tool Global Hotkeys"), "", nil)
+			uikit.SectionHeader(uikit.IconKey, i18n.T("为任意功能绑定全局快捷键", "Bind Global Shortcuts to Any Feature"), "", nil)
 		})
-		for _, dt := range directHotkeyTargets {
+		uikit.SearchInput(sc.shortcutFilter, i18n.TFunc("搜索功能名称或代码（如 截屏、贴图、白板）…", "Filter any feature name or code…"), nil)
+		for _, dt := range targets {
 			targetCopy := dt
 			sig := sc.toolKeys[targetCopy.Code]
-			sc.renderRecorderRow(
-				targetCopy.LabelZH, targetCopy.LabelEN,
-				sig,
-				"",
-				func(accel string) {
-					if sc.hooks.RebindToolHotkey != nil {
-						if err := sc.hooks.RebindToolHotkey(targetCopy.Code, accel); err != nil {
-							uikit.NotifyError(c, formatShortcutError(err))
-							return
+			if sig == nil {
+				ks, _ := ui.ParseKeyShortcut(sc.cfgStore.Get().FeatureShortcuts[targetCopy.Code])
+				sig = ui.NewSignal(ks)
+				sc.toolKeys[targetCopy.Code] = sig
+			}
+			ui.Show(func() bool {
+				q := strings.ToLower(strings.TrimSpace(sc.shortcutFilter.Get()))
+				if q == "" {
+					return true
+				}
+				return strings.Contains(strings.ToLower(targetCopy.LabelZH+" "+targetCopy.LabelEN+" "+targetCopy.Code), q)
+			}, func() {
+				sc.renderRecorderRow(
+					targetCopy.LabelZH, targetCopy.LabelEN,
+					sig,
+					"",
+					func(accel string) {
+						if sc.hooks.RebindToolHotkey != nil {
+							if err := sc.hooks.RebindToolHotkey(targetCopy.Code, accel); err != nil {
+								uikit.NotifyError(c, formatShortcutError(err))
+								return
+							}
 						}
-					}
-					_ = sc.cfgStore.Update(func(cfg *store.Config) {
-						if accel == "" {
-							delete(cfg.FeatureShortcuts, targetCopy.Code)
-						} else {
-							cfg.FeatureShortcuts[targetCopy.Code] = accel
-						}
-					})
-					uikit.Notify(c, i18n.T("已保存工具快捷键", "Updated tool hotkey"))
-				},
-			)
+						_ = sc.cfgStore.Update(func(cfg *store.Config) {
+							if accel == "" {
+								delete(cfg.FeatureShortcuts, targetCopy.Code)
+							} else {
+								cfg.FeatureShortcuts[targetCopy.Code] = accel
+							}
+						})
+						uikit.Notify(c, i18n.T("已保存工具快捷键", "Updated tool hotkey"))
+					},
+				)
+			})
 		}
 	}, s.Gap(10))
+
+	sc.renderShortcutIgnoreCard(c)
 }
 
 func formatShortcutError(err error) string {

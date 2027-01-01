@@ -58,8 +58,8 @@ func TestConfigMigration_LegacyStudioF1MigratesToSnip(t *testing.T) {
 			t.Fatalf("WriteFile: %v", err)
 		}
 		got := NewConfigStore(path).Get()
-		if got.ConfigVersion != 7 {
-			t.Fatalf("ver=%s: expected ConfigVersion=7, got %d", ver, got.ConfigVersion)
+		if got.ConfigVersion != 8 {
+			t.Fatalf("ver=%s: expected ConfigVersion=8, got %d", ver, got.ConfigVersion)
 		}
 		if got.FeatureShortcuts["screenshot.snip"] != "F1" {
 			t.Fatalf("ver=%s: expected screenshot.snip=F1, got %+v", ver, got.FeatureShortcuts)
@@ -69,6 +69,9 @@ func TestConfigMigration_LegacyStudioF1MigratesToSnip(t *testing.T) {
 		}
 		if got.FeatureShortcuts["clipboard.history"] != "Alt+V" {
 			t.Fatalf("ver=%s: expected custom clipboard.history=Alt+V preserved, got %+v", ver, got.FeatureShortcuts)
+		}
+		if !got.Screenshot.HideOnManualSave || !got.Screenshot.PinAllWorkspaces || !got.ThemeFollowSystemAccent {
+			t.Fatalf("ver=%s: expected v8 defaults initialized, got %+v", ver, got.Screenshot)
 		}
 	}
 }

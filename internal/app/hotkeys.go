@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"log"
 	"slices"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 	"github.com/scriptk1d/nothing/desktop"
 )
 
@@ -61,15 +63,48 @@ func formatUnboundMainShortcutNote(requested string) string {
 	)
 }
 
+func (a *Application) shouldIgnoreShortcut(scope string) bool {
+	if a == nil || a.cfgStore == nil {
+		return false
+	}
+	snap := a.cfgStore.Snapshot()
+	if len(snap.ShortcutIgnoreApps) == 0 {
+		return false
+	}
+	var patterns []string
+	if global := snap.ShortcutIgnoreApps["*"]; len(global) > 0 {
+		patterns = append(patterns, global...)
+	}
+	if scoped := snap.ShortcutIgnoreApps[scope]; len(scoped) > 0 {
+		patterns = append(patterns, scoped...)
+	}
+	if len(patterns) == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	var info screencap.ActiveAppInfo
+	var err error
+	if a.activeAppFn != nil {
+		info, err = a.activeAppFn(ctx)
+	} else {
+		info, err = screencap.ActiveApplication(ctx)
+	}
+	if err != nil {
+		return false
+	}
+	return screencap.MatchesIgnoreList(info, patterns)
+}
+
 func (a *Application) onMainHotkeyPressed() {
-	if a.hkPausedAtomic.Load() {
+	if a.hkPausedAtomic.Load() || a.shouldIgnoreShortcut("main") {
 		return
 	}
 	a.ToggleMain()
 }
 
 func (a *Application) onSuperHotkeyPressed() {
-	if a.hkPausedAtomic.Load() {
+	if a.hkPausedAtomic.Load() || a.shouldIgnoreShortcut("super") {
 		return
 	}
 	a.ToggleSuperPanel()
@@ -100,10 +135,17 @@ func (a *Application) toolShortcutDescription(featureCode string) string {
 }
 
 func (a *Application) onToolHotkeyPressed(featureCode string) {
-	if a.hkPausedAtomic.Load() {
+	if a.hkPausedAtomic.Load() || a.shouldIgnoreShortcut(featureCode) {
 		return
 	}
-	if featureCode == "screenshot.snip" {
+	if featureCode == "screenshot.snip" ||
+		featureCode == "screenshot.repeat_last" ||
+		featureCode == "screenshot.snip_delay" ||
+		featureCode == "screenshot.active_window" ||
+		featureCode == "screenshot.super_snip" ||
+		featureCode == "screenshot.whiteboard" ||
+		featureCode == "screenshot.transparent_whiteboard" ||
+		featureCode == "screenshot.toggle_pins" {
 		a.ShowMainWithFeature(featureCode, core.Payload{})
 		return
 	}

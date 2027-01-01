@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 )
 
 // WebBang defines a quick web search prefix (e.g. "gh mygo" -> GitHub search).
@@ -16,6 +18,96 @@ type WebBang struct {
 	Prefix      string `json:"prefix"`
 	Name        string `json:"name"`
 	URLTemplate string `json:"url_template"` // "%s" is replaced with URL-escaped query
+}
+
+// ExternalAppTarget configures a named external command target for sending screenshots.
+type ExternalAppTarget struct {
+	Name    string `json:"name"`
+	Command string `json:"command"` // "{file}" or "%s" placeholder for image path
+}
+
+// MagnifierConfig customizes or hides the F1 snip pixel magnifier loupe.
+type MagnifierConfig struct {
+	Enabled       bool   `json:"enabled"`        // false = completely hide magnifier
+	Style         string `json:"style"`          // "square" | "circle" | "compact" | "minimal"
+	Zoom          int    `json:"zoom"`           // 4, 8, 12, 16
+	ShowGrid      bool   `json:"show_grid"`      // draw pixel grid lines
+	ShowCrosshair bool   `json:"show_crosshair"` // draw center pixel crosshair
+	ColorFormat   string `json:"color_format"`   // "hex" | "rgb" | "hsl"
+	Size          int    `json:"size"`           // loupe width in DIPs (120..240)
+}
+
+// DefaultMagnifierConfig returns the default sharp pixel-loupe configuration.
+func DefaultMagnifierConfig() MagnifierConfig {
+	return MagnifierConfig{
+		Enabled:       true,
+		Style:         "square",
+		Zoom:          8,
+		ShowGrid:      true,
+		ShowCrosshair: true,
+		ColorFormat:   "hex",
+		Size:          160,
+	}
+}
+
+// HotCornersConfig configures screen-corner trigger actions.
+type HotCornersConfig struct {
+	Enabled     bool   `json:"enabled"`
+	DwellMs     int    `json:"dwell_ms"`     // 100..2000 ms hover dwell before triggering
+	TopLeft     string `json:"top_left"`     // action ID or ""
+	TopRight    string `json:"top_right"`    // action ID or ""
+	BottomLeft  string `json:"bottom_left"`  // action ID or ""
+	BottomRight string `json:"bottom_right"` // action ID or ""
+}
+
+// ScreenshotConfig stores all capture, annotation palette, pin, and export preferences.
+type ScreenshotConfig struct {
+	AutoSave          bool                     `json:"auto_save"`
+	AutoSaveDir       string                   `json:"auto_save_dir"`
+	AutoSaveTemplate  string                   `json:"auto_save_template"`
+	AutoSaveFormat    string                   `json:"auto_save_format"` // "png" | "jpg"
+	QuickSaveTemplate string                   `json:"quick_save_template"`
+	QuickSaveFormat   string                   `json:"quick_save_format"` // "png" | "jpg"
+	DefaultUnit       string                   `json:"default_unit"`      // "px" | "dip"
+	DefaultDelaySec   int                      `json:"default_delay_sec"`
+	IncludeCursor     bool                     `json:"include_cursor"`
+	HideOnManualSave  bool                     `json:"hide_on_manual_save"`
+	ShadowEnabled     bool                     `json:"shadow_enabled"`
+	ShadowRadius      int                      `json:"shadow_radius"`
+	ShadowBorderWidth int                      `json:"shadow_border_width"`
+	CornerRadius      int                      `json:"corner_radius"`
+	DefaultThumbW     int                      `json:"default_thumb_w"`
+	DefaultThumbH     int                      `json:"default_thumb_h"`
+	PinAllWorkspaces  bool                     `json:"pin_all_workspaces"`
+	Magnifier         MagnifierConfig          `json:"magnifier"`
+	Palette           *screencap.PaletteConfig `json:"palette,omitempty"`
+	ExternalApps      []ExternalAppTarget      `json:"external_apps,omitempty"`
+}
+
+// DefaultScreenshotConfig returns sensible defaults for the refactored screenshot & pin suite.
+func DefaultScreenshotConfig() ScreenshotConfig {
+	pal := screencap.DefaultPaletteConfig()
+	return ScreenshotConfig{
+		AutoSave:          false,
+		AutoSaveDir:       "",
+		AutoSaveTemplate:  "Capture_{date}_{time}_{w}x{h}",
+		AutoSaveFormat:    "png",
+		QuickSaveTemplate: "Capture_{date}_{time}_{w}x{h}",
+		QuickSaveFormat:   "png",
+		DefaultUnit:       "px",
+		DefaultDelaySec:   0,
+		IncludeCursor:     false,
+		HideOnManualSave:  true,
+		ShadowEnabled:     false,
+		ShadowRadius:      18,
+		ShadowBorderWidth: 1,
+		CornerRadius:      0,
+		DefaultThumbW:     160,
+		DefaultThumbH:     100,
+		PinAllWorkspaces:  true,
+		Magnifier:         DefaultMagnifierConfig(),
+		Palette:           &pal,
+	}
 }
 
 // Panel position presets for summoning the Main Floating Panel.
@@ -27,45 +119,62 @@ const (
 
 	BlurStyleFrosted     = "frosted"
 	BlurStyleLiquidGlass = "liquid-glass"
+
+	TrayActionToggleMain   = "toggle_main"
+	TrayActionSnip         = "snip"
+	TrayActionSnipLast     = "snip_last"
+	TrayActionPinClipboard = "pin_clipboard"
+	TrayActionTogglePins   = "toggle_pins"
+	TrayActionSuperPanel   = "super_panel"
+	TrayActionSettings     = "settings"
+	TrayActionMenu         = "menu"
+	TrayActionNone         = "none"
 )
 
 // Config holds all user-customizable launcher settings.
 type Config struct {
-	ConfigVersion          int                 `json:"config_version"`
-	Language               string              `json:"language"`     // "zh-CN" or "en-US"
-	ThemeMode              string              `json:"theme_mode"`   // "system", "light", "dark", "scheme"
-	ThemeScheme            string              `json:"theme_scheme"` // nothing/theme built-in scheme name (e.g. "Catppuccin Mocha")
-	UIZoomPct              int                 `json:"ui_zoom_pct"`  // 50 .. 250
-	GaussianBlur           bool                `json:"gaussian_blur"`
-	BlurStyle              string              `json:"blur_style"`     // "frosted" | "liquid-glass"
-	WindowOpacity          float64             `json:"window_opacity"` // 0.10 .. 1.00
-	BlurChildWindows       bool                `json:"blur_child_windows"`
-	SilentStartup          bool                `json:"silent_startup"`
-	HideOnBlur             bool                `json:"hide_on_blur"`
-	PanelPositionMode      string              `json:"panel_position_mode"` // "top-center", "center", "cursor", "custom"
-	PanelOffsetYPct        int                 `json:"panel_offset_y_pct"`  // 1 .. 75 (used in top-center mode)
-	PanelCustomX           int                 `json:"panel_custom_x"`
-	PanelCustomY           int                 `json:"panel_custom_y"`
-	HasCustomPanelPos      bool                `json:"has_custom_panel_pos"`
-	AutoAttachClipboardSec int                 `json:"auto_attach_clipboard_sec"`
-	ClipboardMaxItems      int                 `json:"clipboard_max_items"`
-	MainShortcut           string              `json:"main_shortcut"`
-	SuperPanelShortcut     string              `json:"super_panel_shortcut"`
-	FeatureShortcuts       map[string]string   `json:"feature_shortcuts"` // featureCode -> accelerator
-	CustomAliases          map[string][]string `json:"custom_aliases"`    // featureCode -> aliases
-	DisabledFeatures       map[string]bool     `json:"disabled_features"`
-	PinnedSuperPanel       map[string]bool     `json:"pinned_super_panel"`
-	ExtraAppDirs           []string            `json:"extra_app_dirs"`
-	ExcludedAppPatterns    []string            `json:"excluded_app_patterns"`
-	WebBangs               []WebBang           `json:"web_bangs"`
-	NotesDir               string              `json:"notes_dir"`
-	OSSSync                OSSSyncConfig       `json:"oss_sync"`
-	KeePassLastDBPath      string              `json:"keepass_last_db_path"`
-	KeePassLastKeyFile     string              `json:"keepass_last_key_file"`
-	UpdateChannel          string              `json:"update_channel"` // "stable" | "prerelease"
-	ScreenshotSaveDir      string              `json:"screenshot_save_dir"`
-	ScreenshotExtCmd       string              `json:"screenshot_ext_cmd"`
-	ScreenRecSaveDir       string              `json:"screenrec_save_dir"`
+	ConfigVersion           int                 `json:"config_version"`
+	Language                string              `json:"language"`     // "zh-CN" or "en-US"
+	ThemeMode               string              `json:"theme_mode"`   // "system", "light", "dark", "scheme"
+	ThemeScheme             string              `json:"theme_scheme"` // nothing/theme built-in scheme name (e.g. "Catppuccin Mocha")
+	ThemeFollowSystemAccent bool                `json:"theme_follow_system_accent"`
+	UIZoomPct               int                 `json:"ui_zoom_pct"` // 50 .. 250
+	GaussianBlur            bool                `json:"gaussian_blur"`
+	BlurStyle               string              `json:"blur_style"`     // "frosted" | "liquid-glass"
+	WindowOpacity           float64             `json:"window_opacity"` // 0.10 .. 1.00
+	BlurChildWindows        bool                `json:"blur_child_windows"`
+	SilentStartup           bool                `json:"silent_startup"`
+	HideOnBlur              bool                `json:"hide_on_blur"`
+	PanelPositionMode       string              `json:"panel_position_mode"` // "top-center", "center", "cursor", "custom"
+	PanelOffsetYPct         int                 `json:"panel_offset_y_pct"`  // 1 .. 75 (used in top-center mode)
+	PanelCustomX            int                 `json:"panel_custom_x"`
+	PanelCustomY            int                 `json:"panel_custom_y"`
+	HasCustomPanelPos       bool                `json:"has_custom_panel_pos"`
+	AutoAttachClipboardSec  int                 `json:"auto_attach_clipboard_sec"`
+	ClipboardMaxItems       int                 `json:"clipboard_max_items"`
+	MainShortcut            string              `json:"main_shortcut"`
+	SuperPanelShortcut      string              `json:"super_panel_shortcut"`
+	FeatureShortcuts        map[string]string   `json:"feature_shortcuts"`    // featureCode -> accelerator
+	ShortcutIgnoreApps      map[string][]string `json:"shortcut_ignore_apps"` // "*" | "main" | "super" | featureCode -> app process/title patterns
+	CustomAliases           map[string][]string `json:"custom_aliases"`       // featureCode -> aliases
+	DisabledFeatures        map[string]bool     `json:"disabled_features"`
+	PinnedSuperPanel        map[string]bool     `json:"pinned_super_panel"`
+	ExtraAppDirs            []string            `json:"extra_app_dirs"`
+	ExcludedAppPatterns     []string            `json:"excluded_app_patterns"`
+	WebBangs                []WebBang           `json:"web_bangs"`
+	NotesDir                string              `json:"notes_dir"`
+	OSSSync                 OSSSyncConfig       `json:"oss_sync"`
+	KeePassLastDBPath       string              `json:"keepass_last_db_path"`
+	KeePassLastKeyFile      string              `json:"keepass_last_key_file"`
+	UpdateChannel           string              `json:"update_channel"` // "stable" | "prerelease"
+	ScreenshotSaveDir       string              `json:"screenshot_save_dir"`
+	ScreenshotExtCmd        string              `json:"screenshot_ext_cmd"`
+	Screenshot              ScreenshotConfig    `json:"screenshot"`
+	HotCorners              HotCornersConfig    `json:"hot_corners"`
+	TrayLeftClickAction     string              `json:"tray_left_click_action"`
+	TrayDoubleClickAction   string              `json:"tray_double_click_action"`
+	TrayRightClickAction    string              `json:"tray_right_click_action"`
+	ScreenRecSaveDir        string              `json:"screenrec_save_dir"`
 }
 
 // DefaultWebBangs returns the built-in default web search bangs.
@@ -85,29 +194,31 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:          7,
-		Language:               "zh-CN",
-		ThemeMode:              "system",
-		ThemeScheme:            "Catppuccin Mocha",
-		UIZoomPct:              100,
-		GaussianBlur:           false,
-		BlurStyle:              BlurStyleFrosted,
-		WindowOpacity:          1.0,
-		BlurChildWindows:       false,
-		SilentStartup:          false,
-		HideOnBlur:             true,
-		PanelPositionMode:      PositionTopCenter,
-		PanelOffsetYPct:        22,
-		AutoAttachClipboardSec: 0,
-		ClipboardMaxItems:      200,
-		MainShortcut:           "Alt+Space",
-		SuperPanelShortcut:     "Alt+Shift+C",
+		ConfigVersion:           8,
+		Language:                "zh-CN",
+		ThemeMode:               "system",
+		ThemeScheme:             "Catppuccin Mocha",
+		ThemeFollowSystemAccent: true,
+		UIZoomPct:               100,
+		GaussianBlur:            false,
+		BlurStyle:               BlurStyleFrosted,
+		WindowOpacity:           1.0,
+		BlurChildWindows:        false,
+		SilentStartup:           false,
+		HideOnBlur:              true,
+		PanelPositionMode:       PositionTopCenter,
+		PanelOffsetYPct:         22,
+		AutoAttachClipboardSec:  0,
+		ClipboardMaxItems:       200,
+		MainShortcut:            "Alt+Space",
+		SuperPanelShortcut:      "Alt+Shift+C",
 		FeatureShortcuts: map[string]string{
 			"screenshot.snip":          "F1",
 			"screenshot.pin_clipboard": "F2",
 		},
-		CustomAliases:    map[string][]string{},
-		DisabledFeatures: map[string]bool{},
+		ShortcutIgnoreApps: map[string][]string{},
+		CustomAliases:      map[string][]string{},
+		DisabledFeatures:   map[string]bool{},
 		PinnedSuperPanel: map[string]bool{
 			"clipboard.history":        true,
 			"crypto.workbench":         true,
@@ -123,10 +234,15 @@ func DefaultConfig() Config {
 			"screenshot.pin_clipboard": true,
 			"screenrec.studio":         true,
 		},
-		ExtraAppDirs:        nil,
-		ExcludedAppPatterns: nil,
-		WebBangs:            DefaultWebBangs(),
-		OSSSync:             DefaultOSSSyncConfig(),
+		ExtraAppDirs:          nil,
+		ExcludedAppPatterns:   nil,
+		WebBangs:              DefaultWebBangs(),
+		OSSSync:               DefaultOSSSyncConfig(),
+		Screenshot:            DefaultScreenshotConfig(),
+		HotCorners:            HotCornersConfig{Enabled: false, DwellMs: 250},
+		TrayLeftClickAction:   TrayActionToggleMain,
+		TrayDoubleClickAction: TrayActionSnip,
+		TrayRightClickAction:  TrayActionMenu,
 	}
 }
 
@@ -166,6 +282,9 @@ func NewConfigStore(filePath string) *ConfigStore {
 				if _, ok := rawKeys["feature_shortcuts"]; ok {
 					loaded.FeatureShortcuts = nil
 				}
+				if _, ok := rawKeys["shortcut_ignore_apps"]; ok {
+					loaded.ShortcutIgnoreApps = nil
+				}
 				if _, ok := rawKeys["custom_aliases"]; ok {
 					loaded.CustomAliases = nil
 				}
@@ -177,7 +296,7 @@ func NewConfigStore(filePath string) *ConfigStore {
 				}
 			}
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 7
+				migrated := loaded.ConfigVersion < 8
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -268,6 +387,24 @@ func normalizeConfig(c *Config) {
 		}
 		c.ConfigVersion = 7
 	}
+	if c.ConfigVersion < 8 {
+		c.ThemeFollowSystemAccent = true
+		c.Screenshot.HideOnManualSave = true
+		c.Screenshot.PinAllWorkspaces = true
+		if c.Screenshot.Magnifier.Style == "" {
+			c.Screenshot.Magnifier = DefaultMagnifierConfig()
+		}
+		if c.TrayLeftClickAction == "" {
+			c.TrayLeftClickAction = TrayActionToggleMain
+		}
+		if c.TrayDoubleClickAction == "" {
+			c.TrayDoubleClickAction = TrayActionSnip
+		}
+		if c.TrayRightClickAction == "" {
+			c.TrayRightClickAction = TrayActionMenu
+		}
+		c.ConfigVersion = 8
+	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"
 	}
@@ -312,6 +449,9 @@ func normalizeConfig(c *Config) {
 	if c.FeatureShortcuts == nil {
 		c.FeatureShortcuts = map[string]string{}
 	}
+	if c.ShortcutIgnoreApps == nil {
+		c.ShortcutIgnoreApps = map[string][]string{}
+	}
 	if c.CustomAliases == nil {
 		c.CustomAliases = map[string][]string{}
 	}
@@ -334,6 +474,75 @@ func normalizeConfig(c *Config) {
 	}
 	if c.OSSSync.SyncIntervalMin <= 0 {
 		c.OSSSync.SyncIntervalMin = 15
+	}
+
+	// Normalize Screenshot, Magnifier, HotCorners, and Tray action settings.
+	if strings.TrimSpace(c.Screenshot.AutoSaveTemplate) == "" {
+		c.Screenshot.AutoSaveTemplate = "Capture_{date}_{time}_{w}x{h}"
+	}
+	if c.Screenshot.AutoSaveFormat != "jpg" && c.Screenshot.AutoSaveFormat != "png" {
+		c.Screenshot.AutoSaveFormat = "png"
+	}
+	if strings.TrimSpace(c.Screenshot.QuickSaveTemplate) == "" {
+		c.Screenshot.QuickSaveTemplate = "Capture_{date}_{time}_{w}x{h}"
+	}
+	if c.Screenshot.QuickSaveFormat != "jpg" && c.Screenshot.QuickSaveFormat != "png" {
+		c.Screenshot.QuickSaveFormat = "png"
+	}
+	if c.Screenshot.DefaultUnit != "dip" {
+		c.Screenshot.DefaultUnit = "px"
+	}
+	if c.Screenshot.DefaultDelaySec < 0 || c.Screenshot.DefaultDelaySec > 30 {
+		c.Screenshot.DefaultDelaySec = 0
+	}
+	if c.Screenshot.ShadowRadius < 0 || c.Screenshot.ShadowRadius > 60 {
+		c.Screenshot.ShadowRadius = 18
+	}
+	if c.Screenshot.ShadowBorderWidth < 0 || c.Screenshot.ShadowBorderWidth > 12 {
+		c.Screenshot.ShadowBorderWidth = 1
+	}
+	if c.Screenshot.CornerRadius < 0 || c.Screenshot.CornerRadius > 64 {
+		c.Screenshot.CornerRadius = 0
+	}
+	if c.Screenshot.DefaultThumbW < 48 || c.Screenshot.DefaultThumbW > 600 {
+		c.Screenshot.DefaultThumbW = 160
+	}
+	if c.Screenshot.DefaultThumbH < 48 || c.Screenshot.DefaultThumbH > 600 {
+		c.Screenshot.DefaultThumbH = 100
+	}
+	switch c.Screenshot.Magnifier.Style {
+	case "square", "circle", "compact", "minimal":
+	default:
+		c.Screenshot.Magnifier.Style = "square"
+	}
+	if c.Screenshot.Magnifier.Zoom < 4 || c.Screenshot.Magnifier.Zoom > 16 {
+		c.Screenshot.Magnifier.Zoom = 8
+	}
+	switch c.Screenshot.Magnifier.ColorFormat {
+	case "hex", "rgb", "hsl":
+	default:
+		c.Screenshot.Magnifier.ColorFormat = "hex"
+	}
+	if c.Screenshot.Magnifier.Size < 120 || c.Screenshot.Magnifier.Size > 260 {
+		c.Screenshot.Magnifier.Size = 160
+	}
+	if c.Screenshot.Palette == nil {
+		defPal := screencap.DefaultPaletteConfig()
+		c.Screenshot.Palette = &defPal
+	} else {
+		c.Screenshot.Palette.Normalize()
+	}
+	if c.HotCorners.DwellMs < 80 || c.HotCorners.DwellMs > 2000 {
+		c.HotCorners.DwellMs = 250
+	}
+	if c.TrayLeftClickAction == "" {
+		c.TrayLeftClickAction = TrayActionToggleMain
+	}
+	if c.TrayDoubleClickAction == "" {
+		c.TrayDoubleClickAction = TrayActionSnip
+	}
+	if c.TrayRightClickAction == "" {
+		c.TrayRightClickAction = TrayActionMenu
 	}
 }
 
@@ -456,6 +665,10 @@ func cloneConfig(c Config) Config {
 			out.FeatureShortcuts[k] = v
 		}
 	}
+	out.ShortcutIgnoreApps = make(map[string][]string, len(c.ShortcutIgnoreApps))
+	for k, v := range c.ShortcutIgnoreApps {
+		out.ShortcutIgnoreApps[k] = append([]string(nil), v...)
+	}
 	out.CustomAliases = make(map[string][]string, len(c.CustomAliases))
 	for k, v := range c.CustomAliases {
 		out.CustomAliases[k] = append([]string(nil), v...)
@@ -471,6 +684,11 @@ func cloneConfig(c Config) Config {
 	out.ExtraAppDirs = append([]string(nil), c.ExtraAppDirs...)
 	out.ExcludedAppPatterns = append([]string(nil), c.ExcludedAppPatterns...)
 	out.WebBangs = append([]WebBang(nil), c.WebBangs...)
+	out.Screenshot.ExternalApps = append([]ExternalAppTarget(nil), c.Screenshot.ExternalApps...)
+	if c.Screenshot.Palette != nil {
+		cp := c.Screenshot.Palette.Clone()
+		out.Screenshot.Palette = &cp
+	}
 	return out
 }
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/png"
@@ -34,6 +35,7 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/store"
 	launcherui "github.com/scriptk1d/myL4uncher/internal/ui"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
+	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/desktop"
 	"github.com/scriptk1d/nothing/ui"
@@ -42,14 +44,17 @@ import (
 // Application coordinates stores, built-in providers, global shortcuts, system tray,
 // non-blocking clipboard observation, and native UI surfaces.
 type Application struct {
-	dataDir   string
-	cfgStore  *store.ConfigStore
-	frecency  *search.FrecencyTracker
-	clipStore *store.ClipboardStore
-	noteStore *store.NotesStore
-	registry  *core.Registry
-	appsProv  *apps.Provider
-	snipHost  *snipOverlayHost
+	dataDir    string
+	cfgStore   *store.ConfigStore
+	frecency   *search.FrecencyTracker
+	clipStore  *store.ClipboardStore
+	noteStore  *store.NotesStore
+	registry   *core.Registry
+	appsProv   *apps.Provider
+	shotProv   *screenshot.Provider
+	pinHost    *pinWindowHost
+	snipHost   *snipOverlayHost
+	hotCorners *hotCornerMonitor
 
 	panelWin          *desktop.Window
 	panelPres         *desktop.PanelPresenter
@@ -62,6 +67,8 @@ type Application struct {
 	detachedWins      []*desktop.Window
 	tray              *desktop.Tray
 	trayMenu          *desktop.Menu
+	trayClickMu       sync.Mutex
+	trayClickTimer    *time.Timer
 	lastTraySignature string
 	lastLang          string
 	lastZoomPct       int
@@ -93,6 +100,7 @@ type Application struct {
 	registerShortcutFn   func(accel string, opts desktop.GlobalShortcutOptions, fn func()) error
 	unregisterShortcutFn func(accel string)
 	unregisterAllShortFn func()
+	activeAppFn          func(ctx context.Context) (screencap.ActiveAppInfo, error)
 	hkPausedAtomic       atomic.Bool
 	resumeSeq            atomic.Uint64
 	lastResumeAtNS       atomic.Int64
@@ -124,6 +132,7 @@ func newApplication(applyOSTheme bool) *Application {
 	i18n.Set(cfg.Language)
 	uikit.ThemeModeSignal.Set(cfg.ThemeMode)
 	uikit.ThemeSchemeSignal.Set(cfg.ThemeScheme)
+	uikit.FollowSystemAccentSignal.Set(cfg.ThemeFollowSystemAccent)
 	uikit.SyncThemeManager()
 	uikit.ZoomCtrl.Set(cfg.UIZoomPct)
 
@@ -173,14 +182,19 @@ func newApplication(applyOSTheme bool) *Application {
 	registry.Register(fileshare.NewProvider())
 	registry.Register(nettopo.NewProvider())
 	shotProv := screenshot.NewProvider(cfgStore, dataDir)
+	a.shotProv = shotProv
 	pinHost := newPinWindowHost(shotProv.PinManager(), func() string {
 		return cfgStore.Get().ScreenshotSaveDir
 	})
+	pinHost.SetConfigStore(cfgStore)
+	pinHost.SetCopyText(a.safeCopyText)
+	a.pinHost = pinHost
 	shotProv.SetPinWindowHost(pinHost)
 	snipHost := newSnipOverlayHost(SnipHostDeps{
-		Pins:       shotProv.PinManager(),
-		History:    shotProv.HistoryStore(),
-		PinWindows: pinHost,
+		Pins:        shotProv.PinManager(),
+		History:     shotProv.HistoryStore(),
+		PinWindows:  pinHost,
+		ConfigStore: cfgStore,
 		SaveDir: func() string {
 			return cfgStore.Get().ScreenshotSaveDir
 		},
@@ -214,6 +228,8 @@ func newApplication(applyOSTheme bool) *Application {
 	recProv.SetOverlayHost(newRecOverlayHost(recProv.LiveAnnotations()))
 	registry.Register(recProv)
 
+	a.hotCorners = newHotCornerMonitor(cfgStore, a.dispatchQuickAction)
+
 	if applyOSTheme {
 		applyThemeMode(cfg.ThemeMode)
 	}
@@ -227,55 +243,16 @@ func (a *Application) ApplyEarlyTheme() {
 
 // HandleStartupArgs processes explicit CLI flags passed on first launch.
 func (a *Application) HandleStartupArgs(args []string) {
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--show":
-			a.ShowMain()
-			return
-		case "--hide", "--silent", "--autostart":
-			a.hideMainPanel()
-			return
-		case "--super":
-			a.ToggleSuperPanel()
-			return
-		case "--settings":
-			a.OpenSettings()
-			return
-		case "--feature":
-			if i+1 < len(args) && strings.TrimSpace(args[i+1]) != "" {
-				a.ShowMainWithFeature(strings.TrimSpace(args[i+1]), core.Payload{})
-				return
-			}
-		}
+	if cmd, ok := ParseCLICommand(args); ok {
+		a.executeCLICommand(cmd)
 	}
 }
 
 // HandleCommandArgs dispatches second-instance CLI arguments so external WM bindings
-// (`myl4uncher --toggle`, `--show`, `--hide`, `--super`, `--settings`, `--feature <code>`) work seamlessly.
+// (`myl4uncher --toggle`, `--snip`, `--pin`, `--whiteboard`, `--feature <code>`, etc.) work seamlessly.
 func (a *Application) HandleCommandArgs(args []string) {
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--toggle":
-			a.ToggleMain()
-			return
-		case "--show":
-			a.ShowMain()
-			return
-		case "--hide", "--silent", "--autostart":
-			a.hideMainPanel()
-			return
-		case "--super":
-			a.ToggleSuperPanel()
-			return
-		case "--settings":
-			a.OpenSettings()
-			return
-		case "--feature":
-			if i+1 < len(args) && strings.TrimSpace(args[i+1]) != "" {
-				a.ShowMainWithFeature(strings.TrimSpace(args[i+1]), core.Payload{})
-				return
-			}
-		}
+	if cmd, ok := ParseCLICommand(args); ok && a.executeCLICommand(cmd) {
+		return
 	}
 	a.ToggleMain()
 }
@@ -291,11 +268,15 @@ func (a *Application) Ready() {
 	cfg := a.cfgStore.Get()
 
 	uikit.SystemDarkSignal.Set(desktop.Theme.IsDark())
+	uikit.FollowSystemAccentSignal.Set(cfg.ThemeFollowSystemAccent)
+	uikit.SystemAccentSignal.Set(desktop.Theme.Preferences().Accent)
 	uikit.SyncThemeManager()
 	desktop.Theme.OnUpdated(func() {
 		isDark := desktop.Theme.IsDark()
+		sysAccent := desktop.Theme.Preferences().Accent
 		a.broadcastUIUpdate(func() {
 			uikit.SystemDarkSignal.Set(isDark)
+			uikit.SystemAccentSignal.Set(sysAccent)
 			uikit.SyncThemeManager()
 		})
 	})
@@ -514,6 +495,9 @@ func (a *Application) Ready() {
 		a.applyVisualSettings(updated)
 	})
 	desktop.App.OnWillQuit(func(*desktop.QuitEvent) {
+		if a.hotCorners != nil {
+			a.hotCorners.Stop()
+		}
 		desktop.CleanupWaylandPlacement()
 		_ = a.cfgStore.Flush()
 		a.frecency.Flush()
@@ -530,19 +514,15 @@ func (a *Application) Ready() {
 	})
 	a.startSleepWakeWatchdog()
 	a.startClipboardDaemon()
+	if a.hotCorners != nil {
+		a.hotCorners.Start()
+	}
 	a.setupTray()
 	a.appsProv.RefreshAsync()
 
 	log.Printf("myL4uncher ready in background (summon: %s, super panel: %s)", a.activeMainKey, a.activeSuperKey)
 
-	hasExplicitStartupArg := slices.ContainsFunc(os.Args[1:], func(arg string) bool {
-		switch arg {
-		case "--hide", "--silent", "--autostart", "--show", "--super", "--settings", "--feature":
-			return true
-		default:
-			return false
-		}
-	})
+	_, hasExplicitStartupArg := ParseCLICommand(os.Args[1:])
 	if !cfg.SilentStartup && !desktop.App.WasOpenedAtLogin() && !hasExplicitStartupArg {
 		a.ShowMain()
 	}
@@ -590,6 +570,7 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		signalsDiffer := i18n.LangSignal.Peek() != updated.Language ||
 			uikit.ThemeModeSignal.Peek() != updated.ThemeMode ||
 			uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme ||
+			uikit.FollowSystemAccentSignal.Peek() != updated.ThemeFollowSystemAccent ||
 			uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct
 
 		a.lastZoomPct = updated.UIZoomPct
@@ -608,6 +589,9 @@ func (a *Application) applyVisualSettings(updated store.Config) {
 		}
 		if uikit.ThemeSchemeSignal.Peek() != updated.ThemeScheme {
 			uikit.ThemeSchemeSignal.Set(updated.ThemeScheme)
+		}
+		if uikit.FollowSystemAccentSignal.Peek() != updated.ThemeFollowSystemAccent {
+			uikit.FollowSystemAccentSignal.Set(updated.ThemeFollowSystemAccent)
 		}
 		uikit.SyncThemeManager()
 		if uikit.ZoomCtrl.Percent.Peek() != updated.UIZoomPct {
@@ -1135,6 +1119,69 @@ func (a *Application) refreshTrayMenu() {
 	}
 }
 
+func (a *Application) dispatchQuickAction(action string) {
+	switch action {
+	case "", store.TrayActionNone:
+		return
+	case store.TrayActionToggleMain, "main.toggle":
+		a.ToggleMain()
+	case store.TrayActionSuperPanel, "super.toggle":
+		a.ToggleSuperPanel()
+	case store.TrayActionSnip, "screenshot.snip":
+		a.ShowMainWithFeature("screenshot.snip", core.Payload{})
+	case store.TrayActionSnipLast, "screenshot.repeat_last":
+		a.ShowMainWithFeature("screenshot.repeat_last", core.Payload{})
+	case store.TrayActionPinClipboard, "screenshot.pin_clipboard":
+		if a.snipHost != nil && a.snipHost.IsActive() {
+			a.ShowMainWithFeature("screenshot.pin_clipboard", core.Payload{})
+			return
+		}
+		a.ShowMainWithFeature("screenshot.pin_clipboard", a.readLiveClipboardPayload())
+	case store.TrayActionTogglePins, "screenshot.toggle_pins":
+		a.ShowMainWithFeature("screenshot.toggle_pins", core.Payload{})
+	case store.TrayActionSettings, "settings.open":
+		a.OpenSettings()
+	case store.TrayActionMenu:
+		if a.tray != nil && a.trayMenu != nil {
+			a.tray.SetMenu(a.trayMenu)
+			if runtime.GOOS != "linux" {
+				defer a.tray.SetMenu(nil)
+			}
+			a.tray.PopUpMenu()
+		}
+	default:
+		// Support dispatching any built-in feature code directly!
+		a.ShowMainWithFeature(action, core.Payload{})
+	}
+}
+
+func (a *Application) onTrayPrimaryClick() {
+	cfg := a.cfgStore.Get()
+	leftAct := cfg.TrayLeftClickAction
+	dblAct := cfg.TrayDoubleClickAction
+	if dblAct == "" || dblAct == store.TrayActionNone || dblAct == leftAct {
+		a.dispatchQuickAction(leftAct)
+		return
+	}
+	a.trayClickMu.Lock()
+	if a.trayClickTimer != nil {
+		a.trayClickTimer.Stop()
+		a.trayClickTimer = nil
+		a.trayClickMu.Unlock()
+		a.dispatchQuickAction(dblAct)
+		return
+	}
+	a.trayClickTimer = time.AfterFunc(260*time.Millisecond, func() {
+		a.trayClickMu.Lock()
+		a.trayClickTimer = nil
+		a.trayClickMu.Unlock()
+		a.broadcastUIUpdate(func() {
+			a.dispatchQuickAction(leftAct)
+		})
+	})
+	a.trayClickMu.Unlock()
+}
+
 func (a *Application) setupTray() {
 	a.hkMu.Lock()
 	initMainKey := a.activeMainKey
@@ -1156,13 +1203,18 @@ func (a *Application) setupTray() {
 
 	if runtime.GOOS == "linux" {
 		tray.SetMenu(a.trayMenu)
-		tray.OnClick(a.ToggleMain)
+		tray.OnClick(a.onTrayPrimaryClick)
 	} else {
-		tray.OnClick(a.ToggleMain)
+		tray.OnClick(a.onTrayPrimaryClick)
 		tray.OnRightClick(func() {
-			tray.SetMenu(a.trayMenu)
-			defer tray.SetMenu(nil)
-			tray.PopUpMenu()
+			act := a.cfgStore.Get().TrayRightClickAction
+			if act == "" || act == store.TrayActionMenu {
+				tray.SetMenu(a.trayMenu)
+				defer tray.SetMenu(nil)
+				tray.PopUpMenu()
+				return
+			}
+			a.dispatchQuickAction(act)
 		})
 	}
 

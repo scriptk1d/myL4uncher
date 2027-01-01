@@ -15,14 +15,15 @@ import (
 
 // HistoryEntry records one captured screenshot and its editable annotation state for replay.
 type HistoryEntry struct {
-	ID          string       `json:"id"`
-	CapturedAt  time.Time    `json:"captured_at"`
-	Width       int          `json:"width"`
-	Height      int          `json:"height"`
-	Mode        CaptureMode  `json:"mode"`
-	Backend     string       `json:"backend"`
-	ImagePath   string       `json:"image_path"`
-	Annotations []Annotation `json:"annotations,omitempty"`
+	ID          string          `json:"id"`
+	CapturedAt  time.Time       `json:"captured_at"`
+	Width       int             `json:"width"`
+	Height      int             `json:"height"`
+	Mode        CaptureMode     `json:"mode"`
+	Backend     string          `json:"backend"`
+	ImagePath   string          `json:"image_path"`
+	Region      image.Rectangle `json:"region,omitempty"`
+	Annotations []Annotation    `json:"annotations,omitempty"`
 }
 
 // HistoryStore persists recent captures on disk for non-destructive history replay.

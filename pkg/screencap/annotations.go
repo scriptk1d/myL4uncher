@@ -46,6 +46,9 @@ const (
 	ArrowOpen    ArrowStyle = "open"
 	ArrowDiamond ArrowStyle = "diamond"
 	ArrowBlock   ArrowStyle = "block"
+	ArrowStealth ArrowStyle = "stealth"
+	ArrowCircle  ArrowStyle = "circle"
+	ArrowHollow  ArrowStyle = "hollow"
 )
 
 // ArrowDirection selects forward, reverse, or bidirectional arrowheads.
@@ -57,12 +60,13 @@ const (
 	ArrowBidirectional ArrowDirection = "bidirectional"
 )
 
-// BrushShape selects rectangular or elliptical bounds for marker, mosaic, blur, magnify, and eraser.
+// BrushShape selects rectangular, elliptical/circular, or freehand bounds for marker, mosaic, blur, magnify, and eraser.
 type BrushShape string
 
 const (
-	BrushRect    BrushShape = "rect"
-	BrushEllipse BrushShape = "ellipse"
+	BrushRect     BrushShape = "rect"
+	BrushEllipse  BrushShape = "ellipse"
+	BrushFreehand BrushShape = "freehand"
 )
 
 // PointF is a floating-point coordinate in image space.
@@ -118,8 +122,19 @@ type Annotation struct {
 	RotationDeg    float64        `json:"rotation_deg"`
 }
 
-// PaletteConfig stores 5 pen-size slots, per-tool remembered colors, opacity, and custom swatches.
+// CanRotate reports whether annotations of tool support rotation (all except line-based tools).
+func CanRotate(tool ToolKind) bool {
+	switch tool {
+	case ToolLine, ToolPolyline, ToolArrow, ToolPencil:
+		return false
+	default:
+		return true
+	}
+}
+
+// PaletteConfig stores 1-5 pen-size slots, per-tool remembered colors, opacity, and custom swatches.
 type PaletteConfig struct {
+	PenCount   int                   `json:"pen_count"` // 1 .. 5
 	PenSizes   [5]int                `json:"pen_sizes"`
 	ActiveSlot int                   `json:"active_slot"`
 	OpacityPct int                   `json:"opacity_pct"`
@@ -138,6 +153,7 @@ func DefaultPaletteConfig() PaletteConfig {
 	white := RGBAJSON{R: 248, G: 250, B: 252, A: 255}
 	ink := RGBAJSON{R: 24, G: 24, B: 37, A: 255}
 	return PaletteConfig{
+		PenCount:   5,
 		PenSizes:   [5]int{2, 4, 8, 14, 22},
 		ActiveSlot: 1,
 		OpacityPct: 100,
@@ -155,6 +171,48 @@ func DefaultPaletteConfig() PaletteConfig {
 			ToolMagnify:   sky,
 			ToolText:      white,
 		},
+	}
+}
+
+// Clone returns a deep copy of PaletteConfig.
+func (p PaletteConfig) Clone() PaletteConfig {
+	out := p
+	out.Swatches = append([]RGBAJSON(nil), p.Swatches...)
+	if p.ToolColors != nil {
+		out.ToolColors = make(map[ToolKind]RGBAJSON, len(p.ToolColors))
+		for k, v := range p.ToolColors {
+			out.ToolColors[k] = v
+		}
+	}
+	out.Normalize()
+	return out
+}
+
+// Normalize enforces valid PenCount (1..5), PenSizes, OpacityPct (10..100), and non-empty Swatches.
+func (p *PaletteConfig) Normalize() {
+	def := DefaultPaletteConfig()
+	if p.PenCount < 1 || p.PenCount > 5 {
+		p.PenCount = 5
+	}
+	for i := range p.PenSizes {
+		if p.PenSizes[i] <= 0 {
+			p.PenSizes[i] = def.PenSizes[i]
+		}
+	}
+	if p.ActiveSlot < 0 || p.ActiveSlot >= p.PenCount {
+		p.ActiveSlot = min(1, p.PenCount-1)
+	}
+	if p.OpacityPct < 10 || p.OpacityPct > 100 {
+		p.OpacityPct = 100
+	}
+	if len(p.Swatches) == 0 {
+		p.Swatches = append([]RGBAJSON(nil), def.Swatches...)
+	}
+	if p.ToolColors == nil {
+		p.ToolColors = map[ToolKind]RGBAJSON{}
+		for k, v := range def.ToolColors {
+			p.ToolColors[k] = v
+		}
 	}
 }
 
@@ -191,9 +249,17 @@ func (p *PaletteConfig) SetToolColor(tool ToolKind, c color.NRGBA) {
 	p.ToolColors[tool] = FromNRGBA(c)
 }
 
-// ActivePenSize returns the pixel stroke width of the active pen slot (0..4).
+// EffectivePenCount returns the configured number of pen tips clamped to [1, 5].
+func (p *PaletteConfig) EffectivePenCount() int {
+	if p.PenCount < 1 || p.PenCount > 5 {
+		return 5
+	}
+	return p.PenCount
+}
+
+// ActivePenSize returns the pixel stroke width of the active pen slot (0..PenCount-1).
 func (p *PaletteConfig) ActivePenSize() float64 {
-	slot := clampInt(p.ActiveSlot, 0, 4)
+	slot := clampInt(p.ActiveSlot, 0, p.EffectivePenCount()-1)
 	sz := p.PenSizes[slot]
 	if sz <= 0 {
 		return 4
@@ -216,8 +282,42 @@ func (p *PaletteConfig) MoveSwatch(fromIdx, toIdx int) bool {
 	return true
 }
 
+// AddSwatch appends a custom color swatch (up to 16 swatches) if not already identical.
+func (p *PaletteConfig) AddSwatch(c color.NRGBA) bool {
+	if len(p.Swatches) >= 16 {
+		return false
+	}
+	c.A = 255
+	for _, s := range p.Swatches {
+		if s.R == c.R && s.G == c.G && s.B == c.B {
+			return false
+		}
+	}
+	p.Swatches = append(p.Swatches, FromNRGBA(c))
+	return true
+}
+
+// RemoveSwatch removes the swatch at idx while keeping at least 1 swatch.
+func (p *PaletteConfig) RemoveSwatch(idx int) bool {
+	if len(p.Swatches) <= 1 || idx < 0 || idx >= len(p.Swatches) {
+		return false
+	}
+	p.Swatches = append(p.Swatches[:idx], p.Swatches[idx+1:]...)
+	return true
+}
+
+// AdjustOpacity steps OpacityPct by delta clamped to [10, 100].
+func (p *PaletteConfig) AdjustOpacity(delta int) int {
+	if p.OpacityPct <= 0 {
+		p.OpacityPct = 100
+	}
+	p.OpacityPct = clampInt(p.OpacityPct+delta, 10, 100)
+	return p.OpacityPct
+}
+
 // ExportPaletteJSON serializes the customizable palette for sharing.
 func (p PaletteConfig) ExportPaletteJSON() (string, error) {
+	p.Normalize()
 	b, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return "", err
@@ -234,14 +334,7 @@ func ImportPaletteJSON(raw string) (PaletteConfig, error) {
 	if len(cfg.Swatches) == 0 {
 		return PaletteConfig{}, fmt.Errorf("palette contains no swatches")
 	}
-	if cfg.OpacityPct <= 0 || cfg.OpacityPct > 100 {
-		cfg.OpacityPct = 100
-	}
-	for i := range cfg.PenSizes {
-		if cfg.PenSizes[i] <= 0 {
-			cfg.PenSizes[i] = DefaultPaletteConfig().PenSizes[i]
-		}
-	}
+	cfg.Normalize()
 	return cfg, nil
 }
 
@@ -369,16 +462,53 @@ func (d *Document) MoveBy(id int, dx, dy float64) bool {
 	return false
 }
 
+// Resize updates the bounding box of an existing annotation (scaling polyline points proportionally if present).
+func (d *Document) Resize(id int, x, y, w, h float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			d.pushUndo()
+			a := &d.Annotations[i]
+			oldX0, oldY0, oldX1, oldY1 := AnnotationBounds(*a)
+			oldW, oldH := oldX1-oldX0, oldY1-oldY0
+			if len(a.Points) >= 2 && oldW > 1 && oldH > 1 {
+				for j := range a.Points {
+					tx := (a.Points[j].X - oldX0) / oldW
+					ty := (a.Points[j].Y - oldY0) / oldH
+					a.Points[j].X = x + tx*w
+					a.Points[j].Y = y + ty*h
+				}
+			}
+			a.X, a.Y, a.W, a.H = x, y, w, h
+			return true
+		}
+	}
+	return false
+}
+
 // RotateBy rotates a non-line annotation by deltaDeg degrees.
 func (d *Document) RotateBy(id int, deltaDeg float64) bool {
 	for i := range d.Annotations {
 		if d.Annotations[i].ID == id {
-			switch d.Annotations[i].Tool {
-			case ToolLine, ToolPolyline, ToolArrow, ToolPencil:
+			if !CanRotate(d.Annotations[i].Tool) {
 				return false
 			}
 			d.pushUndo()
 			d.Annotations[i].RotationDeg = math.Mod(d.Annotations[i].RotationDeg+deltaDeg, 360)
+			return true
+		}
+	}
+	return false
+}
+
+// SetRotation sets the absolute rotation angle of a non-line annotation.
+func (d *Document) SetRotation(id int, deg float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			if !CanRotate(d.Annotations[i].Tool) {
+				return false
+			}
+			d.pushUndo()
+			d.Annotations[i].RotationDeg = math.Mod(deg, 360)
 			return true
 		}
 	}
@@ -451,6 +581,39 @@ func (d *Document) Selected() *Annotation {
 	return nil
 }
 
+// AnnotationBounds returns the unrotated axis-aligned bounding box (x0, y0, x1, y1) of a in image space.
+func AnnotationBounds(a Annotation) (float64, float64, float64, float64) {
+	if len(a.Points) >= 2 {
+		minX, minY := a.Points[0].X, a.Points[0].Y
+		maxX, maxY := minX, minY
+		for _, pt := range a.Points[1:] {
+			if pt.X < minX {
+				minX = pt.X
+			}
+			if pt.Y < minY {
+				minY = pt.Y
+			}
+			if pt.X > maxX {
+				maxX = pt.X
+			}
+			if pt.Y > maxY {
+				maxY = pt.Y
+			}
+		}
+		pad := math.Max(4, a.StrokeWidth*0.5)
+		return minX - pad, minY - pad, maxX + pad, maxY + pad
+	}
+	if a.Tool == ToolNumber {
+		r := float64(clampInt(a.FontScale, 1, 6)*6 + 8)
+		return a.X - r, a.Y - r, a.X + r, a.Y + r
+	}
+	if a.Tool == ToolText {
+		tw, th := measureRichText(a.Text, a.FontScale)
+		return a.X, a.Y, a.X + float64(tw), a.Y + float64(th)
+	}
+	return normBox(a.X, a.Y, a.W, a.H)
+}
+
 // HitTest finds the topmost annotation near point (px, py) for free selection and re-editing.
 func (d *Document) HitTest(px, py float64) int {
 	const tol = 8.0
@@ -464,7 +627,7 @@ func (d *Document) HitTest(px, py float64) int {
 }
 
 func hitAnnotation(a Annotation, px, py, tol float64) bool {
-	if len(a.Points) >= 2 && (a.Tool == ToolLine || a.Tool == ToolPolyline || a.Tool == ToolArrow || a.Tool == ToolPencil) {
+	if len(a.Points) >= 2 && (a.Tool == ToolLine || a.Tool == ToolPolyline || a.Tool == ToolArrow || a.Tool == ToolPencil || a.BrushShape == BrushFreehand) {
 		for i := 0; i < len(a.Points)-1; i++ {
 			if distPointToSegment(px, py, a.Points[i].X, a.Points[i].Y, a.Points[i+1].X, a.Points[i+1].Y) <= tol+a.StrokeWidth*0.5 {
 				return true
@@ -476,13 +639,7 @@ func hitAnnotation(a Annotation, px, py, tol float64) bool {
 		r := math.Max(14, float64(a.FontScale)*7+6)
 		return math.Hypot(px-a.X, py-a.Y) <= r+tol
 	}
-	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
-	if a.Tool == ToolText {
-		tw := float64(max(4, len([]rune(a.Text)))*8*max(1, a.FontScale) + 12)
-		th := float64(12*max(1, a.FontScale) + 10)
-		x1 = x0 + tw
-		y1 = y0 + th
-	}
+	x0, y0, x1, y1 := AnnotationBounds(a)
 	if a.RotationDeg != 0 {
 		cx, cy := (x0+x1)*0.5, (y0+y1)*0.5
 		rad := -a.RotationDeg * math.Pi / 180.0

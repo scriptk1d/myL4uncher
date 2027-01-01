@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -11,6 +12,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		if cmd, ok := app.ParseCLICommand(os.Args[1:]); ok && cmd.Action == "help" {
+			fmt.Println(app.CLIUsageText())
+			return
+		}
+	}
 	desktop.PrepareLinuxRuntime(desktop.LinuxDesktopEntryOptions{
 		Slug:        "io.github.scriptk1d.myl4uncher",
 		Name:        "myL4uncher",

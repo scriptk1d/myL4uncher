@@ -2,6 +2,7 @@ package uikit
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"runtime"
 	"strconv"
@@ -24,9 +25,11 @@ import (
 
 // Global reactive theme and zoom controllers shared across all windows.
 var (
-	ThemeModeSignal   = ui.NewSignal("system")           // "system", "light", "dark", "scheme"
-	ThemeSchemeSignal = ui.NewSignal("Catppuccin Mocha") // nothing/theme scheme name
-	SystemDarkSignal  = ui.NewSignal(true)               // tracks OS dark/light preference
+	ThemeModeSignal          = ui.NewSignal("system")           // "system", "light", "dark", "scheme"
+	ThemeSchemeSignal        = ui.NewSignal("Catppuccin Mocha") // nothing/theme scheme name
+	SystemDarkSignal         = ui.NewSignal(true)               // tracks OS dark/light preference
+	FollowSystemAccentSignal = ui.NewSignal(true)               // override theme accent with OS accent color
+	SystemAccentSignal       = ui.NewSignal(color.NRGBA{})      // live OS desktop accent color
 
 	ThemeMgr = nothing.NewThemeManager("Catppuccin Mocha")
 	ZoomCtrl = nothing.NewZoomController(100)
@@ -379,6 +382,8 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 		mode := ThemeModeSignal.Get()
 		scheme := ThemeSchemeSignal.Get()
 		sysDark := SystemDarkSignal.Get()
+		followAccent := FollowSystemAccentSignal.Get()
+		sysAccent := SystemAccentSignal.Get()
 
 		effScheme := ResolveEffectiveScheme(mode, scheme, sysDark)
 		th, pal := theme.DeriveUIThemeByName(effScheme)
@@ -387,6 +392,10 @@ func ApplyRootSurface(c *ui.Context, transparentCanvas bool) {
 		// dialogs, toasts, and markdown code blocks to an exact 0px square edge.
 		th.Radius = -2
 		th.Dark = pal == nil || pal.IsDark()
+
+		if followAccent && sysAccent.A > 0 {
+			th.Accent = s.RGB(sysAccent.R, sysAccent.G, sysAccent.B)
+		}
 
 		hiText := ContrastTextFor(th.Accent)
 		th.AccentText = hiText
