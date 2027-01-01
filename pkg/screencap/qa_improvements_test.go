@@ -14,8 +14,8 @@ func TestParseKWinSupportInfo_Plasma6AndWayland(t *testing.T) {
 	raw := `
 KWin Support Information:
 Window: 0x55a1 (WaylandWindow)
-  caption: "Firefox — Documentation"
-  resourceClass: "firefox"
+  caption: "Browser — Documentation"
+  resourceClass: "org.example.browser"
   pid: 4102
   frameGeometry: QRectF(100.0, 80.0 1200.0x800.0)
   minimized: false
@@ -31,8 +31,8 @@ Window: 0x55a2 (XdgToplevelWindow)
   minimized: false
 
 Window: 0x55a3 (WaylandWindow)
-  caption: "Konsole"
-  resourceClass: "org.kde.konsole"
+  caption: "Terminal"
+  resourceClass: "org.example.terminal"
   pid: 4200
   pos: QPoint(240, 160)
   size: QSize(900, 600)
