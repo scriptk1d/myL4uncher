@@ -64,6 +64,8 @@ flowchart TD
         B7["fileshare: Multi-NIC LAN HTTP File Share"]
         B8["navigator: Async File Browser & Web Search Bangs"]
         B9["nettopo: Auto-Fit Local NIC/Route/ARP/Socket Topology (Clean Abort)"]
+        B10["screenshot: Pro Capture, 15-Tool Vector Annotations & Floating Pin Windows"]
+        B11["screenrec: Pure-Go GIF & Cross-Platform MP4/WebM Screen Recorder"]
     end
 
     subgraph Engines["Headless Domain Engines (pkg/*)"]
@@ -72,6 +74,7 @@ flowchart TD
         P3["pkg/httpfileshare"]
         P4["pkg/nettopo"]
         P5["pkg/sysfallback & pkg/updater"]
+        P6["pkg/screencap & pkg/screenrec"]
     end
 
     OS --> Core
@@ -95,6 +98,8 @@ flowchart TD
 | **`fileshare`** | `fileshare.http` | `pkg/httpfileshare`, `pkg/sysfallback` | Multi-NIC HTTP server with responsive browser UI, drag-and-drop uploads, streaming `.zip`, `Range`/`PUT` CLI commands, PIN HMAC auth, blur-gated bind validation, and symlink-safe confinement. |
 | **`navigator`** | `navigator.files`, `navigator.open` | `nothing/explorer`, `mygo.Shell` | Non-blocking async directory reader, path tab-jump, filter summary bar, macOS Quick Look, guarded Trash moves, and customizable Web Search Bangs. |
 | **`nettopo`** | `nettopo.local` | `pkg/nettopo` | Unprivileged Linux `/proc`+netlink, macOS/BSD `ifconfig`/`netstat`/`lsof`, and Windows `netstat`/`route`/`arp` collector with `PointerCancel`/`Escape` rollback graph & keyboard-accessible detail tables. |
+| **`screenshot`** | `screenshot.studio`, `screenshot.pin_clipboard`, `screenshot.colorcard` | `pkg/screencap`, `internal/app/pin_window.go` | Cross-OS capture (Win32 GDI, macOS `screencapture`, Linux Wayland/X11), 15-tool software-rasterized vector annotations, OCR/QR helpers, history replay, and native frameless always-on-top Pin windows with groups, Solo, click-through, and color cards. |
+| **`screenrec`** | `screenrec.studio` | `pkg/screenrec` | Zero-dependency Pure-Go animated GIF recorder (`image/gif` + Floyd-Steinberg) plus cross-platform MP4/WebM encoder auto-detection (`wl-screenrec`, `wf-recorder`, `ffmpeg`, `screencapture -v`), pause/resume/cancel state machine, and persistent history. |
 
 ---
 
@@ -106,3 +111,4 @@ All user state is stored under `mygo.App.Path(mygo.PathUserData)` via crash-safe
 - `frecency.json`: Exponential time-decayed launch counters flushed off the UI thread.
 - `clipboard/index.json` + `clipboard/blobs/<sha256>.png`: Bounded ring buffer (50–500 entries) skipping password-manager concealed payloads.
 - `notes/`: Human-readable `.md` files and authenticated `.md.enc` (`PBKDF2-HMAC-SHA256` + random salt/nonce `AES-256-GCM`) encrypted notes organized in nested folders.
+- `screenshots/history.json` & `screenrec/history.json`: Persistent capture replay and recording history stores.

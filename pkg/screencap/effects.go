@@ -1,0 +1,600 @@
+package screencap
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
+	"image/png"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// AlphaBackgroundMode controls how transparent pixels are displayed behind pinned or previewed images.
+type AlphaBackgroundMode string
+
+const (
+	AlphaBgCheckerboard AlphaBackgroundMode = "checkerboard"
+	AlphaBgTransparent  AlphaBackgroundMode = "transparent"
+	AlphaBgWhite        AlphaBackgroundMode = "white"
+	AlphaBgBlack        AlphaBackgroundMode = "black"
+)
+
+// ExportStyle configures optional drop shadow, border, and rounded-corner framing when saving or copying.
+type ExportStyle struct {
+	CornerRadius int
+	BorderWidth  int
+	BorderColor  color.NRGBA
+	ShadowRadius int
+	ShadowOffset image.Point
+	ShadowColor  color.NRGBA
+	Padding      int
+	Background   color.NRGBA // Alpha 0 keeps transparent outer canvas
+}
+
+// DefaultShadowExportStyle returns a clean desktop presentation frame with soft drop shadow.
+func DefaultShadowExportStyle() ExportStyle {
+	return ExportStyle{
+		CornerRadius: 10,
+		BorderWidth:  1,
+		BorderColor:  color.NRGBA{R: 255, G: 255, B: 255, A: 64},
+		ShadowRadius: 18,
+		ShadowOffset: image.Pt(0, 8),
+		ShadowColor:  color.NRGBA{R: 0, G: 0, B: 0, A: 115},
+		Padding:      28,
+		Background:   color.NRGBA{R: 0, G: 0, B: 0, A: 0},
+	}
+}
+
+// ColorSample holds the sampled pixel color in multiple developer-friendly representations.
+type ColorSample struct {
+	X, Y  int
+	RGBA  color.NRGBA
+	Hex   string
+	RGB   string
+	HSL   string
+	Valid bool
+}
+
+// ToNRGBA converts any image.Image into a freshly allocated 0-origin *image.NRGBA.
+func ToNRGBA(src image.Image) *image.NRGBA {
+	if src == nil {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	}
+	b := src.Bounds()
+	dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	return dst
+}
+
+// CloneNRGBA returns an independent deep copy of src.
+func CloneNRGBA(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	dst := image.NewNRGBA(src.Bounds())
+	copy(dst.Pix, src.Pix)
+	return dst
+}
+
+// Crop extracts r intersected with src bounds and resets origin to (0,0).
+func Crop(src *image.NRGBA, r image.Rectangle) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	clamped := r.Canon().Intersect(src.Bounds())
+	if clamped.Empty() {
+		return CloneNRGBA(src)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, clamped.Dx(), clamped.Dy()))
+	draw.Draw(dst, dst.Bounds(), src, clamped.Min, draw.Src)
+	return dst
+}
+
+// ApplyRoundedCorners masks the four corners of src with smooth anti-aliased alpha transitions.
+func ApplyRoundedCorners(src *image.NRGBA, radius int) *image.NRGBA {
+	if src == nil || radius <= 0 {
+		return CloneNRGBA(src)
+	}
+	dst := CloneNRGBA(src)
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	maxR := min(w, h) / 2
+	if radius > maxR {
+		radius = maxR
+	}
+	if radius <= 0 {
+		return dst
+	}
+	rf := float64(radius)
+
+	maskCorner := func(px, py int, cx, cy float64) {
+		dx := float64(px) + 0.5 - cx
+		dy := float64(py) + 0.5 - cy
+		dist := math.Hypot(dx, dy)
+		if dist <= rf-0.5 {
+			return
+		}
+		off := dst.PixOffset(b.Min.X+px, b.Min.Y+py)
+		if dist >= rf+0.5 {
+			dst.Pix[off+3] = 0
+			return
+		}
+		cov := clamp01(rf + 0.5 - dist)
+		dst.Pix[off+3] = uint8(math.Round(float64(dst.Pix[off+3]) * cov))
+	}
+
+	for y := 0; y < radius; y++ {
+		for x := 0; x < radius; x++ {
+			maskCorner(x, y, rf, rf)
+			maskCorner(w-1-x, y, float64(w)-rf, rf)
+			maskCorner(x, h-1-y, rf, float64(h)-rf)
+			maskCorner(w-1-x, h-1-y, float64(w)-rf, float64(h)-rf)
+		}
+	}
+	return dst
+}
+
+// ApplyBorderAndShadow frames src with optional rounded corners, border, padding, and soft drop shadow.
+func ApplyBorderAndShadow(src *image.NRGBA, style ExportStyle) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	base := src
+	if style.CornerRadius > 0 {
+		base = ApplyRoundedCorners(base, style.CornerRadius)
+	}
+	pad := style.Padding
+	if pad < 0 {
+		pad = 0
+	}
+	bw := style.BorderWidth
+	if bw < 0 {
+		bw = 0
+	}
+	if style.ShadowRadius > 0 && pad < style.ShadowRadius+absInt(style.ShadowOffset.Y) {
+		pad = style.ShadowRadius + absInt(style.ShadowOffset.Y) + 4
+	}
+	w, h := base.Bounds().Dx(), base.Bounds().Dy()
+	outW := w + 2*(pad+bw)
+	outH := h + 2*(pad+bw)
+	out := image.NewNRGBA(image.Rect(0, 0, outW, outH))
+
+	if style.Background.A > 0 {
+		fillSolid(out, style.Background)
+	}
+
+	if style.ShadowRadius > 0 && style.ShadowColor.A > 0 {
+		shadowMask := image.NewNRGBA(image.Rect(0, 0, outW, outH))
+		sx0 := pad + style.ShadowOffset.X
+		sy0 := pad + style.ShadowOffset.Y
+		for y := 0; y < h+2*bw; y++ {
+			for x := 0; x < w+2*bw; x++ {
+				tx, ty := sx0+x, sy0+y
+				if tx >= 0 && tx < outW && ty >= 0 && ty < outH {
+					shadowMask.SetNRGBA(tx, ty, style.ShadowColor)
+				}
+			}
+		}
+		blurred := boxBlurNRGBA(shadowMask, max(1, style.ShadowRadius/2))
+		blurred = boxBlurNRGBA(blurred, max(1, style.ShadowRadius/2))
+		draw.Draw(out, out.Bounds(), blurred, image.Point{}, draw.Over)
+	}
+
+	if bw > 0 && style.BorderColor.A > 0 {
+		borderImg := image.NewNRGBA(image.Rect(0, 0, w+2*bw, h+2*bw))
+		fillSolid(borderImg, style.BorderColor)
+		if style.CornerRadius > 0 {
+			borderImg = ApplyRoundedCorners(borderImg, style.CornerRadius+bw)
+		}
+		draw.Draw(out, image.Rect(pad, pad, pad+w+2*bw, pad+h+2*bw), borderImg, image.Point{}, draw.Over)
+	}
+
+	draw.Draw(out, image.Rect(pad+bw, pad+bw, pad+bw+w, pad+bw+h), base, base.Bounds().Min, draw.Over)
+	return out
+}
+
+// ToGrayscale returns a luminance-converted grayscale copy of src preserving alpha.
+func ToGrayscale(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	dst := CloneNRGBA(src)
+	for i := 0; i < len(dst.Pix); i += 4 {
+		y := uint8(math.Round(0.299*float64(dst.Pix[i]) + 0.587*float64(dst.Pix[i+1]) + 0.114*float64(dst.Pix[i+2])))
+		dst.Pix[i] = y
+		dst.Pix[i+1] = y
+		dst.Pix[i+2] = y
+	}
+	return dst
+}
+
+// InvertColors returns a color-inverted copy of src preserving alpha.
+func InvertColors(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	dst := CloneNRGBA(src)
+	for i := 0; i < len(dst.Pix); i += 4 {
+		dst.Pix[i] = 255 - dst.Pix[i]
+		dst.Pix[i+1] = 255 - dst.Pix[i+1]
+		dst.Pix[i+2] = 255 - dst.Pix[i+2]
+	}
+	return dst
+}
+
+// Rotate90CW rotates src 90 degrees clockwise.
+func Rotate90CW(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.SetNRGBA(h-1-y, x, src.NRGBAAt(src.Bounds().Min.X+x, src.Bounds().Min.Y+y))
+		}
+	}
+	return dst
+}
+
+// Rotate90CCW rotates src 90 degrees counter-clockwise.
+func Rotate90CCW(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.SetNRGBA(y, w-1-x, src.NRGBAAt(src.Bounds().Min.X+x, src.Bounds().Min.Y+y))
+		}
+	}
+	return dst
+}
+
+// FlipHorizontal mirrors src left-to-right.
+func FlipHorizontal(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.SetNRGBA(w-1-x, y, src.NRGBAAt(src.Bounds().Min.X+x, src.Bounds().Min.Y+y))
+		}
+	}
+	return dst
+}
+
+// FlipVertical mirrors src top-to-bottom.
+func FlipVertical(src *image.NRGBA) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.SetNRGBA(x, h-1-y, src.NRGBAAt(src.Bounds().Min.X+x, src.Bounds().Min.Y+y))
+		}
+	}
+	return dst
+}
+
+// ResizeBilinear resizes src to target dimensions using bilinear interpolation.
+func ResizeBilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
+	if src == nil || dstW <= 0 || dstH <= 0 {
+		return CloneNRGBA(src)
+	}
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	if sw == dstW && sh == dstH {
+		return CloneNRGBA(src)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xRatio := float64(sw) / float64(dstW)
+	yRatio := float64(sh) / float64(dstH)
+
+	for y := 0; y < dstH; y++ {
+		sy := (float64(y)+0.5)*yRatio - 0.5
+		y0 := int(math.Floor(sy))
+		y1 := y0 + 1
+		fy := sy - float64(y0)
+		y0 = clampInt(y0, 0, sh-1)
+		y1 = clampInt(y1, 0, sh-1)
+		for x := 0; x < dstW; x++ {
+			sx := (float64(x)+0.5)*xRatio - 0.5
+			x0 := int(math.Floor(sx))
+			x1 := x0 + 1
+			fx := sx - float64(x0)
+			x0 = clampInt(x0, 0, sw-1)
+			x1 = clampInt(x1, 0, sw-1)
+
+			c00 := src.NRGBAAt(src.Bounds().Min.X+x0, src.Bounds().Min.Y+y0)
+			c10 := src.NRGBAAt(src.Bounds().Min.X+x1, src.Bounds().Min.Y+y0)
+			c01 := src.NRGBAAt(src.Bounds().Min.X+x0, src.Bounds().Min.Y+y1)
+			c11 := src.NRGBAAt(src.Bounds().Min.X+x1, src.Bounds().Min.Y+y1)
+
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: bilerpU8(c00.R, c10.R, c01.R, c11.R, fx, fy),
+				G: bilerpU8(c00.G, c10.G, c01.G, c11.G, fx, fy),
+				B: bilerpU8(c00.B, c10.B, c01.B, c11.B, fx, fy),
+				A: bilerpU8(c00.A, c10.A, c01.A, c11.A, fx, fy),
+			})
+		}
+	}
+	return dst
+}
+
+// CompositeAlphaBackground renders src over a selected background mode for alpha preview/pinning.
+func CompositeAlphaBackground(src *image.NRGBA, mode AlphaBackgroundMode) *image.NRGBA {
+	if src == nil || mode == AlphaBgTransparent {
+		return CloneNRGBA(src)
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	bg := image.NewNRGBA(image.Rect(0, 0, w, h))
+	switch mode {
+	case AlphaBgWhite:
+		fillSolid(bg, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	case AlphaBgBlack:
+		fillSolid(bg, color.NRGBA{R: 18, G: 18, B: 22, A: 255})
+	default: // checkerboard
+		c1 := color.NRGBA{R: 214, G: 218, B: 224, A: 255}
+		c2 := color.NRGBA{R: 176, G: 182, B: 192, A: 255}
+		const cell = 10
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				if ((x/cell)+(y/cell))%2 == 0 {
+					bg.SetNRGBA(x, y, c1)
+				} else {
+					bg.SetNRGBA(x, y, c2)
+				}
+			}
+		}
+	}
+	draw.Draw(bg, bg.Bounds(), src, src.Bounds().Min, draw.Over)
+	return bg
+}
+
+// SamplePixel samples a pixel at (x,y) and returns HEX, RGB, and HSL formatted color info.
+func SamplePixel(src *image.NRGBA, x, y int) ColorSample {
+	if src == nil || !image.Pt(x, y).In(src.Bounds()) {
+		return ColorSample{}
+	}
+	c := src.NRGBAAt(x, y)
+	h, s, l := rgbToHSL(c.R, c.G, c.B)
+	return ColorSample{
+		X:     x,
+		Y:     y,
+		RGBA:  c,
+		Hex:   fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B),
+		RGB:   fmt.Sprintf("rgb(%d, %d, %d)", c.R, c.G, c.B),
+		HSL:   fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, s, l),
+		Valid: true,
+	}
+}
+
+// RenderColorCard creates a crisp swatch card bitmap for editable color pinning.
+func RenderColorCard(c color.NRGBA, w, h int) *image.NRGBA {
+	if w < 120 {
+		w = 240
+	}
+	if h < 80 {
+		h = 150
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	swatchH := (h * 64) / 100
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if y < swatchH {
+				img.SetNRGBA(x, y, color.NRGBA{R: c.R, G: c.G, B: c.B, A: 255})
+			} else {
+				img.SetNRGBA(x, y, color.NRGBA{R: 28, G: 30, B: 38, A: 255})
+			}
+		}
+	}
+	// Draw thin industrial 1px frame.
+	border := color.NRGBA{R: 92, G: 98, B: 118, A: 255}
+	for x := 0; x < w; x++ {
+		img.SetNRGBA(x, 0, border)
+		img.SetNRGBA(x, h-1, border)
+	}
+	for y := 0; y < h; y++ {
+		img.SetNRGBA(0, y, border)
+		img.SetNRGBA(w-1, y, border)
+	}
+	hexStr := fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+	rgbStr := fmt.Sprintf("RGB(%d,%d,%d)", c.R, c.G, c.B)
+	drawBitmapText(img, 12, swatchH+12, hexStr, 2, color.NRGBA{R: 245, G: 247, B: 250, A: 255}, color.NRGBA{}, 0)
+	drawBitmapText(img, 12, swatchH+32, rgbStr, 1, color.NRGBA{R: 180, G: 186, B: 204, A: 255}, color.NRGBA{}, 0)
+	return img
+}
+
+// RenderTextCard renders plain clipboard text onto a clean dark/light card image for pinning.
+func RenderTextCard(text string, dark bool) *image.NRGBA {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\n"), "\n")
+	if len(lines) == 0 || (len(lines) == 1 && lines[0] == "") {
+		lines = []string{"(empty)"}
+	}
+	if len(lines) > 28 {
+		lines = append(lines[:27], "...")
+	}
+	maxCols := 16
+	for _, ln := range lines {
+		if len([]rune(ln)) > maxCols {
+			maxCols = len([]rune(ln))
+		}
+	}
+	if maxCols > 72 {
+		maxCols = 72
+	}
+	w := maxCols*8 + 32
+	h := len(lines)*16 + 28
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	bg := color.NRGBA{R: 24, G: 26, B: 34, A: 255}
+	fg := color.NRGBA{R: 236, G: 240, B: 248, A: 255}
+	border := color.NRGBA{R: 84, G: 92, B: 112, A: 255}
+	if !dark {
+		bg = color.NRGBA{R: 250, G: 251, B: 253, A: 255}
+		fg = color.NRGBA{R: 28, G: 32, B: 42, A: 255}
+		border = color.NRGBA{R: 188, G: 194, B: 208, A: 255}
+	}
+	fillSolid(img, bg)
+	for x := 0; x < w; x++ {
+		img.SetNRGBA(x, 0, border)
+		img.SetNRGBA(x, h-1, border)
+	}
+	for y := 0; y < h; y++ {
+		img.SetNRGBA(0, y, border)
+		img.SetNRGBA(w-1, y, border)
+	}
+	for i, ln := range lines {
+		if len(ln) > 72 {
+			ln = ln[:72]
+		}
+		drawBitmapText(img, 16, 14+i*16, ln, 1, fg, color.NRGBA{}, 0)
+	}
+	return img
+}
+
+// EncodePNG encodes img into PNG bytes.
+func EncodePNG(img image.Image) ([]byte, error) {
+	if img == nil {
+		return nil, fmt.Errorf("nil image")
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// SaveImage writes img to dir using nameTemplate (supporting {date}, {time}, {w}, {h}) and format ("png" or "jpg").
+func SaveImage(img image.Image, dir, nameTemplate, format string) (string, error) {
+	if img == nil {
+		return "", fmt.Errorf("nil image")
+	}
+	if strings.TrimSpace(dir) == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, "Pictures", "myL4uncher")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	now := time.Now()
+	if strings.TrimSpace(nameTemplate) == "" {
+		nameTemplate = "Capture_{date}_{time}"
+	}
+	b := img.Bounds()
+	name := nameTemplate
+	name = strings.ReplaceAll(name, "{date}", now.Format("20060102"))
+	name = strings.ReplaceAll(name, "{time}", now.Format("150405"))
+	name = strings.ReplaceAll(name, "{w}", fmt.Sprintf("%d", b.Dx()))
+	name = strings.ReplaceAll(name, "{h}", fmt.Sprintf("%d", b.Dy()))
+	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), "."))
+	if ext != "jpg" && ext != "jpeg" {
+		ext = "png"
+	}
+	outPath := filepath.Join(dir, name+"."+ext)
+	for i := 1; i < 1000; i++ {
+		if _, err := os.Stat(outPath); os.IsNotExist(err) {
+			break
+		}
+		outPath = filepath.Join(dir, fmt.Sprintf("%s_%d.%s", name, i, ext))
+	}
+	f, err := os.Create(outPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if ext == "jpg" || ext == "jpeg" {
+		if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 92}); err != nil {
+			return "", err
+		}
+	} else {
+		if err := png.Encode(f, img); err != nil {
+			return "", err
+		}
+	}
+	return outPath, nil
+}
+
+func fillSolid(img *image.NRGBA, c color.NRGBA) {
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i+0] = c.R
+		img.Pix[i+1] = c.G
+		img.Pix[i+2] = c.B
+		img.Pix[i+3] = c.A
+	}
+}
+
+func bilerpU8(c00, c10, c01, c11 uint8, fx, fy float64) uint8 {
+	top := float64(c00)*(1-fx) + float64(c10)*fx
+	bot := float64(c01)*(1-fx) + float64(c11)*fx
+	v := top*(1-fy) + bot*fy
+	return uint8(clampInt(int(math.Round(v)), 0, 255))
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func rgbToHSL(r8, g8, b8 uint8) (int, int, int) {
+	r := float64(r8) / 255.0
+	g := float64(g8) / 255.0
+	b := float64(b8) / 255.0
+	mx := math.Max(r, math.Max(g, b))
+	mn := math.Min(r, math.Min(g, b))
+	l := (mx + mn) / 2.0
+	var h, s float64
+	if mx != mn {
+		d := mx - mn
+		if l > 0.5 {
+			s = d / (2.0 - mx - mn)
+		} else {
+			s = d / (mx + mn)
+		}
+		switch mx {
+		case r:
+			h = (g - b) / d
+			if g < b {
+				h += 6
+			}
+		case g:
+			h = (b-r)/d + 2
+		case b:
+			h = (r-g)/d + 4
+		}
+		h *= 60
+	}
+	return int(math.Round(h)), int(math.Round(s * 100)), int(math.Round(l * 100))
+}

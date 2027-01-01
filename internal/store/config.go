@@ -63,6 +63,9 @@ type Config struct {
 	KeePassLastDBPath      string              `json:"keepass_last_db_path"`
 	KeePassLastKeyFile     string              `json:"keepass_last_key_file"`
 	UpdateChannel          string              `json:"update_channel"` // "stable" | "prerelease"
+	ScreenshotSaveDir      string              `json:"screenshot_save_dir"`
+	ScreenshotExtCmd       string              `json:"screenshot_ext_cmd"`
+	ScreenRecSaveDir       string              `json:"screenrec_save_dir"`
 }
 
 // DefaultWebBangs returns the built-in default web search bangs.
@@ -82,7 +85,7 @@ func DefaultWebBangs() []WebBang {
 // DefaultConfig returns sensible out-of-the-box defaults across platforms.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion:          4,
+		ConfigVersion:          5,
 		Language:               "zh-CN",
 		ThemeMode:              "system",
 		ThemeScheme:            "Catppuccin Mocha",
@@ -112,7 +115,10 @@ func DefaultConfig() Config {
 			"nettopo.local":      true,
 			"notes.scratchpad":   true,
 			"color.convert":      true,
-			"navigator.web_open": true,
+			"navigator.web_open":       true,
+			"screenshot.studio":        true,
+			"screenshot.pin_clipboard": true,
+			"screenrec.studio":         true,
 		},
 		ExtraAppDirs:        nil,
 		ExcludedAppPatterns: nil,
@@ -153,7 +159,7 @@ func NewConfigStore(filePath string) *ConfigStore {
 			loaded := DefaultConfig()
 			loaded.ConfigVersion = 0
 			if json.Unmarshal(data, &loaded) == nil {
-				migrated := loaded.ConfigVersion < 4
+				migrated := loaded.ConfigVersion < 5
 				normalizeConfig(&loaded)
 				cs.cfg = loaded
 				if migrated {
@@ -193,6 +199,16 @@ func normalizeConfig(c *Config) {
 			}
 		}
 		c.ConfigVersion = 4
+	}
+	if c.ConfigVersion < 5 {
+		if c.PinnedSuperPanel != nil {
+			for _, k := range []string{"screenshot.studio", "screenshot.pin_clipboard", "screenrec.studio"} {
+				if _, exists := c.PinnedSuperPanel[k]; !exists {
+					c.PinnedSuperPanel[k] = true
+				}
+			}
+		}
+		c.ConfigVersion = 5
 	}
 	if c.Language != "en-US" && c.Language != "zh-CN" {
 		c.Language = "zh-CN"

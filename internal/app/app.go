@@ -26,6 +26,8 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/builtin/keepass"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/navigator"
 	"github.com/scriptk1d/myL4uncher/internal/builtin/nettopo"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/screenrec"
+	"github.com/scriptk1d/myL4uncher/internal/builtin/screenshot"
 	"github.com/scriptk1d/myL4uncher/internal/core"
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/search"
@@ -162,6 +164,12 @@ func New() *Application {
 	registry.Register(keepass.NewProvider(cfgStore))
 	registry.Register(fileshare.NewProvider())
 	registry.Register(nettopo.NewProvider())
+	shotProv := screenshot.NewProvider(cfgStore, dataDir)
+	shotProv.SetPinWindowHost(newPinWindowHost(shotProv.PinManager()))
+	registry.Register(shotProv)
+	recProv := screenrec.NewProvider(cfgStore, dataDir)
+	recProv.SetOverlayHost(newRecOverlayHost(recProv.LiveAnnotations()))
+	registry.Register(recProv)
 
 	applyThemeMode(cfg.ThemeMode)
 	return a
@@ -1012,11 +1020,11 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 	a.hkMu.Unlock()
 
 	zh := i18n.PeekZH()
-	labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelSet, labelLogin :=
-		"Toggle myL4uncher", "Open Super Panel", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Settings…", "Start at Login"
+	labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelShot, labelRec, labelSet, labelLogin :=
+		"Toggle myL4uncher", "Open Super Panel", "Clipboard History", "Markdown Notes", "Crypto & Encoding Workbench", "KeePass Vault", "HTTP File Share", "Local Network Topology", "Screenshot & Pin Studio", "Screen Recorder", "Settings…", "Start at Login"
 	if zh {
-		labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelSet, labelLogin =
-			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "设置中心…", "开机自动启动"
+		labelToggle, labelSuper, labelClip, labelPad, labelCrypto, labelKP, labelShare, labelTopo, labelShot, labelRec, labelSet, labelLogin =
+			"呼出 / 隐藏搜索框", "打开超级面板", "剪贴板历史", "树形便签与加密笔记", "密码学与编码工作台", "KeePass 密码库", "HTTP 文件共享", "本地网络信息拓扑图", "截图与贴图工作台", "屏幕录制工作台", "设置中心…", "开机自动启动"
 	}
 
 	return desktop.NewMenu([]*desktop.MenuItem{
@@ -1029,6 +1037,8 @@ func (a *Application) buildTrayMenu() *desktop.Menu {
 		{Label: labelKP, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("keepass.vault", core.Payload{}) }},
 		{Label: labelShare, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("fileshare.http", core.Payload{}) }},
 		{Label: labelTopo, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("nettopo.local", core.Payload{}) }},
+		{Label: labelShot, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenshot.studio", core.Payload{}) }},
+		{Label: labelRec, Click: func(*desktop.MenuItem, *desktop.Window) { a.ShowMainWithFeature("screenrec.studio", core.Payload{}) }},
 		desktop.Separator(),
 		{Label: labelSet, Accelerator: "CmdOrCtrl+,", Click: func(*desktop.MenuItem, *desktop.Window) { a.OpenSettings() }},
 		{

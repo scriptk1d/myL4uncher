@@ -1,0 +1,519 @@
+package screencap
+
+import (
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"math"
+)
+
+// ToolKind identifies an annotation or selection tool.
+type ToolKind string
+
+const (
+	ToolSelect    ToolKind = "select"
+	ToolRect      ToolKind = "rect"
+	ToolRoundRect ToolKind = "round_rect"
+	ToolEllipse   ToolKind = "ellipse"
+	ToolLine      ToolKind = "line"
+	ToolPolyline  ToolKind = "polyline"
+	ToolArrow     ToolKind = "arrow"
+	ToolPencil    ToolKind = "pencil"
+	ToolMarker    ToolKind = "marker"
+	ToolMosaic    ToolKind = "mosaic"
+	ToolBlur      ToolKind = "blur"
+	ToolNumber    ToolKind = "number"
+	ToolMagnify   ToolKind = "magnify"
+	ToolText      ToolKind = "text"
+	ToolEraser    ToolKind = "eraser"
+)
+
+// StrokePattern controls solid, dashed, or dotted strokes.
+type StrokePattern string
+
+const (
+	PatternSolid  StrokePattern = "solid"
+	PatternDashed StrokePattern = "dashed"
+	PatternDotted StrokePattern = "dotted"
+)
+
+// ArrowStyle selects the arrowhead geometry.
+type ArrowStyle string
+
+const (
+	ArrowClassic ArrowStyle = "classic"
+	ArrowOpen    ArrowStyle = "open"
+	ArrowDiamond ArrowStyle = "diamond"
+	ArrowBlock   ArrowStyle = "block"
+)
+
+// ArrowDirection selects forward, reverse, or bidirectional arrowheads.
+type ArrowDirection string
+
+const (
+	ArrowForward       ArrowDirection = "forward"
+	ArrowReverse       ArrowDirection = "reverse"
+	ArrowBidirectional ArrowDirection = "bidirectional"
+)
+
+// BrushShape selects rectangular or elliptical bounds for marker, mosaic, blur, magnify, and eraser.
+type BrushShape string
+
+const (
+	BrushRect    BrushShape = "rect"
+	BrushEllipse BrushShape = "ellipse"
+)
+
+// PointF is a floating-point coordinate in image space.
+type PointF struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+// RGBAJSON is a JSON-serializable color value.
+type RGBAJSON struct {
+	R uint8 `json:"r"`
+	G uint8 `json:"g"`
+	B uint8 `json:"b"`
+	A uint8 `json:"a"`
+}
+
+// ToNRGBA converts RGBAJSON to color.NRGBA.
+func (c RGBAJSON) ToNRGBA() color.NRGBA {
+	return color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+}
+
+// FromNRGBA wraps color.NRGBA for JSON serialization.
+func FromNRGBA(c color.NRGBA) RGBAJSON {
+	return RGBAJSON{R: c.R, G: c.G, B: c.B, A: c.A}
+}
+
+// Annotation represents one editable, rotatable vector or effect overlay item.
+type Annotation struct {
+	ID             int            `json:"id"`
+	Tool           ToolKind       `json:"tool"`
+	X              float64        `json:"x"`
+	Y              float64        `json:"y"`
+	W              float64        `json:"w"`
+	H              float64        `json:"h"`
+	Points         []PointF       `json:"points,omitempty"`
+	Color          RGBAJSON       `json:"color"`
+	FillColor      RGBAJSON       `json:"fill_color"`
+	OutlineColor   RGBAJSON       `json:"outline_color"`
+	StrokeWidth    float64        `json:"stroke_width"`
+	OutlineWidth   float64        `json:"outline_width"`
+	CornerRadius   float64        `json:"corner_radius"`
+	Pattern        StrokePattern  `json:"pattern"`
+	ArrowStyle     ArrowStyle     `json:"arrow_style"`
+	ArrowDirection ArrowDirection `json:"arrow_direction"`
+	BrushShape     BrushShape     `json:"brush_shape"`
+	Filled         bool           `json:"filled"`
+	Text           string         `json:"text,omitempty"`
+	FontScale      int            `json:"font_scale"`
+	StepNumber     int            `json:"step_number"`
+	MosaicSize     int            `json:"mosaic_size"`
+	BlurRadius     int            `json:"blur_radius"`
+	MagnifyZoom    float64        `json:"magnify_zoom"`
+	RotationDeg    float64        `json:"rotation_deg"`
+}
+
+// PaletteConfig stores 5 pen-size slots, per-tool remembered colors, opacity, and custom swatches.
+type PaletteConfig struct {
+	PenSizes   [5]int                `json:"pen_sizes"`
+	ActiveSlot int                   `json:"active_slot"`
+	OpacityPct int                   `json:"opacity_pct"`
+	Swatches   []RGBAJSON            `json:"swatches"`
+	ToolColors map[ToolKind]RGBAJSON `json:"tool_colors"`
+}
+
+// DefaultPaletteConfig returns a balanced high-contrast palette with 5 pen size presets.
+func DefaultPaletteConfig() PaletteConfig {
+	red := RGBAJSON{R: 239, G: 68, B: 68, A: 255}
+	amber := RGBAJSON{R: 245, G: 158, B: 11, A: 255}
+	emerald := RGBAJSON{R: 16, G: 185, B: 129, A: 255}
+	sky := RGBAJSON{R: 56, G: 189, B: 248, A: 255}
+	violet := RGBAJSON{R: 168, G: 85, B: 247, A: 255}
+	pink := RGBAJSON{R: 236, G: 72, B: 153, A: 255}
+	white := RGBAJSON{R: 248, G: 250, B: 252, A: 255}
+	ink := RGBAJSON{R: 24, G: 24, B: 37, A: 255}
+	return PaletteConfig{
+		PenSizes:   [5]int{2, 4, 8, 14, 22},
+		ActiveSlot: 1,
+		OpacityPct: 100,
+		Swatches:   []RGBAJSON{red, amber, emerald, sky, violet, pink, white, ink},
+		ToolColors: map[ToolKind]RGBAJSON{
+			ToolRect:      red,
+			ToolRoundRect: sky,
+			ToolEllipse:   violet,
+			ToolLine:      amber,
+			ToolPolyline:  amber,
+			ToolArrow:     red,
+			ToolPencil:    emerald,
+			ToolMarker:    {R: 250, G: 204, B: 21, A: 140},
+			ToolNumber:    red,
+			ToolMagnify:   sky,
+			ToolText:      white,
+		},
+	}
+}
+
+// ColorForTool returns the remembered color for tool with the current OpacityPct applied.
+func (p *PaletteConfig) ColorForTool(tool ToolKind) color.NRGBA {
+	base := RGBAJSON{R: 239, G: 68, B: 68, A: 255}
+	if p.ToolColors != nil {
+		if c, ok := p.ToolColors[tool]; ok {
+			base = c
+		}
+	} else if len(p.Swatches) > 0 {
+		base = p.Swatches[0]
+	}
+	op := p.OpacityPct
+	if op <= 0 {
+		op = 100
+	}
+	if op > 100 {
+		op = 100
+	}
+	if tool == ToolMarker {
+		base.A = uint8(clampInt((op*150)/100, 20, 210))
+	} else {
+		base.A = uint8(clampInt((op*255)/100, 10, 255))
+	}
+	return base.ToNRGBA()
+}
+
+// SetToolColor remembers a color specifically for tool.
+func (p *PaletteConfig) SetToolColor(tool ToolKind, c color.NRGBA) {
+	if p.ToolColors == nil {
+		p.ToolColors = map[ToolKind]RGBAJSON{}
+	}
+	p.ToolColors[tool] = FromNRGBA(c)
+}
+
+// ActivePenSize returns the pixel stroke width of the active pen slot (0..4).
+func (p *PaletteConfig) ActivePenSize() float64 {
+	slot := clampInt(p.ActiveSlot, 0, 4)
+	sz := p.PenSizes[slot]
+	if sz <= 0 {
+		return 4
+	}
+	return float64(sz)
+}
+
+// MoveSwatch reorders a swatch from index fromIdx to toIdx.
+func (p *PaletteConfig) MoveSwatch(fromIdx, toIdx int) bool {
+	if fromIdx < 0 || fromIdx >= len(p.Swatches) || toIdx < 0 || toIdx >= len(p.Swatches) || fromIdx == toIdx {
+		return false
+	}
+	item := p.Swatches[fromIdx]
+	rest := append(append([]RGBAJSON{}, p.Swatches[:fromIdx]...), p.Swatches[fromIdx+1:]...)
+	out := make([]RGBAJSON, 0, len(p.Swatches))
+	out = append(out, rest[:toIdx]...)
+	out = append(out, item)
+	out = append(out, rest[toIdx:]...)
+	p.Swatches = out
+	return true
+}
+
+// ExportPaletteJSON serializes the customizable palette for sharing.
+func (p PaletteConfig) ExportPaletteJSON() (string, error) {
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ImportPaletteJSON restores a shared palette configuration.
+func ImportPaletteJSON(raw string) (PaletteConfig, error) {
+	var cfg PaletteConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return PaletteConfig{}, err
+	}
+	if len(cfg.Swatches) == 0 {
+		return PaletteConfig{}, fmt.Errorf("palette contains no swatches")
+	}
+	if cfg.OpacityPct <= 0 || cfg.OpacityPct > 100 {
+		cfg.OpacityPct = 100
+	}
+	for i := range cfg.PenSizes {
+		if cfg.PenSizes[i] <= 0 {
+			cfg.PenSizes[i] = DefaultPaletteConfig().PenSizes[i]
+		}
+	}
+	return cfg, nil
+}
+
+// Document holds a captured base image, its non-destructive annotation list, selection, and undo/redo stacks.
+type Document struct {
+	Base        *image.NRGBA
+	Annotations []Annotation
+	SelectedID  int
+	NextID      int
+	NextStepNum int
+
+	undoStack [][]Annotation
+	redoStack [][]Annotation
+}
+
+// NewDocument creates an annotation document backed by base.
+func NewDocument(base *image.NRGBA) *Document {
+	if base == nil {
+		base = NewWhiteboard(960, 540, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	}
+	return &Document{
+		Base:        CloneNRGBA(base),
+		NextID:      1,
+		NextStepNum: 1,
+	}
+}
+
+// RefreshBaseImage swaps the underlying screenshot while preserving all existing annotations intact.
+func (d *Document) RefreshBaseImage(newBase *image.NRGBA) {
+	if newBase == nil {
+		return
+	}
+	d.Base = CloneNRGBA(newBase)
+}
+
+func cloneAnnotations(src []Annotation) []Annotation {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]Annotation, len(src))
+	for i, a := range src {
+		out[i] = a
+		if len(a.Points) > 0 {
+			out[i].Points = append([]PointF(nil), a.Points...)
+		}
+	}
+	return out
+}
+
+func (d *Document) pushUndo() {
+	d.undoStack = append(d.undoStack, cloneAnnotations(d.Annotations))
+	if len(d.undoStack) > 100 {
+		d.undoStack = d.undoStack[len(d.undoStack)-100:]
+	}
+	d.redoStack = nil
+}
+
+// Add appends a new annotation, assigns an ID (and step number for ToolNumber), and records undo history.
+func (d *Document) Add(a Annotation) Annotation {
+	d.pushUndo()
+	a.ID = d.NextID
+	d.NextID++
+	if a.Tool == ToolNumber && a.StepNumber <= 0 {
+		a.StepNumber = d.NextStepNum
+		d.NextStepNum++
+	}
+	if a.StrokeWidth <= 0 {
+		a.StrokeWidth = 3
+	}
+	if a.MosaicSize <= 0 {
+		a.MosaicSize = 10
+	}
+	if a.BlurRadius <= 0 {
+		a.BlurRadius = 6
+	}
+	if a.MagnifyZoom <= 1 {
+		a.MagnifyZoom = 2.0
+	}
+	if a.FontScale <= 0 {
+		a.FontScale = 2
+	}
+	if a.Pattern == "" {
+		a.Pattern = PatternSolid
+	}
+	if a.ArrowStyle == "" {
+		a.ArrowStyle = ArrowClassic
+	}
+	if a.ArrowDirection == "" {
+		a.ArrowDirection = ArrowForward
+	}
+	if a.BrushShape == "" {
+		a.BrushShape = BrushRect
+	}
+	d.Annotations = append(d.Annotations, a)
+	d.SelectedID = a.ID
+	return a
+}
+
+// Update replaces an existing annotation by ID for re-editing, moving, resizing, or rotating.
+func (d *Document) Update(updated Annotation) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == updated.ID {
+			d.pushUndo()
+			d.Annotations[i] = updated
+			return true
+		}
+	}
+	return false
+}
+
+// MoveBy shifts the selected annotation by (dx, dy) in image space.
+func (d *Document) MoveBy(id int, dx, dy float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			d.pushUndo()
+			d.Annotations[i].X += dx
+			d.Annotations[i].Y += dy
+			for j := range d.Annotations[i].Points {
+				d.Annotations[i].Points[j].X += dx
+				d.Annotations[i].Points[j].Y += dy
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// RotateBy rotates a non-line annotation by deltaDeg degrees.
+func (d *Document) RotateBy(id int, deltaDeg float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			switch d.Annotations[i].Tool {
+			case ToolLine, ToolPolyline, ToolArrow, ToolPencil:
+				return false
+			}
+			d.pushUndo()
+			d.Annotations[i].RotationDeg = math.Mod(d.Annotations[i].RotationDeg+deltaDeg, 360)
+			return true
+		}
+	}
+	return false
+}
+
+// Delete removes an annotation by ID.
+func (d *Document) Delete(id int) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			d.pushUndo()
+			d.Annotations = append(d.Annotations[:i], d.Annotations[i+1:]...)
+			if d.SelectedID == id {
+				d.SelectedID = 0
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Clear removes all annotations with full Undo support.
+func (d *Document) Clear() {
+	if len(d.Annotations) == 0 {
+		return
+	}
+	d.pushUndo()
+	d.Annotations = nil
+	d.SelectedID = 0
+	d.NextStepNum = 1
+}
+
+// CanUndo reports whether an undo snapshot exists.
+func (d *Document) CanUndo() bool { return len(d.undoStack) > 0 }
+
+// CanRedo reports whether a redo snapshot exists.
+func (d *Document) CanRedo() bool { return len(d.redoStack) > 0 }
+
+// Undo reverts the last annotation mutation.
+func (d *Document) Undo() bool {
+	if len(d.undoStack) == 0 {
+		return false
+	}
+	d.redoStack = append(d.redoStack, cloneAnnotations(d.Annotations))
+	d.Annotations = d.undoStack[len(d.undoStack)-1]
+	d.undoStack = d.undoStack[:len(d.undoStack)-1]
+	d.SelectedID = 0
+	return true
+}
+
+// Redo re-applies the last undone annotation mutation.
+func (d *Document) Redo() bool {
+	if len(d.redoStack) == 0 {
+		return false
+	}
+	d.undoStack = append(d.undoStack, cloneAnnotations(d.Annotations))
+	d.Annotations = d.redoStack[len(d.redoStack)-1]
+	d.redoStack = d.redoStack[:len(d.redoStack)-1]
+	d.SelectedID = 0
+	return true
+}
+
+// Selected returns a pointer to the currently selected annotation, or nil.
+func (d *Document) Selected() *Annotation {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == d.SelectedID {
+			return &d.Annotations[i]
+		}
+	}
+	return nil
+}
+
+// HitTest finds the topmost annotation near point (px, py) for free selection and re-editing.
+func (d *Document) HitTest(px, py float64) int {
+	const tol = 8.0
+	for i := len(d.Annotations) - 1; i >= 0; i-- {
+		a := d.Annotations[i]
+		if hitAnnotation(a, px, py, tol) {
+			return a.ID
+		}
+	}
+	return 0
+}
+
+func hitAnnotation(a Annotation, px, py, tol float64) bool {
+	if len(a.Points) >= 2 && (a.Tool == ToolLine || a.Tool == ToolPolyline || a.Tool == ToolArrow || a.Tool == ToolPencil) {
+		for i := 0; i < len(a.Points)-1; i++ {
+			if distPointToSegment(px, py, a.Points[i].X, a.Points[i].Y, a.Points[i+1].X, a.Points[i+1].Y) <= tol+a.StrokeWidth*0.5 {
+				return true
+			}
+		}
+		return false
+	}
+	if a.Tool == ToolNumber {
+		r := math.Max(14, float64(a.FontScale)*7+6)
+		return math.Hypot(px-a.X, py-a.Y) <= r+tol
+	}
+	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
+	if a.Tool == ToolText {
+		tw := float64(max(4, len([]rune(a.Text)))*8*max(1, a.FontScale) + 12)
+		th := float64(12*max(1, a.FontScale) + 10)
+		x1 = x0 + tw
+		y1 = y0 + th
+	}
+	if a.RotationDeg != 0 {
+		cx, cy := (x0+x1)*0.5, (y0+y1)*0.5
+		rad := -a.RotationDeg * math.Pi / 180.0
+		cos, sin := math.Cos(rad), math.Sin(rad)
+		dx, dy := px-cx, py-cy
+		px = cx + dx*cos - dy*sin
+		py = cy + dx*sin + dy*cos
+	}
+	return px >= x0-tol && px <= x1+tol && py >= y0-tol && py <= y1+tol
+}
+
+func normBox(x, y, w, h float64) (float64, float64, float64, float64) {
+	x0, x1 := x, x+w
+	if x0 > x1 {
+		x0, x1 = x1, x0
+	}
+	y0, y1 := y, y+h
+	if y0 > y1 {
+		y0, y1 = y1, y0
+	}
+	return x0, y0, x1, y1
+}
+
+func distPointToSegment(px, py, x1, y1, x2, y2 float64) float64 {
+	dx, dy := x2-x1, y2-y1
+	lenSq := dx*dx + dy*dy
+	if lenSq < 1e-6 {
+		return math.Hypot(px-x1, py-y1)
+	}
+	t := clamp01(((px-x1)*dx + (py-y1)*dy) / lenSq)
+	projX := x1 + t*dx
+	projY := y1 + t*dy
+	return math.Hypot(px-projX, py-projY)
+}

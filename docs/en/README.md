@@ -10,7 +10,7 @@ Welcome to the **myL4uncher** User Manual. Everything here focuses strictly on h
 | :--- | :--- | :--- |
 | **Product Overview** | How the main search bar, floating tool windows, cursor Super Panel, and Settings fit together | [Product Overview](./overview.md) |
 | **Getting Started** | Installing on Windows, macOS, or Linux, moving the search bar, and trying your first five tasks | [Getting Started](./getting-started.md) |
-| **Feature Manual** | Step-by-step usage for every built-in tool and preference page | See the 5 chapters below |
+| **Feature Manual** | Step-by-step usage for every built-in tool and preference page | See the 6 chapters below |
 | **Privacy & Permissions** | How password vaults, locked notes, copied passwords, shared folders, and update prompts are handled | [Privacy & Permissions](./security-and-permissions.md) |
 | **Troubleshooting & FAQ** | Fixing global shortcuts on Linux Wayland, keyfile tips, where your data lives, and common questions | [Troubleshooting](./troubleshooting.md) · [FAQ](./faq.md) |
 | **Shortcuts & CLI Reference** | Complete keyboard shortcut table and command-line launch flags | [Shortcuts & CLI Reference](./reference.md) |
@@ -23,3 +23,4 @@ Welcome to the **myL4uncher** User Manual. Everything here focuses strictly on h
 3. [Encoding, JSON/Diff Studio & KeePass Password Vault](./manual/crypto-and-keepass.md)
 4. [Color & Image Tools, Markdown Notes & Cloud Sync](./manual/notes-and-sharing.md)
 5. [LAN File Sharing & Local Network Viewer](./manual/network-topology.md)
+6. [Screenshot, Pin & Screen Recorder Studio](./manual/screenshot-and-screenrec.md)

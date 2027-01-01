@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.6.0" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.6.0</url>
+      <description>
+        <p>Added Built-in Screenshot and Pin Studio with 15 annotation tools, floating always-on-top pin windows, OCR/QR extraction, and history replay; added Screen Recorder Studio with built-in GIF recording, MP4/WebM encoder detection, and live recording annotations; hardened cross-platform capture and clipboard integration across Linux Wayland, Linux X11, macOS, and Windows.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-31">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.5.0</url>
       <description>
