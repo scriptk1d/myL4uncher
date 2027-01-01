@@ -153,8 +153,15 @@ sys.exit(1)
 }
 
 // SendToExternalApp dispatches a saved screenshot file path to a user-configured command template.
-// Placeholders "{file}" or "%s" are replaced with imgPath; if neither is present, imgPath is appended.
+// Placeholders "{file}" or "%s" are replaced with imgPath; "{dir}" and "{name}" are also expanded.
+// Always invokes the process directly with an argv slice (never shell concatenation).
 func SendToExternalApp(ctx context.Context, imgPath, cmdTemplate string) error {
+	return SendToExternalAppWithOptions(ctx, imgPath, cmdTemplate, false, false)
+}
+
+// SendToExternalAppWithOptions dispatches imgPath to cmdTemplate, optionally waiting for completion
+// and removing the temporary file once the external process exits.
+func SendToExternalAppWithOptions(ctx context.Context, imgPath, cmdTemplate string, wait, cleanupTemp bool) error {
 	if strings.TrimSpace(imgPath) == "" {
 		return errors.New("image path is empty")
 	}
@@ -162,20 +169,33 @@ func SendToExternalApp(ctx context.Context, imgPath, cmdTemplate string) error {
 	if len(parts) == 0 {
 		return errors.New("external command template is empty")
 	}
+	dir := filepath.Dir(imgPath)
+	name := filepath.Base(imgPath)
 	replaced := false
 	for i := range parts {
-		if strings.Contains(parts[i], "{file}") {
-			parts[i] = strings.ReplaceAll(parts[i], "{file}", imgPath)
-			replaced = true
-		} else if strings.Contains(parts[i], "%s") {
-			parts[i] = strings.ReplaceAll(parts[i], "%s", imgPath)
-			replaced = true
+		orig := parts[i]
+		p := strings.ReplaceAll(orig, "{file}", imgPath)
+		p = strings.ReplaceAll(p, "%s", imgPath)
+		p = strings.ReplaceAll(p, "{dir}", dir)
+		p = strings.ReplaceAll(p, "{name}", name)
+		if p != orig {
+			parts[i] = p
+			if strings.Contains(orig, "{file}") || strings.Contains(orig, "%s") {
+				replaced = true
+			}
 		}
 	}
 	if !replaced {
 		parts = append(parts, imgPath)
 	}
 	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
+	if wait {
+		err := cmd.Run()
+		if cleanupTemp {
+			_ = os.Remove(imgPath)
+		}
+		return err
+	}
 	return cmd.Start()
 }
 

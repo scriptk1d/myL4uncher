@@ -161,10 +161,25 @@ func (h *pinWindowHost) dismissPin(id string) {
 	}
 }
 
+func (h *pinWindowHost) closePinToHistory(id string) {
+	cur := h.pm.Get(id)
+	if cur != nil && cur.Selected && len(h.pm.SelectedItems()) > 1 {
+		for _, sel := range h.pm.SelectedItems() {
+			h.ClosePin(sel.ID)
+			h.pm.ClosePin(sel.ID)
+		}
+		return
+	}
+	h.ClosePin(id)
+	if h.pm != nil {
+		h.pm.ClosePin(id)
+	}
+}
+
 func (h *pinWindowHost) destroyPin(id string) {
 	h.ClosePin(id)
 	if h.pm != nil {
-		h.pm.Remove(id)
+		h.pm.DestroyPin(id)
 	}
 }
 
@@ -173,7 +188,8 @@ func (h *pinWindowHost) copyPinImage(id string) {
 	if it == nil {
 		return
 	}
-	img := it.EffectiveImage()
+	// Preserve alpha transparency by default; AlphaBgMode is display-only unless opted in (P14).
+	img := it.ExportImage(false)
 	if pngBytes, err := screencap.EncodePNG(img); err == nil {
 		_ = screencap.WriteImageToClipboard(img, pngBytes, desktop.Clipboard.WriteImage)
 	}
@@ -185,7 +201,7 @@ func (h *pinWindowHost) copyPinAsFile(id string) {
 		return
 	}
 	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-	if outPath, err := screencap.SaveImage(it.EffectiveImage(), tmpDir, "Pin_{date}_{time}_{w}x{h}", "png"); err == nil {
+	if outPath, err := screencap.SaveImage(it.ExportImage(false), tmpDir, "Pin_{date}_{time}_{w}x{h}", "png"); err == nil {
 		if err := screencap.WriteFileToClipboard(outPath, desktop.Clipboard.WriteFiles); err != nil && h.copyText != nil {
 			h.copyText(outPath)
 		}
@@ -201,7 +217,7 @@ func (h *pinWindowHost) savePinImage(id string) {
 	if h.saveDir != nil {
 		dir = h.saveDir()
 	}
-	_, _ = screencap.SaveImage(it.EffectiveImage(), dir, "Pin_{date}_{time}_{w}x{h}", "png")
+	_, _ = screencap.SaveImage(it.ExportImage(false), dir, "Pin_{date}_{time}_{w}x{h}", "png")
 }
 
 func (h *pinWindowHost) savePinImageAs(id string) {
@@ -209,7 +225,7 @@ func (h *pinWindowHost) savePinImageAs(id string) {
 	if it == nil {
 		return
 	}
-	img := it.EffectiveImage()
+	img := it.ExportImage(false)
 	defaultDir := ""
 	if h.saveDir != nil {
 		defaultDir = h.saveDir()
@@ -239,7 +255,7 @@ func (h *pinWindowHost) sharePinImage(id string) {
 		return
 	}
 	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-	if outPath, err := screencap.SaveImage(it.EffectiveImage(), tmpDir, "PinShare_{date}_{time}", "png"); err == nil {
+	if outPath, err := screencap.SaveImage(it.ExportImage(false), tmpDir, "PinShare_{date}_{time}", "png"); err == nil {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -262,7 +278,7 @@ func (h *pinWindowHost) sendPinExternal(id string) {
 		return
 	}
 	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-	if outPath, err := screencap.SaveImage(it.EffectiveImage(), tmpDir, "PinExt_{date}_{time}", "png"); err == nil {
+	if outPath, err := screencap.SaveImage(it.ExportImage(false), tmpDir, "PinExt_{date}_{time}", "png"); err == nil {
 		go func() {
 			_ = screencap.SendToExternalApp(context.Background(), outPath, tpl)
 		}()
@@ -295,18 +311,14 @@ func (h *pinWindowHost) toggleThumbnail(id string, freeSize bool) {
 			defH = sc.DefaultThumbH
 		}
 	}
-	h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
-		if p.ThumbnailMode && p.ThumbnailFree == freeSize {
-			p.ThumbnailMode = false
-			return
-		}
-		p.ThumbnailMode = true
-		p.ThumbnailFree = freeSize
-		if p.ThumbnailW <= 0 || !freeSize {
-			p.ThumbnailW = defW
-			p.ThumbnailH = defH
-		}
-	})
+	if freeSize {
+		h.pm.ToggleFreeThumbnail(id, defW, defH)
+	} else {
+		h.pm.ToggleFixedThumbnail(id, max(defW, defH))
+	}
+	if updated := h.pm.Get(id); updated != nil {
+		h.OpenOrSyncPin(updated)
+	}
 }
 
 func (h *pinWindowHost) handleFileOrURLDrop(paths []string) {
@@ -317,6 +329,14 @@ func (h *pinWindowHost) handleFileOrURLDrop(paths []string) {
 	defer cancel()
 	var nonImageFiles []string
 	for _, p := range paths {
+		if strings.EqualFold(filepath.Ext(p), ".gif") {
+			if raw, rErr := os.ReadFile(p); rErr == nil {
+				if it, gErr := h.pm.AddGIFPin(filepath.Base(p), raw); gErr == nil && it != nil {
+					h.OpenOrSyncPin(it)
+					continue
+				}
+			}
+		}
 		if img, err := screencap.LoadImageFromFile(ctx, p); err == nil && img != nil {
 			it := h.pm.AddImagePin(filepath.Base(p), img)
 			h.OpenOrSyncPin(it)
@@ -372,17 +392,19 @@ func (h *pinWindowHost) openColorEditor(id string, fp *floatingPin) {
 	if cur == nil || cur.Kind != screencap.PinColorCard {
 		return
 	}
-	fp.colorHexSig.Set(fmt.Sprintf("#%02X%02X%02X", cur.ColorCard.R, cur.ColorCard.G, cur.ColorCard.B))
+	fp.colorHexSig.Set(cur.FormattedColor())
 	fp.colorEditing = true
 	fp.sizeEditing = false
 	fp.revSig.Set(fp.revSig.Peek() + 1)
 }
 
 func (h *pinWindowHost) applyColorEditor(id string, fp *floatingPin) {
-	c := parseHexColorSimple(fp.colorHexSig.Peek())
+	raw := strings.TrimSpace(fp.colorHexSig.Peek())
 	fp.colorEditing = false
 	h.mutatePin(id, func(p *screencap.PinItem) {
-		p.ColorCard = c
+		if !p.SetColorText(raw) {
+			p.ColorCard = parseHexColorSimple(raw)
+		}
 	})
 }
 
@@ -403,28 +425,23 @@ func (h *pinWindowHost) commitPinCrop(id string, fp *floatingPin) {
 		fp.revSig.Set(fp.revSig.Peek() + 1)
 		return
 	}
-	baseBounds := cur.SourceImage.Bounds()
-	if !cur.CropRect.Empty() {
-		baseBounds = cur.CropRect
-	}
-	sx := float64(baseBounds.Dx()) / float64(fp.lastCanvasBox.W)
-	sy := float64(baseBounds.Dy()) / float64(fp.lastCanvasBox.H)
-	nextCrop := image.Rect(
-		baseBounds.Min.X+int(math.Round(float64(x0)*sx)),
-		baseBounds.Min.Y+int(math.Round(float64(y0)*sy)),
-		baseBounds.Min.X+int(math.Round(float64(x1)*sx)),
-		baseBounds.Min.Y+int(math.Round(float64(y1)*sy)),
-	).Intersect(cur.SourceImage.Bounds())
+	winW := max(1, int(math.Round(float64(fp.lastCanvasBox.W))))
+	winH := max(1, int(math.Round(float64(fp.lastCanvasBox.H))))
+	p0, ok0 := cur.WindowToSourcePoint(clampInt(int(math.Round(float64(x0))), 0, winW-1), clampInt(int(math.Round(float64(y0))), 0, winH-1), winW, winH)
+	p1, ok1 := cur.WindowToSourcePoint(clampInt(int(math.Round(float64(x1))), 0, winW-1), clampInt(int(math.Round(float64(y1))), 0, winH-1), winW, winH)
 	fp.cropMode = false
 	fp.cropDragging = false
-	if nextCrop.Dx() >= 16 && nextCrop.Dy() >= 16 {
-		h.mutatePin(id, func(p *screencap.PinItem) {
-			p.CropRect = nextCrop
-			if p.LogicalW > 0 && p.LogicalH > 0 {
-				p.LogicalW = max(48, int(math.Round(float64(x1-x0))))
-				p.LogicalH = max(36, int(math.Round(float64(y1-y0))))
-			}
-		})
+	if ok0 && ok1 {
+		nextCrop := image.Rect(p0.X, p0.Y, p1.X+1, p1.Y+1).Canon().Intersect(cur.SourceImage.Bounds())
+		if nextCrop.Dx() >= 16 && nextCrop.Dy() >= 16 {
+			h.mutatePin(id, func(p *screencap.PinItem) {
+				p.CropRect = nextCrop
+				if p.LogicalW > 0 && p.LogicalH > 0 {
+					p.LogicalW = max(48, int(math.Round(float64(x1-x0))))
+					p.LogicalH = max(36, int(math.Round(float64(y1-y0))))
+				}
+			})
+		}
 	}
 	fp.revSig.Set(fp.revSig.Peek() + 1)
 }
@@ -595,6 +612,48 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 				case ui.KeyE:
 					h.openColorEditor(id, fp)
 					return true
+				case ui.Key0:
+					h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
+						p.ZoomPct = 100
+						p.Opacity = 1.0
+					})
+					return true
+				case ui.KeySpace:
+					if cur := h.pm.Get(id); cur != nil && cur.Kind == screencap.PinGIF {
+						h.pm.ToggleAnimPause(id)
+						h.OpenOrSyncPin(h.pm.Get(id))
+						return true
+					}
+				case ui.KeyComma:
+					if cur := h.pm.Get(id); cur != nil && cur.Kind == screencap.PinGIF {
+						h.pm.StepFrame(id, -1)
+						h.OpenOrSyncPin(h.pm.Get(id))
+						return true
+					}
+				case ui.KeyPeriod:
+					if cur := h.pm.Get(id); cur != nil && cur.Kind == screencap.PinGIF {
+						h.pm.StepFrame(id, 1)
+						h.OpenOrSyncPin(h.pm.Get(id))
+						return true
+					}
+				case ui.KeyBracketLeft:
+					if cur := h.pm.Get(id); cur != nil && cur.Kind == screencap.PinGIF {
+						sp := cur.AnimSpeed
+						if sp <= 0 {
+							sp = 1.0
+						}
+						h.pm.SetAnimSpeed(id, sp*0.5)
+						return true
+					}
+				case ui.KeyBracketRight:
+					if cur := h.pm.Get(id); cur != nil && cur.Kind == screencap.PinGIF {
+						sp := cur.AnimSpeed
+						if sp <= 0 {
+							sp = 1.0
+						}
+						h.pm.SetAnimSpeed(id, sp*2.0)
+						return true
+					}
 				case ui.KeyMinus:
 					if modPrimary {
 						h.mutatePinOrSelected(id, func(p *screencap.PinItem) { p.Opacity -= 0.10 })
@@ -634,6 +693,8 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 					h.mutatePinOrSelected(id, func(p *screencap.PinItem) {
 						p.ThumbnailW = clampInt(p.ThumbnailW+step, 48, 800)
 						p.ThumbnailH = clampInt(p.ThumbnailH+(step*10)/16, 36, 600)
+						p.FreeThumbW = p.ThumbnailW
+						p.FreeThumbH = p.ThumbnailH
 					})
 					return true
 				}
@@ -656,9 +717,9 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 				m.Separator()
 				if cur != nil && cur.Kind == screencap.PinColorCard {
 					m.Item(i18n.T("编辑颜色卡片 (E)", "Edit Color Card (E)")).OnClick(func() { h.openColorEditor(id, fp) })
-					m.Item(i18n.T("复制 HEX 色值", "Copy HEX")).OnClick(func() {
+					m.Item(i18n.T("复制色值", "Copy Color Value")).OnClick(func() {
 						if h.copyText != nil {
-							h.copyText(fmt.Sprintf("#%02X%02X%02X", cur.ColorCard.R, cur.ColorCard.G, cur.ColorCard.B))
+							h.copyText(cur.FormattedColor())
 						}
 					})
 					m.Separator()
@@ -742,7 +803,8 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 				}
 				m.Separator()
 				m.Item(i18n.T("隐藏贴图 (Esc / 双击)", "Hide Pin (Esc / Double-Click)")).OnClick(func() { h.dismissPin(id) })
-				m.Item(i18n.T("销毁贴图", "Destroy Pin")).OnClick(func() { h.destroyPin(id) })
+				m.Item(i18n.T("关闭贴图（可恢复）", "Close Pin (Recoverable)")).OnClick(func() { h.closePinToHistory(id) })
+				m.Item(i18n.T("永久销毁贴图", "Destroy Pin Permanently")).OnClick(func() { h.destroyPin(id) })
 			}).
 			Style(s.Dynamic(func() s.Attr {
 				_ = fp.revSig.Get()

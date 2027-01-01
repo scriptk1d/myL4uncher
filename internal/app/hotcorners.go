@@ -45,6 +45,70 @@ func detectScreenCorner(pt desktop.Point, b desktop.Rectangle, thresholdPx int) 
 	}
 }
 
+// detectOuterScreenCorner classifies pt against the containing display b while ensuring
+// interior seams shared with an adjacent display are never mistaken for outer screen corners (O01).
+func detectOuterScreenCorner(pt desktop.Point, displays []desktop.Display, thresholdPx int) screenCorner {
+	if len(displays) == 0 {
+		return cornerNone
+	}
+	if thresholdPx < 2 {
+		thresholdPx = 6
+	}
+	var host desktop.Display
+	found := false
+	for _, d := range displays {
+		b := d.Bounds
+		if b.Width <= 0 || b.Height <= 0 {
+			continue
+		}
+		if pt.X >= b.X && pt.X <= b.X+b.Width && pt.Y >= b.Y && pt.Y <= b.Y+b.Height {
+			host = d
+			found = true
+			break
+		}
+	}
+	if !found {
+		return cornerNone
+	}
+	c := detectScreenCorner(pt, host.Bounds, thresholdPx)
+	if c == cornerNone {
+		return cornerNone
+	}
+	// Verify neither edge forming this corner borders another display.
+	hasNeighborAt := func(px, py int) bool {
+		for _, d := range displays {
+			b := d.Bounds
+			if b == host.Bounds || b.Width <= 0 || b.Height <= 0 {
+				continue
+			}
+			if px >= b.X && px < b.X+b.Width && py >= b.Y && py < b.Y+b.Height {
+				return true
+			}
+		}
+		return false
+	}
+	b := host.Bounds
+	switch c {
+	case cornerTopLeft:
+		if hasNeighborAt(b.X-2, pt.Y) || hasNeighborAt(pt.X, b.Y-2) || hasNeighborAt(b.X-2, b.Y-2) {
+			return cornerNone
+		}
+	case cornerTopRight:
+		if hasNeighborAt(b.X+b.Width+2, pt.Y) || hasNeighborAt(pt.X, b.Y-2) || hasNeighborAt(b.X+b.Width+2, b.Y-2) {
+			return cornerNone
+		}
+	case cornerBottomLeft:
+		if hasNeighborAt(b.X-2, pt.Y) || hasNeighborAt(pt.X, b.Y+b.Height+2) || hasNeighborAt(b.X-2, b.Y+b.Height+2) {
+			return cornerNone
+		}
+	case cornerBottomRight:
+		if hasNeighborAt(b.X+b.Width+2, pt.Y) || hasNeighborAt(pt.X, b.Y+b.Height+2) || hasNeighborAt(b.X+b.Width+2, b.Y+b.Height+2) {
+			return cornerNone
+		}
+	}
+	return c
+}
+
 func actionForCorner(cfg store.HotCornersConfig, c screenCorner) string {
 	switch c {
 	case cornerTopLeft:
@@ -128,8 +192,14 @@ func (m *hotCornerMonitor) poll(now time.Time) {
 		return
 	}
 	pt := desktop.Screen.CursorScreenPoint()
-	disp := desktop.Screen.DisplayNearestPoint(pt)
-	corner := detectScreenCorner(pt, disp.Bounds, 6)
+	displays := desktop.Screen.Displays()
+	var corner screenCorner
+	if len(displays) > 0 {
+		corner = detectOuterScreenCorner(pt, displays, 6)
+	} else {
+		disp := desktop.Screen.DisplayNearestPoint(pt)
+		corner = detectScreenCorner(pt, disp.Bounds, 6)
+	}
 	m.step(now, corner, hc)
 }
 

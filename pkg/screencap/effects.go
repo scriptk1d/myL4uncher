@@ -170,20 +170,41 @@ func ApplyBorderAndShadow(src *image.NRGBA, style ExportStyle) *image.NRGBA {
 	}
 
 	if style.ShadowRadius > 0 && style.ShadowColor.A > 0 {
+		shadowShape := image.NewNRGBA(image.Rect(0, 0, w+2*bw, h+2*bw))
+		fillSolid(shadowShape, style.ShadowColor)
+		if style.CornerRadius > 0 {
+			shadowShape = ApplyRoundedCorners(shadowShape, style.CornerRadius+bw)
+		}
 		shadowMask := image.NewNRGBA(image.Rect(0, 0, outW, outH))
 		sx0 := pad + style.ShadowOffset.X
 		sy0 := pad + style.ShadowOffset.Y
-		for y := 0; y < h+2*bw; y++ {
-			for x := 0; x < w+2*bw; x++ {
-				tx, ty := sx0+x, sy0+y
-				if tx >= 0 && tx < outW && ty >= 0 && ty < outH {
-					shadowMask.SetNRGBA(tx, ty, style.ShadowColor)
+		draw.Draw(shadowMask, image.Rect(sx0, sy0, sx0+w+2*bw, sy0+h+2*bw), shadowShape, image.Point{}, draw.Src)
+		blurred := boxBlurNRGBA(shadowMask, max(1, style.ShadowRadius/2))
+		blurred = boxBlurNRGBA(blurred, max(1, style.ShadowRadius/2))
+		// Punch out interior behind base so transparent whiteboards keep clean RGBA interior while preserving outer shadow.
+		draw.Draw(out, out.Bounds(), blurred, image.Point{}, draw.Over)
+		if style.Background.A == 0 {
+			innerMask := image.NewNRGBA(image.Rect(0, 0, w, h))
+			fillSolid(innerMask, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+			if style.CornerRadius > 0 {
+				innerMask = ApplyRoundedCorners(innerMask, style.CornerRadius)
+			}
+			for y := 0; y < h; y++ {
+				for x := 0; x < w; x++ {
+					ma := innerMask.NRGBAAt(x, y).A
+					if ma == 0 {
+						continue
+					}
+					off := out.PixOffset(pad+bw+x, pad+bw+y)
+					if ma == 255 {
+						out.Pix[off+0], out.Pix[off+1], out.Pix[off+2], out.Pix[off+3] = 0, 0, 0, 0
+					} else {
+						keep := 1.0 - float64(ma)/255.0
+						out.Pix[off+3] = uint8(math.Round(float64(out.Pix[off+3]) * keep))
+					}
 				}
 			}
 		}
-		blurred := boxBlurNRGBA(shadowMask, max(1, style.ShadowRadius/2))
-		blurred = boxBlurNRGBA(blurred, max(1, style.ShadowRadius/2))
-		draw.Draw(out, out.Bounds(), blurred, image.Point{}, draw.Over)
 	}
 
 	if bw > 0 && style.BorderColor.A > 0 {
@@ -191,6 +212,27 @@ func ApplyBorderAndShadow(src *image.NRGBA, style ExportStyle) *image.NRGBA {
 		fillSolid(borderImg, style.BorderColor)
 		if style.CornerRadius > 0 {
 			borderImg = ApplyRoundedCorners(borderImg, style.CornerRadius+bw)
+		}
+		// Hollow out the interior so BorderColor never contaminates transparent content (C23 + C24).
+		innerMask := image.NewNRGBA(image.Rect(0, 0, w, h))
+		fillSolid(innerMask, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+		if style.CornerRadius > 0 {
+			innerMask = ApplyRoundedCorners(innerMask, style.CornerRadius)
+		}
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				ma := innerMask.NRGBAAt(x, y).A
+				if ma == 0 {
+					continue
+				}
+				off := borderImg.PixOffset(bw+x, bw+y)
+				if ma == 255 {
+					borderImg.Pix[off+0], borderImg.Pix[off+1], borderImg.Pix[off+2], borderImg.Pix[off+3] = 0, 0, 0, 0
+				} else {
+					keep := 1.0 - float64(ma)/255.0
+					borderImg.Pix[off+3] = uint8(math.Round(float64(borderImg.Pix[off+3]) * keep))
+				}
+			}
 		}
 		draw.Draw(out, image.Rect(pad, pad, pad+w+2*bw, pad+h+2*bw), borderImg, image.Point{}, draw.Over)
 	}
@@ -475,7 +517,8 @@ func EncodePNG(img image.Image) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// SaveImage writes img to dir using nameTemplate (supporting {date}, {time}, {w}, {h}) and format ("png" or "jpg").
+// SaveImage writes img atomically to dir using nameTemplate (supporting {date}, {time}, {w}, {h})
+// and format ("png" or "jpg"). Transparent images saved as JPEG are composited over white.
 func SaveImage(img image.Image, dir, nameTemplate, format string) (string, error) {
 	if img == nil {
 		return "", fmt.Errorf("nil image")
@@ -508,21 +551,156 @@ func SaveImage(img image.Image, dir, nameTemplate, format string) (string, error
 		}
 		outPath = filepath.Join(dir, fmt.Sprintf("%s_%d.%s", name, i, ext))
 	}
-	f, err := os.Create(outPath)
+
+	tmp, err := os.CreateTemp(dir, ".myl4uncher-save-*.tmp")
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
 	if ext == "jpg" || ext == "jpeg" {
-		if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 92}); err != nil {
+		// Opaque formats cannot store alpha; flatten transparent areas onto white cleanly (C16/C23).
+		flat := CompositeAlphaBackground(ToNRGBA(img), AlphaBgWhite)
+		if err := jpeg.Encode(tmp, flat, &jpeg.Options{Quality: 92}); err != nil {
+			cleanupTmp()
 			return "", err
 		}
 	} else {
-		if err := png.Encode(f, img); err != nil {
+		if err := png.Encode(tmp, img); err != nil {
+			cleanupTmp()
 			return "", err
 		}
 	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
 	return outPath, nil
+}
+
+// FormatColor formats c into "hex", "hexa", "rgb", "rgba", or "hsl" string representations (P18).
+func FormatColor(c color.NRGBA, format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "hexa":
+		return fmt.Sprintf("#%02X%02X%02X%02X", c.R, c.G, c.B, c.A)
+	case "rgb":
+		return fmt.Sprintf("rgb(%d, %d, %d)", c.R, c.G, c.B)
+	case "rgba":
+		return fmt.Sprintf("rgba(%d, %d, %d, %.2f)", c.R, c.G, c.B, float64(c.A)/255.0)
+	case "hsl":
+		h, s, l := rgbToHSL(c.R, c.G, c.B)
+		return fmt.Sprintf("hsl(%d, %d%%, %d%%)", h, s, l)
+	default:
+		if c.A < 255 {
+			return fmt.Sprintf("#%02X%02X%02X%02X", c.R, c.G, c.B, c.A)
+		}
+		return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+	}
+}
+
+// ParseColorText parses #RGB, #RRGGBB, #RRGGBBAA, rgb(r,g,b), rgba(r,g,b,a), or hsl(h,s%,l%)
+// returning the parsed color, detected format name, and ok=true on success (P18).
+func ParseColorText(raw string) (color.NRGBA, string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return color.NRGBA{}, "", false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "#") {
+		hex := lower[1:]
+		var r, g, b, a uint8 = 0, 0, 0, 255
+		switch len(hex) {
+		case 3:
+			var r4, g4, b4 uint8
+			if n, err := fmt.Sscanf(hex, "%1x%1x%1x", &r4, &g4, &b4); err == nil && n == 3 {
+				return color.NRGBA{R: r4 * 17, G: g4 * 17, B: b4 * 17, A: 255}, "hex", true
+			}
+		case 6:
+			if n, err := fmt.Sscanf(hex, "%02x%02x%02x", &r, &g, &b); err == nil && n == 3 {
+				return color.NRGBA{R: r, G: g, B: b, A: 255}, "hex", true
+			}
+		case 8:
+			if n, err := fmt.Sscanf(hex, "%02x%02x%02x%02x", &r, &g, &b, &a); err == nil && n == 4 {
+				return color.NRGBA{R: r, G: g, B: b, A: a}, "hexa", true
+			}
+		}
+		return color.NRGBA{}, "", false
+	}
+	if strings.HasPrefix(lower, "rgba(") && strings.HasSuffix(lower, ")") {
+		body := lower[5 : len(lower)-1]
+		var r, g, b int
+		var af float64
+		if n, err := fmt.Sscanf(strings.ReplaceAll(body, ",", " "), "%d %d %d %f", &r, &g, &b, &af); err == nil && n == 4 {
+			if af > 1.0 && af <= 255.0 {
+				af = af / 255.0
+			}
+			return color.NRGBA{
+				R: uint8(clampInt(r, 0, 255)),
+				G: uint8(clampInt(g, 0, 255)),
+				B: uint8(clampInt(b, 0, 255)),
+				A: uint8(clampInt(int(math.Round(clamp01(af)*255.0)), 0, 255)),
+			}, "rgba", true
+		}
+	}
+	if strings.HasPrefix(lower, "rgb(") && strings.HasSuffix(lower, ")") {
+		body := lower[4 : len(lower)-1]
+		var r, g, b int
+		if n, err := fmt.Sscanf(strings.ReplaceAll(body, ",", " "), "%d %d %d", &r, &g, &b); err == nil && n == 3 {
+			return color.NRGBA{
+				R: uint8(clampInt(r, 0, 255)),
+				G: uint8(clampInt(g, 0, 255)),
+				B: uint8(clampInt(b, 0, 255)),
+				A: 255,
+			}, "rgb", true
+		}
+	}
+	if strings.HasPrefix(lower, "hsl(") && strings.HasSuffix(lower, ")") {
+		body := strings.ReplaceAll(strings.ReplaceAll(lower[4:len(lower)-1], "%", ""), ",", " ")
+		var h, sat, lit float64
+		if n, err := fmt.Sscanf(body, "%f %f %f", &h, &sat, &lit); err == nil && n == 3 {
+			r, g, b := hslToRGB(h, sat/100.0, lit/100.0)
+			return color.NRGBA{R: r, G: g, B: b, A: 255}, "hsl", true
+		}
+	}
+	return color.NRGBA{}, "", false
+}
+
+func hslToRGB(h, s, l float64) (uint8, uint8, uint8) {
+	h = math.Mod(h, 360)
+	if h < 0 {
+		h += 360
+	}
+	s = clamp01(s)
+	l = clamp01(l)
+	c := (1 - math.Abs(2*l-1)) * s
+	x := c * (1 - math.Abs(math.Mod(h/60.0, 2)-1))
+	m := l - c/2
+	var r1, g1, b1 float64
+	switch {
+	case h < 60:
+		r1, g1, b1 = c, x, 0
+	case h < 120:
+		r1, g1, b1 = x, c, 0
+	case h < 180:
+		r1, g1, b1 = 0, c, x
+	case h < 240:
+		r1, g1, b1 = 0, x, c
+	case h < 300:
+		r1, g1, b1 = x, 0, c
+	default:
+		r1, g1, b1 = c, 0, x
+	}
+	return uint8(clampInt(int(math.Round((r1+m)*255)), 0, 255)),
+		uint8(clampInt(int(math.Round((g1+m)*255)), 0, 255)),
+		uint8(clampInt(int(math.Round((b1+m)*255)), 0, 255))
 }
 
 func fillSolid(img *image.NRGBA, c color.NRGBA) {

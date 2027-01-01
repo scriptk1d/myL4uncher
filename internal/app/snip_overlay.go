@@ -58,6 +58,7 @@ const (
 	gestureMoveAnn
 	gestureResizeAnn
 	gestureRotateAnn
+	gestureDragEndpoint
 	gestureDrawAnn
 	gesturePolyline
 )
@@ -102,6 +103,7 @@ type snipOverlayHost struct {
 
 	mu              sync.Mutex
 	active          *snipOverlaySession
+	delayCancel     context.CancelFunc
 	lastSelDIP      ui.Rect
 	hasLastSel      bool
 	lastDispBounds  image.Rectangle
@@ -110,6 +112,27 @@ type snipOverlayHost struct {
 
 func newSnipOverlayHost(deps SnipHostDeps) *snipOverlayHost {
 	return &snipOverlayHost{deps: deps}
+}
+
+// CancelPendingDelay cancels any in-flight delayed-snip countdown and returns true if one was active (C04).
+func (h *snipOverlayHost) CancelPendingDelay() bool {
+	h.mu.Lock()
+	cancel := h.delayCancel
+	h.delayCancel = nil
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+// IsDelayPending reports whether a delayed-snip countdown is currently running (C04).
+func (h *snipOverlayHost) IsDelayPending() bool {
+	h.mu.Lock()
+	ok := h.delayCancel != nil
+	h.mu.Unlock()
+	return ok
 }
 
 func (h *snipOverlayHost) IsActive() bool {
@@ -210,16 +233,32 @@ func (h *snipOverlayHost) StartSnipWithOptions(opts SnipLaunchOptions) {
 		}
 		return
 	}
-	h.mu.Unlock()
-
+	// Cancel any prior pending delay timer before starting a new countdown or immediate capture (C04).
+	if h.delayCancel != nil {
+		h.delayCancel()
+		h.delayCancel = nil
+	}
 	if opts.DelaySec > 0 {
-		go func() {
-			time.Sleep(time.Duration(opts.DelaySec) * time.Second)
-			opts.DelaySec = 0
-			h.launchSnipNow(opts)
-		}()
+		ctx, cancel := context.WithCancel(context.Background())
+		h.delayCancel = cancel
+		h.mu.Unlock()
+		go func(waitSec int, o SnipLaunchOptions) {
+			timer := time.NewTimer(time.Duration(waitSec) * time.Second)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				h.mu.Lock()
+				h.delayCancel = nil
+				h.mu.Unlock()
+				o.DelaySec = 0
+				h.launchSnipNow(o)
+			}
+		}(opts.DelaySec, opts)
 		return
 	}
+	h.mu.Unlock()
 	h.launchSnipNow(opts)
 }
 
@@ -573,6 +612,7 @@ type snipOverlaySession struct {
 	dragAnnID        int
 	origAnnBox       [4]float64 // x0, y0, x1, y1 in image space for resize
 	origAnnRot       float64
+	dragEndpointIdx  int
 	lastMoveImg      screencap.PointF
 	drawPoints       []screencap.PointF
 	swatchDragFrom   int // -1 when not dragging a palette swatch
@@ -585,7 +625,7 @@ type snipOverlaySession struct {
 	filled       bool
 	arrowStyle   screencap.ArrowStyle
 	arrowDir     screencap.ArrowDirection
-	brushShape   screencap.BrushShape
+	brushShapes  map[screencap.ToolKind]screencap.BrushShape
 	outlineWidth int
 	outlineColor color.NRGBA
 	fillColor    color.NRGBA
@@ -609,6 +649,41 @@ type snipOverlaySession struct {
 	toolbarSig     *ui.Signal[uint64]
 	repaintFn      func()
 	onTestComplete func(action string, img *image.NRGBA, screenRect image.Rectangle)
+}
+
+func (ss *snipOverlaySession) brushShapeFor(t screencap.ToolKind) screencap.BrushShape {
+	if ss.brushShapes != nil {
+		if sh, ok := ss.brushShapes[t]; ok && sh != "" {
+			return sh
+		}
+	}
+	switch t {
+	case screencap.ToolEraser, screencap.ToolMarker, screencap.ToolMosaic, screencap.ToolBlur:
+		return screencap.BrushFreehand
+	case screencap.ToolMagnify:
+		return screencap.BrushEllipse
+	default:
+		return screencap.BrushRect
+	}
+}
+
+func (ss *snipOverlaySession) setBrushShapeFor(t screencap.ToolKind, sh screencap.BrushShape) {
+	if ss.brushShapes == nil {
+		ss.brushShapes = map[screencap.ToolKind]screencap.BrushShape{}
+	}
+	ss.brushShapes[t] = sh
+}
+
+func (ss *snipOverlaySession) brushDiameterDIP(t screencap.ToolKind) float64 {
+	pw := ss.penWidthDIP()
+	switch t {
+	case screencap.ToolPencil:
+		return max(2, pw)
+	case screencap.ToolEraser, screencap.ToolMarker, screencap.ToolMosaic, screencap.ToolBlur:
+		return max(12, pw*4.0)
+	default:
+		return max(2, pw)
+	}
 }
 
 func newSnipOverlaySession(
@@ -670,7 +745,13 @@ func newSnipOverlaySession(
 		pattern:        screencap.PatternSolid,
 		arrowStyle:     screencap.ArrowClassic,
 		arrowDir:       screencap.ArrowForward,
-		brushShape:     screencap.BrushRect,
+		brushShapes: map[screencap.ToolKind]screencap.BrushShape{
+			screencap.ToolEraser:  screencap.BrushFreehand,
+			screencap.ToolMarker:  screencap.BrushFreehand,
+			screencap.ToolMosaic:  screencap.BrushFreehand,
+			screencap.ToolBlur:    screencap.BrushFreehand,
+			screencap.ToolMagnify: screencap.BrushEllipse,
+		},
 		outlineWidth:   1,
 		outlineColor:   color.NRGBA{R: 0, G: 0, B: 0, A: 235},
 		fillColor:      color.NRGBA{R: 18, G: 22, B: 32, A: 225},
@@ -993,6 +1074,42 @@ func rectContains(r ui.Rect, x, y float32) bool {
 	return x >= r.X && x <= r.X+r.W && y >= r.Y && y <= r.Y+r.H
 }
 
+func (ss *snipOverlaySession) isFreehandPaintTool(t screencap.ToolKind) bool {
+	if t == screencap.ToolPencil {
+		return true
+	}
+	if t == screencap.ToolMarker || t == screencap.ToolMosaic || t == screencap.ToolBlur || t == screencap.ToolEraser {
+		return ss.brushShapeFor(t) == screencap.BrushFreehand
+	}
+	return false
+}
+
+func (ss *snipOverlaySession) hitTestLineEndpoints(sel *screencap.Annotation, x, y float32) int {
+	if sel == nil || (sel.Tool != screencap.ToolLine && sel.Tool != screencap.ToolArrow) || len(sel.Points) < 2 {
+		return -1
+	}
+	const tol = 10.0
+	for i := 0; i < 2; i++ {
+		pt := ss.imageToDIP(sel.Points[i])
+		if math.Hypot(float64(x-pt.X), float64(y-pt.Y)) <= tol {
+			return i
+		}
+	}
+	return -1
+}
+
+func snapAngle45(x0, y0, x1, y1 float32) (float32, float32) {
+	dx := float64(x1 - x0)
+	dy := float64(y1 - y0)
+	dist := math.Hypot(dx, dy)
+	if dist < 1e-3 {
+		return x1, y1
+	}
+	ang := math.Atan2(dy, dx)
+	snapped := math.Round(ang/(math.Pi/4.0)) * (math.Pi / 4.0)
+	return x0 + float32(dist*math.Cos(snapped)), y0 + float32(dist*math.Sin(snapped))
+}
+
 func (ss *snipOverlaySession) selectedAnnDIPBox() (ui.Rect, bool) {
 	sel := ss.doc.Selected()
 	if sel == nil {
@@ -1015,7 +1132,11 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 		sx = 1
 	}
 	updated.Color = screencap.FromNRGBA(ss.pal.ColorForTool(updated.Tool))
-	updated.StrokeWidth = max(1.5, ss.penWidthDIP()*sx)
+	if ss.isFreehandPaintTool(updated.Tool) && updated.Tool != screencap.ToolPencil {
+		updated.StrokeWidth = max(6, ss.brushDiameterDIP(updated.Tool)*sx)
+	} else {
+		updated.StrokeWidth = max(1.5, ss.penWidthDIP()*sx)
+	}
 	updated.Pattern = ss.pattern
 	updated.Filled = ss.filled
 	updated.FillColor = screencap.FromNRGBA(ss.fillColor)
@@ -1023,7 +1144,7 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 	updated.OutlineWidth = float64(ss.outlineWidth) * sx
 	updated.ArrowStyle = ss.arrowStyle
 	updated.ArrowDirection = ss.arrowDir
-	updated.BrushShape = ss.brushShape
+	updated.BrushShape = ss.brushShapeFor(updated.Tool)
 	if updated.Tool == screencap.ToolText || updated.Tool == screencap.ToolNumber {
 		updated.FontScale = max(2, int(math.Round(float64(ss.penSlot+2)*sx)))
 	}
@@ -1109,7 +1230,7 @@ func (ss *snipOverlaySession) onCanvasScroll(se ui.ScrollEvent) bool {
 	if se.DY == 0 {
 		return false
 	}
-	// 1. Before selection is locked: mouse wheel steps UI element parent <-> child hierarchy!
+	// 1. Before selection is locked: mouse wheel steps UI element parent <-> child hierarchy.
 	if !ss.selLocked {
 		delta := 1 // step up to parent
 		if se.DY > 0 {
@@ -1121,8 +1242,8 @@ func (ss *snipOverlaySession) onCanvasScroll(se ui.ScrollEvent) bool {
 		return false
 	}
 
-	// 2. Alt + Scroll adjusts annotation color opacity (10%..100%) live!
-	if se.Mods&ui.Alt != 0 {
+	// 2. Ctrl/Alt + Scroll adjusts annotation color opacity (10%..100%) live.
+	if se.Mods&ui.Alt != 0 || se.Mods&ui.Ctrl != 0 || se.Mods&ui.Cmd != 0 {
 		delta := 5
 		if se.DY > 0 {
 			delta = -5
@@ -1135,8 +1256,8 @@ func (ss *snipOverlaySession) onCanvasScroll(se ui.ScrollEvent) bool {
 		return true
 	}
 
-	// 3. When a drawing tool is active, scroll cycles pen tip slots (1..PenCount)!
-	if ss.activeTool != screencap.ToolSelect {
+	// 3. When a drawing tool is active or an annotation is selected, scroll cycles pen tip slots (1..PenCount).
+	if ss.activeTool != screencap.ToolSelect || ss.doc.SelectedID != 0 {
 		cnt := ss.pal.EffectivePenCount()
 		next := ss.penSlot
 		if se.DY < 0 {
@@ -1185,6 +1306,10 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					ss.activeTool = screencap.ToolSelect
 					return true
 				}
+				if ss.doc.SelectedID != 0 {
+					ss.doc.SelectedID = 0
+					return true
+				}
 				ss.selLocked = false
 				ss.selRect = ui.Rect{}
 				ss.doc.SelectedID = 0
@@ -1207,6 +1332,12 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 		if ss.gesture == gesturePolyline {
 			cx := max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
 			cy := max(ss.selRect.Y, min(ev.Y, ss.selRect.Y+ss.selRect.H))
+			if ev.Mods&ui.Shift != 0 && len(ss.drawPoints) > 0 {
+				prevDIP := ss.imageToDIP(ss.drawPoints[len(ss.drawPoints)-1])
+				cx, cy = snapAngle45(prevDIP.X, prevDIP.Y, cx, cy)
+				cx = max(ss.selRect.X, min(cx, ss.selRect.X+ss.selRect.W))
+				cy = max(ss.selRect.Y, min(cy, ss.selRect.Y+ss.selRect.H))
+			}
 			pt := ss.dipToImage(cx, cy)
 			if ev.Clicks >= 2 {
 				ss.drawPoints = append(ss.drawPoints, pt)
@@ -1218,9 +1349,9 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			return false
 		}
 
-		// Double-click inside locked selection (in Select mode):
-		// if hitting a text annotation, open inline text re-edit; otherwise finish & copy!
-		if ss.selLocked && ev.Clicks >= 2 && ss.activeTool == screencap.ToolSelect && rectContains(ss.selRect, ev.X, ev.Y) {
+		// Double-click inside locked selection:
+		// if hitting a text annotation, open inline text re-edit; otherwise finish & copy.
+		if ss.selLocked && ev.Clicks >= 2 && rectContains(ss.selRect, ev.X, ev.Y) {
 			imgPt := ss.dipToImage(ev.X, ev.Y)
 			if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit != 0 {
 				ss.doc.SelectedID = hit
@@ -1232,8 +1363,10 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					return true
 				}
 			}
-			ss.commitCopy()
-			return false
+			if ss.activeTool != screencap.ToolNumber && !ss.isFreehandPaintTool(ss.activeTool) {
+				ss.commitCopy()
+				return false
+			}
 		}
 
 		if !ss.selLocked {
@@ -1244,12 +1377,22 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			return false
 		}
 
-		// 1. Check selected annotation's resize & rotation handles first when in Select mode.
-		if ss.activeTool == screencap.ToolSelect {
-			if sel := ss.doc.Selected(); sel != nil {
+		// 1. Direct manipulation: check the selected annotation's endpoint, rotation & 8 resize handles
+		// FIRST regardless of activeTool, so users can immediately tweak a just-drawn shape without switching tools.
+		if sel := ss.doc.Selected(); sel != nil && !ss.isFreehandPaintTool(ss.activeTool) {
+			if ep := ss.hitTestLineEndpoints(sel, ev.X, ev.Y); ep >= 0 {
+				ss.doc.BeginEdit()
+				ss.gesture = gestureDragEndpoint
+				ss.dragAnnID = sel.ID
+				ss.dragEndpointIdx = ep
+				ss.pressX, ss.pressY = ev.X, ev.Y
+				return true
+			}
+			if sel.Tool != screencap.ToolLine && sel.Tool != screencap.ToolArrow {
 				if annBox, ok := ss.selectedAnnDIPBox(); ok {
 					hdl := hitTestAnnHandles(annBox, screencap.CanRotate(sel.Tool), ev.X, ev.Y)
 					if hdl == handleRotate {
+						ss.doc.BeginEdit()
 						ss.gesture = gestureRotateAnn
 						ss.dragAnnID = sel.ID
 						ss.origAnnRot = sel.RotationDeg
@@ -1257,6 +1400,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 						return true
 					}
 					if hdl != handleNone {
+						ss.doc.BeginEdit()
 						x0, y0, x1, y1 := screencap.AnnotationBounds(*sel)
 						ss.gesture = gestureResizeAnn
 						ss.activeHdl = hdl
@@ -1278,12 +1422,13 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			return true
 		}
 
-		// 3. Inside locked selection: either select/move or draw direct annotation on screen!
+		// 3. Inside locked selection: move selected annotation, select/move, or draw new annotation directly on screen.
 		if rectContains(ss.selRect, ev.X, ev.Y) {
 			imgPt := ss.dipToImage(ev.X, ev.Y)
 			if ss.activeTool == screencap.ToolSelect {
 				if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit != 0 {
 					ss.doc.SelectedID = hit
+					ss.doc.BeginEdit()
 					ss.gesture = gestureMoveAnn
 					ss.dragAnnID = hit
 					ss.lastMoveImg = imgPt
@@ -1294,6 +1439,17 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				ss.pressX, ss.pressY = ev.X, ev.Y
 				ss.origSel = ss.selRect
 				return true
+			}
+
+			// Allow direct dragging of the currently selected shape/arrow/text even while a drawing tool is active.
+			if ss.doc.SelectedID != 0 && !ss.isFreehandPaintTool(ss.activeTool) && ss.activeTool != screencap.ToolNumber {
+				if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit == ss.doc.SelectedID {
+					ss.doc.BeginEdit()
+					ss.gesture = gestureMoveAnn
+					ss.dragAnnID = hit
+					ss.lastMoveImg = imgPt
+					return true
+				}
 			}
 
 			if ss.activeTool == screencap.ToolNumber {
@@ -1348,8 +1504,15 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				ss.updateHoverWindow(ev.X, ev.Y)
 			}
 		case gesturePolyline:
-			ss.currX = max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
-			ss.currY = max(ss.selRect.Y, min(ev.Y, ss.selRect.Y+ss.selRect.H))
+			cx := max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
+			cy := max(ss.selRect.Y, min(ev.Y, ss.selRect.Y+ss.selRect.H))
+			if ev.Mods&ui.Shift != 0 && len(ss.drawPoints) > 0 {
+				prevDIP := ss.imageToDIP(ss.drawPoints[len(ss.drawPoints)-1])
+				cx, cy = snapAngle45(prevDIP.X, prevDIP.Y, cx, cy)
+				cx = max(ss.selRect.X, min(cx, ss.selRect.X+ss.selRect.W))
+				cy = max(ss.selRect.Y, min(cy, ss.selRect.Y+ss.selRect.H))
+			}
+			ss.currX, ss.currY = cx, cy
 		case gestureRubberBand:
 			ss.currX, ss.currY = ev.X, ev.Y
 			if math.Hypot(float64(ev.X-ss.pressX), float64(ev.Y-ss.pressY)) > 4 {
@@ -1369,10 +1532,23 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			dx := imgPt.X - ss.lastMoveImg.X
 			dy := imgPt.Y - ss.lastMoveImg.Y
 			if dx != 0 || dy != 0 {
-				ss.doc.MoveBy(ss.dragAnnID, dx, dy)
+				ss.doc.MoveByNoUndo(ss.dragAnnID, dx, dy)
 				ss.lastMoveImg = imgPt
 				ss.rebuildRenderedBitmap()
 			}
+		case gestureDragEndpoint:
+			cx := max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
+			cy := max(ss.selRect.Y, min(ev.Y, ss.selRect.Y+ss.selRect.H))
+			if ev.Mods&ui.Shift != 0 {
+				if sel := ss.doc.Selected(); sel != nil && len(sel.Points) >= 2 {
+					other := ss.imageToDIP(sel.Points[1-ss.dragEndpointIdx])
+					cx, cy = snapAngle45(other.X, other.Y, cx, cy)
+					cx = max(ss.selRect.X, min(cx, ss.selRect.X+ss.selRect.W))
+					cy = max(ss.selRect.Y, min(cy, ss.selRect.Y+ss.selRect.H))
+				}
+			}
+			ss.doc.SetEndpointNoUndo(ss.dragAnnID, ss.dragEndpointIdx, ss.dipToImage(cx, cy))
+			ss.rebuildRenderedBitmap()
 		case gestureResizeAnn:
 			sx, sy := ss.imageScale()
 			dx := float64(ev.X-ss.pressX) * sx
@@ -1407,7 +1583,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				y0, y1 = y1, y0
 			}
 			if x1-x0 >= 8 && y1-y0 >= 8 {
-				ss.doc.Resize(ss.dragAnnID, x0, y0, x1-x0, y1-y0)
+				ss.doc.ResizeNoUndo(ss.dragAnnID, x0, y0, x1-x0, y1-y0)
 				ss.rebuildRenderedBitmap()
 			}
 		case gestureRotateAnn:
@@ -1418,34 +1594,49 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				if ev.Mods&ui.Shift != 0 {
 					ang = math.Round(ang/15.0) * 15.0
 				}
-				ss.doc.SetRotation(ss.dragAnnID, ang)
+				ss.doc.SetRotationNoUndo(ss.dragAnnID, ang)
 				ss.rebuildRenderedBitmap()
 			}
 		case gestureDrawAnn:
 			cx := max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
 			cy := max(ss.selRect.Y, min(ev.Y, ss.selRect.Y+ss.selRect.H))
-			// Shift constrains ellipse/circle/rect/marker/mosaic/blur/magnify/eraser to perfect square/circle.
-			if ev.Mods&ui.Shift != 0 && ss.activeTool != screencap.ToolPencil {
-				dx := cx - ss.pressX
-				dy := cy - ss.pressY
-				side := max(float32(math.Abs(float64(dx))), float32(math.Abs(float64(dy))))
-				if dx < 0 {
-					cx = ss.pressX - side
+			if ev.Mods&ui.Shift != 0 {
+				if ss.activeTool == screencap.ToolLine || ss.activeTool == screencap.ToolArrow {
+					cx, cy = snapAngle45(ss.pressX, ss.pressY, cx, cy)
+					cx = max(ss.selRect.X, min(cx, ss.selRect.X+ss.selRect.W))
+					cy = max(ss.selRect.Y, min(cy, ss.selRect.Y+ss.selRect.H))
+				} else if ss.isFreehandPaintTool(ss.activeTool) {
+					// Shift draws a crisp straight horizontal or vertical brush/marker line.
+					if math.Abs(float64(cx-ss.pressX)) >= math.Abs(float64(cy-ss.pressY)) {
+						cy = ss.pressY
+					} else {
+						cx = ss.pressX
+					}
 				} else {
-					cx = ss.pressX + side
-				}
-				if dy < 0 {
-					cy = ss.pressY - side
-				} else {
-					cy = ss.pressY + side
+					// Shift constrains rect/round-rect/ellipse/magnify/box-mosaic to perfect square/circle.
+					dx := cx - ss.pressX
+					dy := cy - ss.pressY
+					side := max(float32(math.Abs(float64(dx))), float32(math.Abs(float64(dy))))
+					if dx < 0 {
+						cx = ss.pressX - side
+					} else {
+						cx = ss.pressX + side
+					}
+					if dy < 0 {
+						cy = ss.pressY - side
+					} else {
+						cy = ss.pressY + side
+					}
 				}
 			}
 			ss.currX, ss.currY = cx, cy
-			if ss.activeTool == screencap.ToolPencil ||
-				((ss.activeTool == screencap.ToolMarker || ss.activeTool == screencap.ToolMosaic ||
-					ss.activeTool == screencap.ToolBlur || ss.activeTool == screencap.ToolEraser) &&
-					ss.brushShape == screencap.BrushFreehand) {
-				ss.drawPoints = append(ss.drawPoints, ss.dipToImage(cx, cy))
+			if ss.isFreehandPaintTool(ss.activeTool) {
+				imgPt := ss.dipToImage(cx, cy)
+				if ev.Mods&ui.Shift != 0 && len(ss.drawPoints) >= 1 {
+					ss.drawPoints = []screencap.PointF{ss.drawPoints[0], imgPt}
+				} else if len(ss.drawPoints) == 0 || math.Hypot(imgPt.X-ss.drawPoints[len(ss.drawPoints)-1].X, imgPt.Y-ss.drawPoints[len(ss.drawPoints)-1].Y) >= 1.5 {
+					ss.drawPoints = append(ss.drawPoints, imgPt)
+				}
 			}
 		}
 
@@ -1474,7 +1665,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				}
 			}
 			return true
-		case gestureMoveSel, gestureResizeSel, gestureMoveAnn, gestureResizeAnn, gestureRotateAnn:
+		case gestureMoveSel, gestureResizeSel, gestureMoveAnn, gestureResizeAnn, gestureRotateAnn, gestureDragEndpoint:
 			return true
 		case gestureDrawAnn:
 			ss.commitDrawnAnnotation()
@@ -1498,18 +1689,22 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 	p1 := ss.dipToImage(ss.currX, ss.currY)
 	t := ss.activeTool
 	col := ss.pal.ColorForTool(t)
+	sh := ss.brushShapeFor(t)
 
 	isBrushTool := t == screencap.ToolMarker || t == screencap.ToolMosaic || t == screencap.ToolBlur || t == screencap.ToolEraser
-	if isBrushTool && ss.brushShape == screencap.BrushFreehand && len(ss.drawPoints) >= 2 {
+	if isBrushTool && sh == screencap.BrushFreehand && len(ss.drawPoints) >= 1 {
+		pts := append([]screencap.PointF(nil), ss.drawPoints...)
 		ss.doc.Add(screencap.Annotation{
 			Tool:        t,
-			Points:      append([]screencap.PointF(nil), ss.drawPoints...),
+			Points:      pts,
 			Color:       screencap.FromNRGBA(col),
-			StrokeWidth: max(4, ss.penWidthDIP()*2.2*sx),
+			StrokeWidth: max(6, ss.brushDiameterDIP(t)*sx),
 			BrushShape:  screencap.BrushFreehand,
 			MosaicSize:  max(6, int(math.Round(float64(ss.mosaicSize)*sx))),
 			BlurRadius:  max(4, int(math.Round(float64(ss.blurRadius)*sx))),
 		})
+		// Freehand brush & eraser strokes should not leave a distracting selection box while painting.
+		ss.doc.SelectedID = 0
 		ss.drawPoints = nil
 		ss.rebuildRenderedBitmap()
 		return
@@ -1535,7 +1730,7 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 		Pattern:        ss.pattern,
 		ArrowStyle:     ss.arrowStyle,
 		ArrowDirection: ss.arrowDir,
-		BrushShape:     ss.brushShape,
+		BrushShape:     sh,
 		Filled:         ss.filled,
 		MosaicSize:     max(6, int(math.Round(float64(ss.mosaicSize)*sx))),
 		BlurRadius:     max(4, int(math.Round(float64(ss.blurRadius)*sx))),
@@ -1548,6 +1743,9 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 	}
 	ss.drawPoints = nil
 	ss.doc.Add(ann)
+	if t == screencap.ToolPencil {
+		ss.doc.SelectedID = 0
+	}
 	ss.rebuildRenderedBitmap()
 }
 
@@ -1629,22 +1827,32 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 		}
 	}
 
-	// Precision 1px / 10px keyboard cursor & selection movement (Arrow keys + WASD when unlocked).
-	step := float32(1)
-	if modPrimary {
-		step = 10
+	// Precision 1 physical px / 10 physical px keyboard cursor & selection movement (Arrow keys + WASD when unlocked).
+	sx, sy := ss.imageScale()
+	if sx <= 0 {
+		sx = 1
 	}
-	nudge := func(dx, dy float32) bool {
+	if sy <= 0 {
+		sy = 1
+	}
+	physMult := 1.0
+	if modPrimary {
+		physMult = 10.0
+	}
+	stepX := float32(physMult / sx)
+	stepY := float32(physMult / sy)
+	nudge := func(dirX, dirY float32) bool {
+		dx := dirX * stepX
+		dy := dirY * stepY
 		if !ss.selLocked {
-			ss.mouseX = max(0, min(ss.canvasW-1, ss.mouseX+dx))
-			ss.mouseY = max(0, min(ss.canvasH-1, ss.mouseY+dy))
+			ss.mouseX = max(0, min(ss.canvasW-stepX, ss.mouseX+dx))
+			ss.mouseY = max(0, min(ss.canvasH-stepY, ss.mouseY+dy))
 			ss.hasMouse = true
 			ss.updateHoverWindow(ss.mouseX, ss.mouseY)
 			return true
 		}
-		if ss.doc.SelectedID != 0 && ss.activeTool == screencap.ToolSelect {
-			sx, sy := ss.imageScale()
-			ss.doc.MoveBy(ss.doc.SelectedID, float64(dx)*sx, float64(dy)*sy)
+		if ss.doc.SelectedID != 0 && !ss.isFreehandPaintTool(ss.activeTool) {
+			ss.doc.MoveBy(ss.doc.SelectedID, float64(dirX)*physMult, float64(dirY)*physMult)
 			ss.rebuildRenderedBitmap()
 			return true
 		}
@@ -1661,28 +1869,28 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 
 	switch ev.Key {
 	case ui.KeyLeft:
-		return nudge(-step, 0), true
+		return nudge(-1, 0), true
 	case ui.KeyRight:
-		return nudge(step, 0), true
+		return nudge(1, 0), true
 	case ui.KeyUp:
-		return nudge(0, -step), true
+		return nudge(0, -1), true
 	case ui.KeyDown:
-		return nudge(0, step), true
+		return nudge(0, 1), true
 	case ui.KeyW:
 		if !ss.selLocked {
-			return nudge(0, -step), false
+			return nudge(0, -1), false
 		}
 	case ui.KeyA:
 		if !ss.selLocked {
-			return nudge(-step, 0), false
+			return nudge(-1, 0), false
 		}
 	case ui.KeyS:
 		if !ss.selLocked {
-			return nudge(0, step), false
+			return nudge(0, 1), false
 		}
 	case ui.KeyD:
 		if !ss.selLocked {
-			return nudge(step, 0), false
+			return nudge(1, 0), false
 		}
 	case ui.KeyEscape:
 		if ss.gesture == gesturePolyline {
@@ -1989,11 +2197,24 @@ func (ss *snipOverlaySession) applyExportTransforms(img *image.NRGBA) *image.NRG
 	return img
 }
 
-func (ss *snipOverlaySession) cropFinalSelection() (*image.NRGBA, image.Rectangle) {
+// CaptureDestination identifies the target sink for unified CommitCapture(dest) (C28).
+type CaptureDestination string
+
+const (
+	DestCopy         CaptureDestination = "copy"
+	DestCopyFile     CaptureDestination = "copy_file"
+	DestPin          CaptureDestination = "pin"
+	DestQuickSave    CaptureDestination = "save"
+	DestManualSaveAs CaptureDestination = "save_as"
+	DestNativeShare  CaptureDestination = "share"
+	DestExternalApp  CaptureDestination = "external"
+)
+
+func (ss *snipOverlaySession) renderFinalSelection() (finalImg *image.NRGBA, screenRect image.Rectangle, targetDIP ui.Rect, imgRect image.Rectangle) {
 	_ = ss.commitPendingText()
 	_ = ss.commitActivePolyline()
-	targetDIP := ss.effectiveTargetDIP()
-	imgRect := ss.dipRectToImageRect(targetDIP)
+	targetDIP = ss.effectiveTargetDIP()
+	imgRect = ss.dipRectToImageRect(targetDIP)
 
 	var raw *image.NRGBA
 	if ss.stitchSess != nil && ss.stitchSess.Composite != nil && ss.stitchSess.Frames > 1 {
@@ -2002,17 +2223,20 @@ func (ss *snipOverlaySession) cropFinalSelection() (*image.NRGBA, image.Rectangl
 		raw = screencap.Crop(ss.doc.Render(), imgRect)
 	}
 
-	screenRect := image.Rect(
+	screenRect = image.Rect(
 		ss.dispBounds.Min.X+int(math.Round(float64(targetDIP.X))),
 		ss.dispBounds.Min.Y+int(math.Round(float64(targetDIP.Y))),
 		ss.dispBounds.Min.X+int(math.Round(float64(targetDIP.X+targetDIP.W))),
 		ss.dispBounds.Min.Y+int(math.Round(float64(targetDIP.Y+targetDIP.H))),
 	)
+	finalImg = ss.applyExportTransforms(raw)
+	return finalImg, screenRect, targetDIP, imgRect
+}
 
+func (ss *snipOverlaySession) recordCommitSideEffects(finalImg *image.NRGBA, targetDIP ui.Rect, imgRect image.Rectangle, dest CaptureDestination) {
 	if ss.host != nil {
 		ss.host.rememberSelection(targetDIP, ss.dispBounds, ss.captureMode)
 		if ss.host.deps.History != nil {
-			// Record relative-shifted editable annotations for non-destructive replay!
 			relAnns := make([]screencap.Annotation, 0, len(ss.doc.Annotations))
 			ox, oy := float64(imgRect.Min.X), float64(imgRect.Min.Y)
 			for _, a := range ss.doc.Annotations {
@@ -2028,13 +2252,13 @@ func (ss *snipOverlaySession) cropFinalSelection() (*image.NRGBA, image.Rectangl
 				relAnns = append(relAnns, ca)
 			}
 			baseCrop := screencap.Crop(ss.doc.Base, imgRect)
-			_, _ = ss.host.deps.History.Record(baseCrop, ss.captureMode, "snip-overlay", relAnns)
+			_, _ = ss.host.deps.History.Record(baseCrop, ss.captureMode, string(dest), relAnns)
 		}
 	}
-
-	finalImg := ss.applyExportTransforms(raw)
-	ss.maybeAutoSave(finalImg)
-	return finalImg, screenRect
+	// Trigger AutoSave on copy/pin/copy_file commits (avoid duplicate write when user explicitly saved).
+	if dest != DestQuickSave && dest != DestManualSaveAs {
+		ss.maybeAutoSave(finalImg)
+	}
 }
 
 func (ss *snipOverlaySession) maybeAutoSave(img *image.NRGBA) {
@@ -2059,26 +2283,28 @@ func (ss *snipOverlaySession) maybeAutoSave(img *image.NRGBA) {
 func (ss *snipOverlaySession) runAutoAction(action string) {
 	switch action {
 	case "pin":
-		ss.commitPin()
+		_ = ss.CommitCapture(DestPin)
 	case "save":
-		ss.commitSave()
+		_ = ss.CommitCapture(DestQuickSave)
 	case "copy_file":
-		ss.commitCopyAsFile()
+		_ = ss.CommitCapture(DestCopyFile)
 	case "ocr":
 		ss.runQuickOCR()
 	case "qr":
 		ss.runQuickQR()
 	case "share":
-		ss.commitNativeShare()
+		_ = ss.CommitCapture(DestNativeShare)
 	case "external":
-		ss.commitSendExternal()
+		_ = ss.CommitCapture(DestExternalApp)
 	default:
-		ss.commitCopy()
+		_ = ss.CommitCapture(DestCopy)
 	}
 }
 
-func (ss *snipOverlaySession) commitCopy() {
-	if ss.onRegionPicked != nil {
+// CommitCapture executes the unified capture commit pipeline for dest (C28).
+// History, LastSelection, and AutoSave side effects are recorded only after dest succeeds.
+func (ss *snipOverlaySession) CommitCapture(dest CaptureDestination) error {
+	if dest == DestCopy && ss.onRegionPicked != nil {
 		cb := ss.onRegionPicked
 		targetDIP := ss.effectiveTargetDIP()
 		imgRect := ss.dipRectToImageRect(targetDIP)
@@ -2091,115 +2317,203 @@ func (ss *snipOverlaySession) commitCopy() {
 		picked := image.Rect(ox+imgRect.Min.X, oy+imgRect.Min.Y, ox+imgRect.Max.X, oy+imgRect.Max.Y)
 		ss.closeOverlay()
 		cb(picked)
-		return
+		return nil
 	}
-	cropped, screenRect := ss.cropFinalSelection()
-	if data, err := screencap.EncodePNG(cropped); err == nil {
-		_ = screencap.WriteImageToClipboard(cropped, data, desktop.Clipboard.WriteImage)
-	}
-	if ss.onTestComplete != nil {
-		ss.onTestComplete("copy", cropped, screenRect)
-	}
-	ss.closeOverlay()
-}
 
-func (ss *snipOverlaySession) commitCopyAsFile() {
-	cropped, screenRect := ss.cropFinalSelection()
-	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-	if outPath, err := screencap.SaveImage(cropped, tmpDir, "Capture_{date}_{time}_{w}x{h}", "png"); err == nil {
+	switch dest {
+	case DestCopy:
+		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
+		if data, err := screencap.EncodePNG(cropped); err == nil {
+			_ = screencap.WriteImageToClipboard(cropped, data, desktop.Clipboard.WriteImage)
+		} else {
+			ss.statusBanner = i18n.T("复制失败: ", "Copy failed: ") + err.Error()
+			ss.requestRepaint()
+			return err
+		}
+		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
+		if ss.onTestComplete != nil {
+			ss.onTestComplete("copy", cropped, screenRect)
+		}
+		ss.closeOverlay()
+		return nil
+
+	case DestCopyFile:
+		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
+		tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
+		outPath, err := screencap.SaveImage(cropped, tmpDir, "Capture_{date}_{time}_{w}x{h}", "png")
+		if err != nil {
+			ss.statusBanner = i18n.T("保存临时文件失败: ", "Temp save failed: ") + err.Error()
+			ss.requestRepaint()
+			return err
+		}
 		if err := screencap.WriteFileToClipboard(outPath, desktop.Clipboard.WriteFiles); err != nil && ss.host != nil && ss.host.deps.CopyText != nil {
 			ss.host.deps.CopyText(outPath)
 		}
 		if ss.host != nil && ss.host.deps.NotifyFallback != nil {
 			ss.host.deps.NotifyFallback(i18n.T("已复制截图为文件: ", "Copied screenshot as file: ") + outPath)
 		}
-	}
-	if ss.onTestComplete != nil {
-		ss.onTestComplete("copy_file", cropped, screenRect)
-	}
-	ss.closeOverlay()
-}
+		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
+		if ss.onTestComplete != nil {
+			ss.onTestComplete("copy_file", cropped, screenRect)
+		}
+		ss.closeOverlay()
+		return nil
 
-func (ss *snipOverlaySession) commitPin() {
-	cropped, screenRect := ss.cropFinalSelection()
-	host := ss.host
-	onDone := ss.onTestComplete
-	// Close the full-screen always-on-top F1 mask BEFORE opening the pin window
-	// so the floating pin immediately receives top stacking & focus cleanly.
-	ss.closeOverlay()
-	if host != nil && host.deps.Pins != nil {
-		it := host.deps.Pins.AddImagePinAt(
-			fmt.Sprintf("%dx%d", cropped.Bounds().Dx(), cropped.Bounds().Dy()),
-			cropped,
-			screenRect.Min.X,
-			screenRect.Min.Y,
-			max(48, screenRect.Dx()),
-			max(36, screenRect.Dy()),
-		)
-		if host.deps.ConfigStore != nil && it != nil {
-			sc := host.deps.ConfigStore.Get().Screenshot
-			host.deps.Pins.Update(it.ID, func(p *screencap.PinItem) {
-				p.AllWorkspaces = sc.PinAllWorkspaces
-				p.ThumbnailW = sc.DefaultThumbW
-				p.ThumbnailH = sc.DefaultThumbH
-			})
-			it = host.deps.Pins.Get(it.ID)
+	case DestPin:
+		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
+		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
+		host := ss.host
+		onDone := ss.onTestComplete
+		// Close the full-screen always-on-top F1 mask BEFORE opening the pin window
+		// so the floating pin immediately receives top stacking & focus cleanly.
+		ss.closeOverlay()
+		if host != nil && host.deps.Pins != nil {
+			it := host.deps.Pins.AddImagePinAt(
+				fmt.Sprintf("%dx%d", cropped.Bounds().Dx(), cropped.Bounds().Dy()),
+				cropped,
+				screenRect.Min.X,
+				screenRect.Min.Y,
+				max(48, screenRect.Dx()),
+				max(36, screenRect.Dy()),
+			)
+			if host.deps.ConfigStore != nil && it != nil {
+				sc := host.deps.ConfigStore.Get().Screenshot
+				host.deps.Pins.Update(it.ID, func(p *screencap.PinItem) {
+					p.AllWorkspaces = sc.PinAllWorkspaces
+					p.ThumbnailW = sc.DefaultThumbW
+					p.ThumbnailH = sc.DefaultThumbH
+				})
+				it = host.deps.Pins.Get(it.ID)
+			}
+			if host.deps.PinWindows != nil {
+				host.deps.PinWindows.OpenOrSyncPin(it)
+			}
 		}
-		if host.deps.PinWindows != nil {
-			host.deps.PinWindows.OpenOrSyncPin(it)
+		if onDone != nil {
+			onDone("pin", cropped, screenRect)
 		}
-	}
-	if onDone != nil {
-		onDone("pin", cropped, screenRect)
-	}
-}
+		return nil
 
-func (ss *snipOverlaySession) commitSave() {
-	cropped, screenRect := ss.cropFinalSelection()
-	if ss.cliOutputPath != "" {
-		dir := filepath.Dir(ss.cliOutputPath)
-		base := strings.TrimSuffix(filepath.Base(ss.cliOutputPath), filepath.Ext(ss.cliOutputPath))
-		ext := strings.TrimPrefix(filepath.Ext(ss.cliOutputPath), ".")
-		if ext == "" {
-			ext = "png"
+	case DestQuickSave:
+		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
+		var outPath string
+		var err error
+		if ss.cliOutputPath != "" {
+			dir := filepath.Dir(ss.cliOutputPath)
+			base := strings.TrimSuffix(filepath.Base(ss.cliOutputPath), filepath.Ext(ss.cliOutputPath))
+			ext := strings.TrimPrefix(filepath.Ext(ss.cliOutputPath), ".")
+			if ext == "" {
+				ext = "png"
+			}
+			outPath, err = screencap.SaveImage(cropped, dir, base, ext)
+		} else {
+			dir := ""
+			tpl := "Capture_{date}_{time}_{w}x{h}"
+			fmtStr := "png"
+			if ss.host != nil {
+				if ss.host.deps.SaveDir != nil {
+					dir = ss.host.deps.SaveDir()
+				}
+				if ss.host.deps.ConfigStore != nil {
+					sc := ss.host.deps.ConfigStore.Get().Screenshot
+					tpl = sc.QuickSaveTemplate
+					fmtStr = sc.QuickSaveFormat
+				}
+			}
+			outPath, err = screencap.SaveImage(cropped, dir, tpl, fmtStr)
 		}
-		outPath, err := screencap.SaveImage(cropped, dir, base, ext)
-		if err == nil && ss.host != nil && ss.host.deps.NotifyFallback != nil {
+		if err != nil {
+			// Do not mark saved or pollute history when writing fails (C12/C28).
+			ss.statusBanner = i18n.T("保存失败: ", "Save failed: ") + err.Error()
+			ss.requestRepaint()
+			return err
+		}
+		if ss.host != nil && ss.host.deps.NotifyFallback != nil {
 			ss.host.deps.NotifyFallback(i18n.T("截图已保存至 ", "Saved screenshot to ") + outPath)
 		}
+		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
 		if ss.onTestComplete != nil {
 			ss.onTestComplete("save", cropped, screenRect)
 		}
 		ss.closeOverlay()
-		return
-	}
-	dir := ""
-	tpl := "Capture_{date}_{time}_{w}x{h}"
-	fmtStr := "png"
-	if ss.host != nil {
-		if ss.host.deps.SaveDir != nil {
-			dir = ss.host.deps.SaveDir()
+		return nil
+
+	case DestManualSaveAs:
+		ss.commitManualSaveAsAsync()
+		return nil
+
+	case DestNativeShare:
+		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
+		tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
+		outPath, err := screencap.SaveImage(cropped, tmpDir, "Share_{date}_{time}", "png")
+		if err != nil {
+			ss.statusBanner = i18n.T("分享准备失败: ", "Share prep failed: ") + err.Error()
+			ss.requestRepaint()
+			return err
 		}
-		if ss.host.deps.ConfigStore != nil {
-			sc := ss.host.deps.ConfigStore.Get().Screenshot
-			tpl = sc.QuickSaveTemplate
-			fmtStr = sc.QuickSaveFormat
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = screencap.ShareImageNative(ctx, outPath, "myL4uncher Screenshot")
+		}()
+		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
+		if ss.onTestComplete != nil {
+			ss.onTestComplete("share", cropped, screenRect)
 		}
+		ss.closeOverlay()
+		return nil
+
+	case DestExternalApp:
+		cmdTpl := ss.cliExternalCmd
+		if cmdTpl == "" && ss.host != nil && ss.host.deps.ConfigStore != nil {
+			cfg := ss.host.deps.ConfigStore.Get()
+			cmdTpl = cfg.ScreenshotExtCmd
+			if cmdTpl == "" && len(cfg.Screenshot.ExternalApps) > 0 {
+				cmdTpl = cfg.Screenshot.ExternalApps[0].Command
+			}
+		}
+		if strings.TrimSpace(cmdTpl) == "" {
+			ss.statusBanner = i18n.T("请先在设置中配置外部程序命令", "Configure external app command in Settings")
+			ss.requestRepaint()
+			return fmt.Errorf("external app command not configured")
+		}
+		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
+		tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
+		outPath, err := screencap.SaveImage(cropped, tmpDir, "Send_{date}_{time}", "png")
+		if err != nil {
+			ss.statusBanner = i18n.T("发送准备失败: ", "External prep failed: ") + err.Error()
+			ss.requestRepaint()
+			return err
+		}
+		if err := screencap.SendToExternalApp(context.Background(), outPath, cmdTpl); err != nil {
+			_ = os.Remove(outPath)
+			ss.statusBanner = i18n.T("外部程序启动失败: ", "Launch failed: ") + err.Error()
+			ss.requestRepaint()
+			return err
+		}
+		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
+		if ss.onTestComplete != nil {
+			ss.onTestComplete("external", cropped, screenRect)
+		}
+		ss.closeOverlay()
+		return nil
 	}
-	outPath, err := screencap.SaveImage(cropped, dir, tpl, fmtStr)
-	if err == nil && ss.host != nil && ss.host.deps.NotifyFallback != nil {
-		ss.host.deps.NotifyFallback(i18n.T("截图已保存至 ", "Saved screenshot to ") + outPath)
-	}
-	if ss.onTestComplete != nil {
-		ss.onTestComplete("save", cropped, screenRect)
-	}
-	ss.closeOverlay()
+	return fmt.Errorf("unknown capture destination: %s", dest)
 }
 
-// commitManualSaveAs opens the native OS Save As file dialog; when HideOnManualSave is enabled,
-// hides the full-screen overlay first so file-dialog productivity helpers can attach unobstructed.
-func (ss *snipOverlaySession) commitManualSaveAs() {
-	cropped, screenRect := ss.cropFinalSelection()
+func (ss *snipOverlaySession) commitCopy()         { _ = ss.CommitCapture(DestCopy) }
+func (ss *snipOverlaySession) commitCopyAsFile()   { _ = ss.CommitCapture(DestCopyFile) }
+func (ss *snipOverlaySession) commitPin()          { _ = ss.CommitCapture(DestPin) }
+func (ss *snipOverlaySession) commitSave()         { _ = ss.CommitCapture(DestQuickSave) }
+func (ss *snipOverlaySession) commitManualSaveAs() { _ = ss.CommitCapture(DestManualSaveAs) }
+func (ss *snipOverlaySession) commitNativeShare()  { _ = ss.CommitCapture(DestNativeShare) }
+func (ss *snipOverlaySession) commitSendExternal() { _ = ss.CommitCapture(DestExternalApp) }
+
+// commitManualSaveAsAsync opens the native OS Save As dialog; when HideOnManualSave is enabled,
+// hides the overlay first so file-dialog helpers attach cleanly. Cancelling restores the overlay
+// with selection, annotations, and active tool intact without polluting history (C26/C28).
+func (ss *snipOverlaySession) commitManualSaveAsAsync() {
+	cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
 	hideOverlay := true
 	defaultDir := ""
 	if ss.host != nil {
@@ -2223,6 +2537,7 @@ func (ss *snipOverlaySession) commitManualSaveAs() {
 			Title:       i18n.T("另存截图为", "Save Screenshot As"),
 			DefaultPath: defaultPath,
 		})
+		savedOK := false
 		if err == nil && strings.TrimSpace(chosen) != "" {
 			dir := filepath.Dir(chosen)
 			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(chosen)), ".")
@@ -2230,61 +2545,33 @@ func (ss *snipOverlaySession) commitManualSaveAs() {
 			if ext == "" {
 				ext = "png"
 			}
-			_, _ = screencap.SaveImage(cropped, dir, base, ext)
-			if ss.onTestComplete != nil {
-				ss.onTestComplete("save_as", cropped, screenRect)
+			if _, saveErr := screencap.SaveImage(cropped, dir, base, ext); saveErr == nil {
+				savedOK = true
 			}
 		}
+		finish := func() {
+			if savedOK {
+				ss.recordCommitSideEffects(cropped, targetDIP, imgRect, DestManualSaveAs)
+				if ss.onTestComplete != nil {
+					ss.onTestComplete("save_as", cropped, screenRect)
+				}
+				ss.closeOverlay()
+				return
+			}
+			// User cancelled or save failed: restore overlay state (selection, annotations, active tool) intact (C26).
+			if hideOverlay && ss.win != nil && !ss.win.IsDestroyed() {
+				ss.win.Show()
+				ss.win.Focus()
+			}
+			ss.requestRepaint()
+			ss.bumpToolbar()
+		}
 		if ss.win != nil && !ss.win.IsDestroyed() {
-			ss.win.Update(ss.closeOverlay)
+			ss.win.Update(finish)
 		} else {
-			ss.closeOverlay()
+			finish()
 		}
 	}()
-}
-
-func (ss *snipOverlaySession) commitNativeShare() {
-	cropped, screenRect := ss.cropFinalSelection()
-	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-	outPath, err := screencap.SaveImage(cropped, tmpDir, "Share_{date}_{time}", "png")
-	if err == nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			_ = screencap.ShareImageNative(ctx, outPath, "myL4uncher Screenshot")
-		}()
-	}
-	if ss.onTestComplete != nil {
-		ss.onTestComplete("share", cropped, screenRect)
-	}
-	ss.closeOverlay()
-}
-
-func (ss *snipOverlaySession) commitSendExternal() {
-	cmdTpl := ss.cliExternalCmd
-	if cmdTpl == "" && ss.host != nil && ss.host.deps.ConfigStore != nil {
-		cfg := ss.host.deps.ConfigStore.Get()
-		cmdTpl = cfg.ScreenshotExtCmd
-		if cmdTpl == "" && len(cfg.Screenshot.ExternalApps) > 0 {
-			cmdTpl = cfg.Screenshot.ExternalApps[0].Command
-		}
-	}
-	if strings.TrimSpace(cmdTpl) == "" {
-		ss.statusBanner = i18n.T("请先在设置中配置外部程序命令", "Configure external app command in Settings")
-		ss.requestRepaint()
-		return
-	}
-	cropped, screenRect := ss.cropFinalSelection()
-	tmpDir := filepath.Join(os.TempDir(), "myl4uncher-captures")
-	if outPath, err := screencap.SaveImage(cropped, tmpDir, "Send_{date}_{time}", "png"); err == nil {
-		go func() {
-			_ = screencap.SendToExternalApp(context.Background(), outPath, cmdTpl)
-		}()
-	}
-	if ss.onTestComplete != nil {
-		ss.onTestComplete("external", cropped, screenRect)
-	}
-	ss.closeOverlay()
 }
 
 func (ss *snipOverlaySession) runQuickOCR() {
@@ -2430,16 +2717,28 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 		}
 	}
 
-	// 3. Selected existing annotation frame with 8 resize handles + top rotation knob
+	// 3. Selected existing annotation handles: 2 circular endpoints for Line/Arrow, or 8 handles + rotation knob for shapes.
 	if sel := ss.doc.Selected(); sel != nil {
-		if annBox, ok := ss.selectedAnnDIPBox(); ok {
+		if (sel.Tool == screencap.ToolLine || sel.Tool == screencap.ToolArrow) && len(sel.Points) >= 2 {
+			for i := 0; i < 2; i++ {
+				pt := ss.imageToDIP(sel.Points[i])
+				var ep ui.Path
+				ep.Circle(r.X+pt.X, r.Y+pt.Y, 5)
+				p.FillPath(&ep, s.RGB(255, 255, 255))
+				p.StrokePath(&ep, 1.8, accent)
+			}
+		} else if annBox, ok := ss.selectedAnnDIPBox(); ok {
 			scrBox := ui.Rect{X: r.X + annBox.X, Y: r.Y + annBox.Y, W: annBox.W, H: annBox.H}
 			p.StrokeDashed(scrBox, accent, 0, 1.5)
 			for _, pt := range [][2]float32{
 				{scrBox.X, scrBox.Y},
+				{scrBox.X + scrBox.W*0.5, scrBox.Y},
 				{scrBox.X + scrBox.W, scrBox.Y},
+				{scrBox.X + scrBox.W, scrBox.Y + scrBox.H*0.5},
 				{scrBox.X + scrBox.W, scrBox.Y + scrBox.H},
+				{scrBox.X + scrBox.W*0.5, scrBox.Y + scrBox.H},
 				{scrBox.X, scrBox.Y + scrBox.H},
+				{scrBox.X, scrBox.Y + scrBox.H*0.5},
 			} {
 				hr := ui.Rect{X: pt[0] - 3.5, Y: pt[1] - 3.5, W: 7, H: 7}
 				p.Fill(hr, s.RGB(255, 255, 255), 0)
@@ -2448,10 +2747,14 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 			if screencap.CanRotate(sel.Tool) {
 				rx := scrBox.X + scrBox.W*0.5
 				ry := scrBox.Y - 22
-				p.Line(rx, scrBox.Y, rx, ry+5, 1.5, accent)
-				knob := ui.Rect{X: rx - 5, Y: ry - 5, W: 10, H: 10}
-				p.Fill(knob, accent, 5)
-				p.Border(knob, s.RGB(255, 255, 255), 1.2, 5)
+				var stem ui.Path
+				stem.MoveTo(rx, scrBox.Y)
+				stem.LineTo(rx, ry+5)
+				p.StrokePath(&stem, 1.5, accent)
+				var knob ui.Path
+				knob.Circle(rx, ry, 5)
+				p.FillPath(&knob, accent)
+				p.StrokePath(&knob, 1.2, s.RGB(255, 255, 255))
 			}
 		}
 	}
@@ -2459,6 +2762,11 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 	// 4. Live In-Progress Annotation Stroke Preview
 	if ss.gesture == gestureDrawAnn || ss.gesture == gesturePolyline {
 		ss.drawLiveAnnotationPreview(p, r)
+	}
+
+	// 4b. Live Circular Brush Cursor Ring for Pencil & Freehand Eraser/Marker/Mosaic/Blur
+	if ss.selLocked && ss.hasMouse && ss.isFreehandPaintTool(ss.activeTool) && rectContains(ss.selRect, ss.mouseX, ss.mouseY) {
+		ss.drawBrushCursor(p, r)
 	}
 
 	// 5. Top-Left Size, Unit, Element Hierarchy & Status Badge on Target
@@ -2515,6 +2823,137 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 	}
 }
 
+func (ss *snipOverlaySession) drawBrushCursor(p *ui.Painter, r ui.Rect) {
+	cx := r.X + ss.mouseX
+	cy := r.Y + ss.mouseY
+	rad := float32(ss.brushDiameterDIP(ss.activeTool) * 0.5)
+	if rad < 3 {
+		rad = 3
+	}
+	var outer ui.Path
+	outer.Circle(cx, cy, rad)
+	p.StrokePath(&outer, 2.0, s.RGBA(255, 255, 255, 0.92))
+	var inner ui.Path
+	inner.Circle(cx, cy, max(1.5, rad-1.0))
+	if ss.activeTool == screencap.ToolEraser {
+		p.StrokePath(&inner, 1.2, s.RGBA(18, 22, 32, 0.9))
+	} else {
+		c := ss.pal.ColorForTool(ss.activeTool)
+		p.StrokePath(&inner, 1.2, s.RGBA(c.R, c.G, c.B, 0.95))
+	}
+}
+
+func drawLiveArrowHead(p *ui.Painter, tipX, tipY, ang float64, headLen, strokeW float32, st screencap.ArrowStyle, col s.Color) {
+	hl := float64(headLen)
+	halfW := hl * 0.42
+	bx := tipX - hl*math.Cos(ang)
+	by := tipY - hl*math.Sin(ang)
+	nx := -math.Sin(ang)
+	ny := math.Cos(ang)
+
+	switch st {
+	case screencap.ArrowOpen:
+		var wing ui.Path
+		wing.MoveTo(float32(bx+nx*halfW), float32(by+ny*halfW))
+		wing.LineTo(float32(tipX), float32(tipY))
+		wing.LineTo(float32(bx-nx*halfW), float32(by-ny*halfW))
+		p.StrokePath(&wing, max(1.5, strokeW), col)
+	case screencap.ArrowDiamond:
+		midX := tipX - hl*0.5*math.Cos(ang)
+		midY := tipY - hl*0.5*math.Sin(ang)
+		var tri ui.Path
+		tri.MoveTo(float32(tipX), float32(tipY))
+		tri.LineTo(float32(midX+nx*halfW*0.85), float32(midY+ny*halfW*0.85))
+		tri.LineTo(float32(bx), float32(by))
+		tri.LineTo(float32(midX-nx*halfW*0.85), float32(midY-ny*halfW*0.85))
+		tri.Close()
+		p.FillPath(&tri, col)
+	case screencap.ArrowCircle:
+		var circ ui.Path
+		circ.Circle(float32(tipX-hl*0.35*math.Cos(ang)), float32(tipY-hl*0.35*math.Sin(ang)), float32(hl*0.38))
+		p.FillPath(&circ, col)
+	case screencap.ArrowHollow:
+		var tri ui.Path
+		tri.MoveTo(float32(tipX), float32(tipY))
+		tri.LineTo(float32(bx+nx*halfW), float32(by+ny*halfW))
+		tri.LineTo(float32(bx-nx*halfW), float32(by-ny*halfW))
+		tri.Close()
+		p.StrokePath(&tri, max(1.5, strokeW*0.85), col)
+	case screencap.ArrowStealth:
+		notchX := tipX - hl*0.72*math.Cos(ang)
+		notchY := tipY - hl*0.72*math.Sin(ang)
+		var tri ui.Path
+		tri.MoveTo(float32(tipX), float32(tipY))
+		tri.LineTo(float32(bx+nx*halfW), float32(by+ny*halfW))
+		tri.LineTo(float32(notchX), float32(notchY))
+		tri.LineTo(float32(bx-nx*halfW), float32(by-ny*halfW))
+		tri.Close()
+		p.FillPath(&tri, col)
+	case screencap.ArrowBlock:
+		var tri ui.Path
+		tri.MoveTo(float32(tipX), float32(tipY))
+		tri.LineTo(float32(bx+nx*halfW*1.15), float32(by+ny*halfW*1.15))
+		tri.LineTo(float32(bx-nx*halfW*1.15), float32(by-ny*halfW*1.15))
+		tri.Close()
+		p.FillPath(&tri, col)
+	default: // ArrowClassic
+		var tri ui.Path
+		tri.MoveTo(float32(tipX), float32(tipY))
+		tri.LineTo(float32(bx+nx*halfW), float32(by+ny*halfW))
+		tri.LineTo(float32(bx-nx*halfW), float32(by-ny*halfW))
+		tri.Close()
+		p.FillPath(&tri, col)
+	}
+}
+
+func drawLiveArrowOrLine(p *ui.Painter, x0, y0, x1, y1, w float32, col s.Color, pat screencap.StrokePattern, isArrow bool, aStyle screencap.ArrowStyle, aDir screencap.ArrowDirection) {
+	dx := float64(x1 - x0)
+	dy := float64(y1 - y0)
+	dist := math.Hypot(dx, dy)
+	if dist < 1.0 {
+		return
+	}
+	ang := math.Atan2(dy, dx)
+	headLen := max(float32(12), w*3.8)
+	if float64(headLen) > dist*0.55 {
+		headLen = float32(dist * 0.55)
+	}
+
+	sx0, sy0, sx1, sy1 := float64(x0), float64(y0), float64(x1), float64(y1)
+	drawFwd := isArrow && (aDir == screencap.ArrowForward || aDir == screencap.ArrowBidirectional || aDir == "")
+	drawRev := isArrow && (aDir == screencap.ArrowReverse || aDir == screencap.ArrowBidirectional)
+	shorten := float64(headLen) * 0.72
+	if aStyle == screencap.ArrowOpen {
+		shorten = float64(w) * 0.5
+	}
+	if drawFwd && dist > shorten+2 {
+		sx1 -= shorten * math.Cos(ang)
+		sy1 -= shorten * math.Sin(ang)
+	}
+	if drawRev && dist > shorten+2 {
+		sx0 += shorten * math.Cos(ang)
+		sy0 += shorten * math.Sin(ang)
+	}
+
+	var shaft ui.Path
+	shaft.MoveTo(float32(sx0), float32(sy0))
+	shaft.LineTo(float32(sx1), float32(sy1))
+	switch pat {
+	case screencap.PatternDashed:
+		shaft.Dash(0, max(6, w*3.2), max(4, w*2.2))
+	case screencap.PatternDotted:
+		shaft.Dash(0, max(1.5, w*0.9), max(4, w*2.2))
+	}
+	p.StrokePath(&shaft, max(1.5, w), col)
+
+	if drawFwd {
+		drawLiveArrowHead(p, float64(x1), float64(y1), ang, headLen, w, aStyle, col)
+	}
+	if drawRev {
+		drawLiveArrowHead(p, float64(x0), float64(y0), ang+math.Pi, headLen, w, aStyle, col)
+	}
+}
+
 func (ss *snipOverlaySession) drawLiveAnnotationPreview(p *ui.Painter, r ui.Rect) {
 	c := ss.pal.ColorForTool(ss.activeTool)
 	sc := s.RGBA(c.R, c.G, c.B, float32(c.A)/255.0)
@@ -2522,6 +2961,28 @@ func (ss *snipOverlaySession) drawLiveAnnotationPreview(p *ui.Painter, r ui.Rect
 	x0, y0 := r.X+ss.pressX, r.Y+ss.pressY
 	x1, y1 := r.X+ss.currX, r.Y+ss.currY
 	box := ui.Rect{X: min(x0, x1), Y: min(y0, y1), W: float32(math.Abs(float64(x1 - x0))), H: float32(math.Abs(float64(y1 - y0)))}
+	sh := ss.brushShapeFor(ss.activeTool)
+
+	buildStrokePath := func(extraEnd bool) (*ui.Path, int) {
+		sx, sy := ss.imageScale()
+		if sx <= 0 || sy <= 0 || len(ss.drawPoints) == 0 {
+			return nil, 0
+		}
+		var path ui.Path
+		p0x := r.X + float32(ss.drawPoints[0].X/sx)
+		p0y := r.Y + float32(ss.drawPoints[0].Y/sy)
+		path.MoveTo(p0x, p0y)
+		count := 1
+		for _, pt := range ss.drawPoints[1:] {
+			path.LineTo(r.X+float32(pt.X/sx), r.Y+float32(pt.Y/sy))
+			count++
+		}
+		if extraEnd {
+			path.LineTo(x1, y1)
+			count++
+		}
+		return &path, count
+	}
 
 	switch ss.activeTool {
 	case screencap.ToolRect, screencap.ToolRoundRect:
@@ -2548,55 +3009,65 @@ func (ss *snipOverlaySession) drawLiveAnnotationPreview(p *ui.Painter, r ui.Rect
 			p.Border(box, sc, w, rad)
 		}
 	case screencap.ToolMarker:
-		if ss.brushShape == screencap.BrushFreehand && len(ss.drawPoints) >= 2 {
-			sx, sy := ss.imageScale()
-			if sx > 0 && sy > 0 {
-				pts := make([][2]float32, len(ss.drawPoints))
-				for i, pt := range ss.drawPoints {
-					pts[i] = [2]float32{r.X + float32(pt.X/sx), r.Y + float32(pt.Y/sy)}
+		if sh == screencap.BrushFreehand {
+			bw := float32(ss.brushDiameterDIP(screencap.ToolMarker))
+			if path, cnt := buildStrokePath(false); path != nil {
+				if cnt == 1 {
+					var dot ui.Path
+					dot.Circle(x0, y0, bw*0.5)
+					p.FillPath(&dot, s.RGBA(c.R, c.G, c.B, 0.42))
+				} else {
+					p.StrokePath(path, bw, s.RGBA(c.R, c.G, c.B, 0.42))
 				}
-				p.StrokePolyline(pts, max(10, w*2.2), s.RGBA(c.R, c.G, c.B, 0.42))
 			}
 		} else {
 			rad := float32(0)
-			if ss.brushShape == screencap.BrushEllipse {
+			if sh == screencap.BrushEllipse {
 				rad = min(box.W, box.H) * 0.5
 			}
 			p.Fill(box, s.RGBA(c.R, c.G, c.B, 0.42), rad)
 		}
 	case screencap.ToolMosaic, screencap.ToolBlur, screencap.ToolMagnify, screencap.ToolEraser:
-		if ss.brushShape == screencap.BrushFreehand && len(ss.drawPoints) >= 2 {
-			sx, sy := ss.imageScale()
-			if sx > 0 && sy > 0 {
-				pts := make([][2]float32, len(ss.drawPoints))
-				for i, pt := range ss.drawPoints {
-					pts[i] = [2]float32{r.X + float32(pt.X/sx), r.Y + float32(pt.Y/sy)}
+		if sh == screencap.BrushFreehand {
+			bw := float32(ss.brushDiameterDIP(ss.activeTool))
+			col := s.RGBA(56, 189, 248, 0.42)
+			if ss.activeTool == screencap.ToolEraser {
+				col = s.RGBA(255, 255, 255, 0.55)
+			}
+			if path, cnt := buildStrokePath(false); path != nil {
+				if cnt == 1 {
+					var dot ui.Path
+					dot.Circle(x0, y0, bw*0.5)
+					p.FillPath(&dot, col)
+				} else {
+					p.StrokePath(path, bw, col)
 				}
-				p.StrokePolyline(pts, max(8, w*2), s.Palette.Accent)
 			}
 		} else {
 			rad := float32(0)
-			if ss.brushShape == screencap.BrushEllipse {
+			if sh == screencap.BrushEllipse {
 				rad = min(box.W, box.H) * 0.5
 			}
 			p.StrokeDashed(box, s.Palette.Accent, rad, 1.5)
 		}
-	case screencap.ToolLine, screencap.ToolArrow:
-		p.Line(x0, y0, x1, y1, w, sc)
+	case screencap.ToolLine:
+		drawLiveArrowOrLine(p, x0, y0, x1, y1, w, sc, ss.pattern, false, ss.arrowStyle, ss.arrowDir)
+	case screencap.ToolArrow:
+		drawLiveArrowOrLine(p, x0, y0, x1, y1, w, sc, ss.pattern, true, ss.arrowStyle, ss.arrowDir)
 	case screencap.ToolPencil, screencap.ToolPolyline:
-		if len(ss.drawPoints) >= 1 {
-			sx, sy := ss.imageScale()
-			if sx > 0 && sy > 0 {
-				pts := make([][2]float32, 0, len(ss.drawPoints)+1)
-				for _, pt := range ss.drawPoints {
-					pts = append(pts, [2]float32{r.X + float32(pt.X/sx), r.Y + float32(pt.Y/sy)})
-				}
-				if ss.gesture == gesturePolyline {
-					pts = append(pts, [2]float32{x1, y1})
-				}
-				if len(pts) >= 2 {
-					p.StrokePolyline(pts, w, sc)
-				}
+		if path, cnt := buildStrokePath(ss.gesture == gesturePolyline); path != nil {
+			switch ss.pattern {
+			case screencap.PatternDashed:
+				path.Dash(0, max(6, w*3.2), max(4, w*2.2))
+			case screencap.PatternDotted:
+				path.Dash(0, max(1.5, w*0.9), max(4, w*2.2))
+			}
+			if cnt == 1 {
+				var dot ui.Path
+				dot.Circle(x0, y0, max(1.5, w*0.5))
+				p.FillPath(&dot, sc)
+			} else {
+				p.StrokePath(path, max(1.5, w), sc)
 			}
 		}
 	}

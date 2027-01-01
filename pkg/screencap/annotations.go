@@ -426,11 +426,21 @@ func (d *Document) Add(a Annotation) Annotation {
 		a.ArrowDirection = ArrowForward
 	}
 	if a.BrushShape == "" {
-		a.BrushShape = BrushRect
+		switch a.Tool {
+		case ToolMarker, ToolMosaic, ToolBlur, ToolEraser:
+			a.BrushShape = BrushFreehand
+		default:
+			a.BrushShape = BrushRect
+		}
 	}
 	d.Annotations = append(d.Annotations, a)
 	d.SelectedID = a.ID
 	return a
+}
+
+// BeginEdit snapshots the current document once at the start of an interactive drag/resize/rotate gesture.
+func (d *Document) BeginEdit() {
+	d.pushUndo()
 }
 
 // Update replaces an existing annotation by ID for re-editing, moving, resizing, or rotating.
@@ -450,6 +460,16 @@ func (d *Document) MoveBy(id int, dx, dy float64) bool {
 	for i := range d.Annotations {
 		if d.Annotations[i].ID == id {
 			d.pushUndo()
+			return d.MoveByNoUndo(id, dx, dy)
+		}
+	}
+	return false
+}
+
+// MoveByNoUndo shifts an annotation during an active drag after BeginEdit.
+func (d *Document) MoveByNoUndo(id int, dx, dy float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
 			d.Annotations[i].X += dx
 			d.Annotations[i].Y += dy
 			for j := range d.Annotations[i].Points {
@@ -467,6 +487,16 @@ func (d *Document) Resize(id int, x, y, w, h float64) bool {
 	for i := range d.Annotations {
 		if d.Annotations[i].ID == id {
 			d.pushUndo()
+			return d.ResizeNoUndo(id, x, y, w, h)
+		}
+	}
+	return false
+}
+
+// ResizeNoUndo updates bounding box during an active resize gesture after BeginEdit.
+func (d *Document) ResizeNoUndo(id int, x, y, w, h float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
 			a := &d.Annotations[i]
 			oldX0, oldY0, oldX1, oldY1 := AnnotationBounds(*a)
 			oldW, oldH := oldX1-oldX0, oldY1-oldY0
@@ -479,6 +509,28 @@ func (d *Document) Resize(id int, x, y, w, h float64) bool {
 				}
 			}
 			a.X, a.Y, a.W, a.H = x, y, w, h
+			return true
+		}
+	}
+	return false
+}
+
+// SetEndpointNoUndo moves a single endpoint (0 = start, 1 = end) of a Line or Arrow annotation.
+func (d *Document) SetEndpointNoUndo(id, idx int, pt PointF) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			a := &d.Annotations[i]
+			if len(a.Points) < 2 {
+				a.Points = []PointF{{X: a.X, Y: a.Y}, {X: a.X + a.W, Y: a.Y + a.H}}
+			}
+			if idx < 0 || idx >= len(a.Points) {
+				return false
+			}
+			a.Points[idx] = pt
+			a.X = a.Points[0].X
+			a.Y = a.Points[0].Y
+			a.W = a.Points[len(a.Points)-1].X - a.Points[0].X
+			a.H = a.Points[len(a.Points)-1].Y - a.Points[0].Y
 			return true
 		}
 	}
@@ -508,6 +560,20 @@ func (d *Document) SetRotation(id int, deg float64) bool {
 				return false
 			}
 			d.pushUndo()
+			d.Annotations[i].RotationDeg = math.Mod(deg, 360)
+			return true
+		}
+	}
+	return false
+}
+
+// SetRotationNoUndo updates rotation angle during an active drag after BeginEdit.
+func (d *Document) SetRotationNoUndo(id int, deg float64) bool {
+	for i := range d.Annotations {
+		if d.Annotations[i].ID == id {
+			if !CanRotate(d.Annotations[i].Tool) {
+				return false
+			}
 			d.Annotations[i].RotationDeg = math.Mod(deg, 360)
 			return true
 		}
@@ -555,7 +621,9 @@ func (d *Document) Undo() bool {
 	d.redoStack = append(d.redoStack, cloneAnnotations(d.Annotations))
 	d.Annotations = d.undoStack[len(d.undoStack)-1]
 	d.undoStack = d.undoStack[:len(d.undoStack)-1]
-	d.SelectedID = 0
+	if d.Selected() == nil {
+		d.SelectedID = 0
+	}
 	return true
 }
 
@@ -567,7 +635,9 @@ func (d *Document) Redo() bool {
 	d.undoStack = append(d.undoStack, cloneAnnotations(d.Annotations))
 	d.Annotations = d.redoStack[len(d.redoStack)-1]
 	d.redoStack = d.redoStack[:len(d.redoStack)-1]
-	d.SelectedID = 0
+	if d.Selected() == nil {
+		d.SelectedID = 0
+	}
 	return true
 }
 

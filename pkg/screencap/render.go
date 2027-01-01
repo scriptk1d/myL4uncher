@@ -384,9 +384,12 @@ func fillShapeEllipse(img *image.NRGBA, a Annotation, c color.NRGBA) {
 }
 
 func pointInAnnotationMask(a Annotation, x, y int) bool {
-	if a.BrushShape == BrushFreehand && len(a.Points) >= 2 {
-		rad := math.Max(10, a.StrokeWidth*1.6)
+	if a.BrushShape == BrushFreehand && len(a.Points) >= 1 {
+		rad := math.Max(5, a.StrokeWidth*0.5)
 		fx, fy := float64(x), float64(y)
+		if len(a.Points) == 1 {
+			return math.Hypot(fx-a.Points[0].X, fy-a.Points[0].Y) <= rad
+		}
 		for i := 0; i < len(a.Points)-1; i++ {
 			if distPointToSegment(fx, fy, a.Points[i].X, a.Points[i].Y, a.Points[i+1].X, a.Points[i+1].Y) <= rad {
 				return true
@@ -413,9 +416,9 @@ func pointInAnnotationMask(a Annotation, x, y int) bool {
 }
 
 func maskBounds(a Annotation) (float64, float64, float64, float64) {
-	if a.BrushShape == BrushFreehand && len(a.Points) >= 2 {
+	if a.BrushShape == BrushFreehand && len(a.Points) >= 1 {
 		x0, y0, x1, y1 := AnnotationBounds(a)
-		pad := math.Max(12, a.StrokeWidth*2.0)
+		pad := math.Max(6, a.StrokeWidth*0.55)
 		return x0 - pad, y0 - pad, x1 + pad, y1 + pad
 	}
 	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
@@ -534,15 +537,49 @@ func applyEraserRegion(dst, orig *image.NRGBA, a Annotation) {
 	if orig == nil {
 		return
 	}
+	b := dst.Bounds().Intersect(orig.Bounds())
+	if b.Empty() {
+		return
+	}
+	if a.BrushShape == BrushFreehand && len(a.Points) >= 1 {
+		rad := math.Max(5, a.StrokeWidth*0.5)
+		r2 := rad * rad
+		stampDisc := func(cx, cy float64) {
+			minX := clampInt(int(math.Floor(cx-rad)), b.Min.X, b.Max.X-1)
+			maxX := clampInt(int(math.Ceil(cx+rad)), b.Min.X, b.Max.X-1)
+			minY := clampInt(int(math.Floor(cy-rad)), b.Min.Y, b.Max.Y-1)
+			maxY := clampInt(int(math.Ceil(cy+rad)), b.Min.Y, b.Max.Y-1)
+			for y := minY; y <= maxY; y++ {
+				dy := float64(y) - cy
+				for x := minX; x <= maxX; x++ {
+					dx := float64(x) - cx
+					if dx*dx+dy*dy <= r2 {
+						dst.SetNRGBA(x, y, orig.NRGBAAt(x, y))
+					}
+				}
+			}
+		}
+		stampDisc(a.Points[0].X, a.Points[0].Y)
+		step := math.Max(1.5, rad*0.35)
+		for i := 0; i < len(a.Points)-1; i++ {
+			p0, p1 := a.Points[i], a.Points[i+1]
+			dist := math.Hypot(p1.X-p0.X, p1.Y-p0.Y)
+			n := max(1, int(math.Ceil(dist/step)))
+			for k := 1; k <= n; k++ {
+				t := float64(k) / float64(n)
+				stampDisc(p0.X+(p1.X-p0.X)*t, p0.Y+(p1.Y-p0.Y)*t)
+			}
+		}
+		return
+	}
 	x0, y0, x1, y1 := maskBounds(a)
-	b := dst.Bounds()
 	minX := clampInt(int(math.Floor(x0)), b.Min.X, b.Max.X-1)
 	maxX := clampInt(int(math.Ceil(x1)), b.Min.X, b.Max.X-1)
 	minY := clampInt(int(math.Floor(y0)), b.Min.Y, b.Max.Y-1)
 	maxY := clampInt(int(math.Ceil(y1)), b.Min.Y, b.Max.Y-1)
 	for y := minY; y <= maxY; y++ {
 		for x := minX; x <= maxX; x++ {
-			if pointInAnnotationMask(a, x, y) && image.Pt(x, y).In(orig.Bounds()) {
+			if pointInAnnotationMask(a, x, y) {
 				dst.SetNRGBA(x, y, orig.NRGBAAt(x, y))
 			}
 		}

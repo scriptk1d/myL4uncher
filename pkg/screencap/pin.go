@@ -1,19 +1,25 @@
 package screencap
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
+	"image/gif"
+	"math"
 	"strings"
 	"sync"
 	"time"
 )
 
-// PinKind differentiates image pins, text cards, file cards, and editable color cards.
+// PinKind differentiates image pins, animated GIF pins, text cards, file cards, and editable color cards.
 type PinKind string
 
 const (
 	PinImage     PinKind = "image"
+	PinGIF       PinKind = "gif"
 	PinText      PinKind = "text"
 	PinFile      PinKind = "file"
 	PinColorCard PinKind = "color_card"
@@ -26,11 +32,18 @@ type PinItem struct {
 	Title         string
 	Group         string
 	SourceImage   *image.NRGBA
+	Doc           *Document // Shared annotation document pipeline (P21)
 	ColorCard     color.NRGBA
+	ColorFormat   string // "hex", "hexa", "rgb", "rgba", "hsl" (P18)
 	TextContent   string
 	FilePaths     []string
+	Frames        []*image.NRGBA  // Decoded composite GIF frames (P19)
+	FrameDelays   []time.Duration // Per-frame GIF delays (P19)
+	FrameIdx      int
+	AnimPaused    bool
+	AnimSpeed     float64 // 0.25 .. 4.0 (default 1.0)
 	AlwaysOnTop   bool
-	AllWorkspaces bool // True = visible across all virtual desktops
+	AllWorkspaces bool    // True = visible across all virtual desktops
 	Opacity       float64 // 0.10 .. 1.00
 	ZoomPct       int     // 10 .. 500
 	RotationSteps int     // 0, 1, 2, 3 (multiples of 90 deg CW)
@@ -43,6 +56,14 @@ type PinItem struct {
 	ThumbnailFree bool // True = free-size thumbnail; false = fixed-size thumbnail
 	ThumbnailW    int  // 0 = fixed default 160px; >0 = custom thumbnail width
 	ThumbnailH    int
+	FreeThumbW    int // Per-pin remembered free thumbnail dimensions (P07)
+	FreeThumbH    int
+	HasPreThumb   bool
+	PreThumbX     int
+	PreThumbY     int
+	PreThumbW     int
+	PreThumbH     int
+	PreThumbZoom  int
 	AlphaBgMode   AlphaBackgroundMode
 	CropRect      image.Rectangle
 	ScreenX       int
@@ -55,19 +76,82 @@ type PinItem struct {
 	CreatedAt     time.Time
 }
 
-// EffectiveImage computes the transformed image for display or export.
-func (p *PinItem) EffectiveImage() *image.NRGBA {
-	var base *image.NRGBA
+// Document returns the pin's shared annotation Document, initializing it lazily from SourceImage.
+func (p *PinItem) Document() *Document {
+	if p == nil {
+		return nil
+	}
+	if p.Doc == nil {
+		base := p.rawBaseImage()
+		p.Doc = NewDocument(base)
+	}
+	return p.Doc
+}
+
+// FormattedColor returns the editable color card's formatted string according to ColorFormat (P18).
+func (p *PinItem) FormattedColor() string {
+	if p == nil {
+		return ""
+	}
+	return FormatColor(p.ColorCard, p.ColorFormat)
+}
+
+// SetColorText parses raw color text and updates ColorCard, ColorFormat, and Title atomically (P18).
+func (p *PinItem) SetColorText(raw string) bool {
+	if p == nil {
+		return false
+	}
+	c, fmtName, ok := ParseColorText(raw)
+	if !ok {
+		return false
+	}
+	p.ColorCard = c
+	p.ColorFormat = fmtName
+	p.Title = FormatColor(c, fmtName)
+	return true
+}
+
+func (p *PinItem) rawBaseImage() *image.NRGBA {
 	switch p.Kind {
 	case PinColorCard:
-		base = RenderColorCard(p.ColorCard, 260, 156)
-	default:
-		if p.SourceImage == nil {
-			base = NewWhiteboard(240, 160, color.NRGBA{R: 32, G: 36, B: 48, A: 255})
-		} else {
-			base = CloneNRGBA(p.SourceImage)
+		return RenderColorCard(p.ColorCard, 260, 156)
+	case PinGIF:
+		if len(p.Frames) > 0 {
+			idx := ((p.FrameIdx % len(p.Frames)) + len(p.Frames)) % len(p.Frames)
+			return CloneNRGBA(p.Frames[idx])
 		}
 	}
+	if p.SourceImage == nil {
+		return NewWhiteboard(240, 160, color.NRGBA{R: 32, G: 36, B: 48, A: 255})
+	}
+	return CloneNRGBA(p.SourceImage)
+}
+
+// renderedUnscaled returns the current image after shared Document annotations (before crop/transform/bg/zoom).
+func (p *PinItem) renderedUnscaled() *image.NRGBA {
+	if p.Kind == PinColorCard {
+		return RenderColorCard(p.ColorCard, 260, 156)
+	}
+	if p.Kind == PinGIF && len(p.Frames) > 0 {
+		idx := ((p.FrameIdx % len(p.Frames)) + len(p.Frames)) % len(p.Frames)
+		frame := CloneNRGBA(p.Frames[idx])
+		if p.Doc != nil && len(p.Doc.Annotations) > 0 {
+			tmp := NewDocument(frame)
+			tmp.Annotations = append([]Annotation(nil), p.Doc.Annotations...)
+			return tmp.Render()
+		}
+		return frame
+	}
+	if p.Doc != nil && len(p.Doc.Annotations) > 0 {
+		return p.Doc.Render()
+	}
+	return p.rawBaseImage()
+}
+
+// ExportImage renders the pin at full resolution with annotations, non-destructive crop,
+// rotation/flip, and grayscale/invert filters. Alpha background compositing is opt-in (default false, P14).
+func (p *PinItem) ExportImage(includeAlphaBg bool) *image.NRGBA {
+	base := p.renderedUnscaled()
 	if !p.CropRect.Empty() {
 		base = Crop(base, p.CropRect)
 	}
@@ -87,6 +171,15 @@ func (p *PinItem) EffectiveImage() *image.NRGBA {
 	if p.Inverted {
 		base = InvertColors(base)
 	}
+	if includeAlphaBg && p.AlphaBgMode != "" && p.AlphaBgMode != AlphaBgTransparent {
+		base = CompositeAlphaBackground(base, p.AlphaBgMode)
+	}
+	return base
+}
+
+// DisplayImage computes the display-ready image (including display-only AlphaBgMode and Thumbnail/Zoom scaling).
+func (p *PinItem) DisplayImage() *image.NRGBA {
+	base := p.ExportImage(false)
 	if p.AlphaBgMode != "" && p.AlphaBgMode != AlphaBgTransparent {
 		base = CompositeAlphaBackground(base, p.AlphaBgMode)
 	}
@@ -105,14 +198,138 @@ func (p *PinItem) EffectiveImage() *image.NRGBA {
 	return base
 }
 
-// PinManager manages floating pin items, groups, Solo mode, and multi-select batch operations.
+// EffectiveImage computes the transformed display image for pin window rendering.
+func (p *PinItem) EffectiveImage() *image.NRGBA {
+	return p.DisplayImage()
+}
+
+// WindowToSourcePoint inverse-maps a window pixel (wx, wy) inside (winW x winH) back through
+// zoom/thumbnail -> flip -> 90-degree rotation -> non-destructive crop into the pin's uncropped source coordinates (P03/P08/P21).
+func (p *PinItem) WindowToSourcePoint(wx, wy, winW, winH int) (image.Point, bool) {
+	if p == nil || winW <= 0 || winH <= 0 || wx < 0 || wy < 0 || wx >= winW || wy >= winH {
+		return image.Point{}, false
+	}
+	src := p.renderedUnscaled()
+	sb := src.Bounds()
+	crop := sb
+	if !p.CropRect.Empty() {
+		clamped := p.CropRect.Canon().Intersect(sb)
+		if !clamped.Empty() {
+			crop = clamped
+		}
+	}
+	cw, ch := crop.Dx(), crop.Dy()
+	steps := ((p.RotationSteps % 4) + 4) % 4
+	rotW, rotH := cw, ch
+	if steps%2 != 0 {
+		rotW, rotH = ch, cw
+	}
+	// Map window space -> transformed (post-rotate, post-flip) pixel space.
+	u := (float64(wx) + 0.5) * float64(rotW) / float64(winW)
+	v := (float64(wy) + 0.5) * float64(rotH) / float64(winH)
+	tx := clampInt(int(math.Floor(u)), 0, rotW-1)
+	ty := clampInt(int(math.Floor(v)), 0, rotH-1)
+	// Undo vertical / horizontal flip (applied after rotation).
+	if p.FlipV {
+		ty = rotH - 1 - ty
+	}
+	if p.FlipH {
+		tx = rotW - 1 - tx
+	}
+	// Undo steps * 90° CW rotation: Rotate90CW maps (x, y) -> (H-1-y, x).
+	var cx, cy int
+	switch steps {
+	case 0:
+		cx, cy = tx, ty
+	case 1:
+		// (x, y) -> (ch-1-y, x) => x = ty, y = ch-1-tx
+		cx, cy = ty, ch-1-tx
+	case 2:
+		cx, cy = cw-1-tx, ch-1-ty
+	case 3:
+		// 270 CW = 90 CCW: (x, y) -> (y, cw-1-x) => x = cw-1-ty, y = tx
+		cx, cy = cw-1-ty, tx
+	}
+	return image.Pt(crop.Min.X+cx, crop.Min.Y+cy), true
+}
+
+// SampleSourcePixel samples the pin's un-dimmed rendered pixel at window coordinates (wx, wy),
+// unaffected by window opacity or display-only alpha background preview (P21).
+func (p *PinItem) SampleSourcePixel(wx, wy, winW, winH int) (ColorSample, image.Point, bool) {
+	pt, ok := p.WindowToSourcePoint(wx, wy, winW, winH)
+	if !ok {
+		return ColorSample{}, image.Point{}, false
+	}
+	src := p.renderedUnscaled()
+	if p.Grayscale {
+		src = ToGrayscale(src)
+	}
+	if p.Inverted {
+		src = InvertColors(src)
+	}
+	return SamplePixel(src, pt.X, pt.Y), pt, true
+}
+
+// DecodeGIF decodes an animated GIF into full-frame composited NRGBA images and frame durations (P19).
+func DecodeGIF(data []byte) ([]*image.NRGBA, []time.Duration, error) {
+	g, err := gif.DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(g.Image) == 0 {
+		return nil, nil, errors.New("gif has no frames")
+	}
+	w, h := g.Config.Width, g.Config.Height
+	if w <= 0 || h <= 0 {
+		b := g.Image[0].Bounds()
+		w, h = b.Dx(), b.Dy()
+	}
+	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
+	frames := make([]*image.NRGBA, 0, len(g.Image))
+	delays := make([]time.Duration, 0, len(g.Image))
+
+	for i, src := range g.Image {
+		var prev *image.NRGBA
+		disp := byte(gif.DisposalNone)
+		if i < len(g.Disposal) {
+			disp = g.Disposal[i]
+		}
+		if disp == gif.DisposalPrevious {
+			prev = CloneNRGBA(canvas)
+		}
+		draw.Draw(canvas, src.Bounds(), src, src.Bounds().Min, draw.Over)
+		frames = append(frames, CloneNRGBA(canvas))
+
+		d := 100 * time.Millisecond
+		if i < len(g.Delay) && g.Delay[i] > 0 {
+			d = time.Duration(g.Delay[i]) * 10 * time.Millisecond
+		}
+		delays = append(delays, d)
+
+		switch disp {
+		case gif.DisposalBackground:
+			draw.Draw(canvas, src.Bounds(), image.Transparent, image.Point{}, draw.Src)
+		case gif.DisposalPrevious:
+			if prev != nil {
+				copy(canvas.Pix, prev.Pix)
+			}
+		}
+	}
+	return frames, delays, nil
+}
+
+// PinManager manages floating pin items, groups, Solo mode, restore queue, and multi-select batch operations.
 type PinManager struct {
 	mu          sync.RWMutex
 	items       []*PinItem
+	closedQueue []*PinItem // Recently closed pins available for restore (P20)
+	maxClosed   int
 	groups      []string
 	activeGroup string
 	soloID      string
 	preSoloVis  map[string]bool
+	allHidden   bool
+	preHideVis  map[string]bool
 	nextSeq     int
 	listeners   []func()
 }
@@ -122,6 +339,7 @@ func NewPinManager() *PinManager {
 	return &PinManager{
 		groups:      []string{"Default"},
 		activeGroup: "Default",
+		maxClosed:   30,
 	}
 }
 
@@ -269,7 +487,7 @@ func (m *PinManager) Update(id string, fn func(*PinItem)) bool {
 				it.ZoomPct = 500
 			}
 			if it.Kind == PinColorCard {
-				it.Title = fmt.Sprintf("#%02X%02X%02X", it.ColorCard.R, it.ColorCard.G, it.ColorCard.B)
+				it.Title = it.FormattedColor()
 			}
 			found = true
 			break
@@ -282,14 +500,35 @@ func (m *PinManager) Update(id string, fn func(*PinItem)) bool {
 	return found
 }
 
-// Remove deletes a pin by ID.
+// Remove permanently deletes a pin by ID (restoring pre-solo visibility if it was the active solo pin).
 func (m *PinManager) Remove(id string) bool {
+	return m.removeInternal(id, false)
+}
+
+func (m *PinManager) removeInternal(id string, pushToRestore bool) bool {
 	m.mu.Lock()
 	var removed bool
 	for i, it := range m.items {
 		if it.ID == id {
 			m.items = append(m.items[:i], m.items[i+1:]...)
+			if pushToRestore {
+				cp := *it
+				cp.Selected = false
+				m.closedQueue = append(m.closedQueue, &cp)
+				capMax := m.maxClosed
+				if capMax <= 0 {
+					capMax = 30
+				}
+				if len(m.closedQueue) > capMax {
+					m.closedQueue = m.closedQueue[len(m.closedQueue)-capMax:]
+				}
+			}
 			if m.soloID == id {
+				for _, rem := range m.items {
+					if vis, ok := m.preSoloVis[rem.ID]; ok {
+						rem.Visible = vis
+					}
+				}
 				m.soloID = ""
 				m.preSoloVis = nil
 			}
@@ -698,3 +937,290 @@ func (m *PinManager) SetPinDimensions(id string, targetW, targetH int, keepAspec
 		}
 	})
 }
+
+// AddGIFPin decodes animated GIF bytes and adds a PinGIF into the active group (P19).
+func (m *PinManager) AddGIFPin(title string, data []byte) (*PinItem, error) {
+	frames, delays, err := DecodeGIF(data)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.nextSeq++
+	id := fmt.Sprintf("pin-%d", m.nextSeq)
+	if strings.TrimSpace(title) == "" {
+		title = fmt.Sprintf("GIF #%d", m.nextSeq)
+	}
+	it := &PinItem{
+		ID:            id,
+		Kind:          PinGIF,
+		Title:         title,
+		Group:         m.activeGroup,
+		SourceImage:   CloneNRGBA(frames[0]),
+		Frames:        frames,
+		FrameDelays:   delays,
+		FrameIdx:      0,
+		AnimPaused:    false,
+		AnimSpeed:     1.0,
+		AlwaysOnTop:   true,
+		AllWorkspaces: true,
+		Opacity:       1.0,
+		ZoomPct:       100,
+		AlphaBgMode:   AlphaBgCheckerboard,
+		Visible:       true,
+		CreatedAt:     time.Now(),
+	}
+	m.items = append([]*PinItem{it}, m.items...)
+	m.mu.Unlock()
+	m.notify()
+	return it, nil
+}
+
+// StepFrame advances or rewinds a GIF pin by delta frames, wrapping cyclically (P19).
+func (m *PinManager) StepFrame(id string, delta int) int {
+	nextIdx := -1
+	m.Update(id, func(p *PinItem) {
+		if len(p.Frames) == 0 {
+			return
+		}
+		p.FrameIdx = ((p.FrameIdx+delta)%len(p.Frames) + len(p.Frames)) % len(p.Frames)
+		nextIdx = p.FrameIdx
+	})
+	return nextIdx
+}
+
+// ToggleAnimPause toggles pause/play on an animated GIF pin and returns the new paused state (P19).
+func (m *PinManager) ToggleAnimPause(id string) bool {
+	paused := false
+	m.Update(id, func(p *PinItem) {
+		p.AnimPaused = !p.AnimPaused
+		paused = p.AnimPaused
+	})
+	return paused
+}
+
+// SetAnimSpeed sets playback speed multiplier (clamped to 0.25..4.0) on a GIF pin (P19).
+func (m *PinManager) SetAnimSpeed(id string, mult float64) float64 {
+	if mult < 0.25 {
+		mult = 0.25
+	}
+	if mult > 4.0 {
+		mult = 4.0
+	}
+	out := mult
+	m.Update(id, func(p *PinItem) {
+		p.AnimSpeed = mult
+		out = p.AnimSpeed
+	})
+	return out
+}
+
+// ClosePin closes a pin and pushes it onto the restore queue so it can be recovered later (P20).
+func (m *PinManager) ClosePin(id string) bool {
+	return m.removeInternal(id, true)
+}
+
+// DestroyPin permanently removes a pin without pushing it onto the restore queue (P20).
+func (m *PinManager) DestroyPin(id string) bool {
+	return m.removeInternal(id, false)
+}
+
+// RestoreLastClosed pops the most recently closed pin from the restore queue and makes it visible (P20).
+func (m *PinManager) RestoreLastClosed() *PinItem {
+	m.mu.Lock()
+	if len(m.closedQueue) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	it := m.closedQueue[len(m.closedQueue)-1]
+	m.closedQueue = m.closedQueue[:len(m.closedQueue)-1]
+	it.Visible = true
+	m.items = append([]*PinItem{it}, m.items...)
+	m.mu.Unlock()
+	m.notify()
+	return it
+}
+
+// ClosedCount returns the number of closed pins currently available in the restore queue (P20).
+func (m *PinManager) ClosedCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.closedQueue)
+}
+
+// PurgeClosed clears the closed-pin restore queue (P20).
+func (m *PinManager) PurgeClosed() {
+	m.mu.Lock()
+	m.closedQueue = nil
+	m.mu.Unlock()
+}
+
+// SetMaxClosedHistory configures the maximum closed-pin restore queue capacity (S07/P20).
+func (m *PinManager) SetMaxClosedHistory(n int) {
+	if n < 1 {
+		n = 1
+	}
+	m.mu.Lock()
+	m.maxClosed = n
+	if len(m.closedQueue) > n {
+		m.closedQueue = m.closedQueue[len(m.closedQueue)-n:]
+	}
+	m.mu.Unlock()
+}
+
+// ToggleAllVisible hides all currently visible pins (recording prior individual visibility)
+// or restores their exact pre-hide visibility on the second toggle (P20).
+func (m *PinManager) ToggleAllVisible() bool {
+	m.mu.Lock()
+	if m.allHidden {
+		for _, it := range m.items {
+			if vis, ok := m.preHideVis[it.ID]; ok {
+				it.Visible = vis
+			} else {
+				it.Visible = true
+			}
+		}
+		m.allHidden = false
+		m.preHideVis = nil
+		m.mu.Unlock()
+		m.notify()
+		return true
+	}
+	m.preHideVis = make(map[string]bool, len(m.items))
+	for _, it := range m.items {
+		m.preHideVis[it.ID] = it.Visible
+		it.Visible = false
+	}
+	m.allHidden = true
+	m.mu.Unlock()
+	m.notify()
+	return false
+}
+
+// DisableAllClickThrough clears ClickThrough on every pin so mouse-passthrough pins are always recoverable (P20).
+func (m *PinManager) DisableAllClickThrough() int {
+	m.mu.Lock()
+	cnt := 0
+	for _, it := range m.items {
+		if it.ClickThrough {
+			it.ClickThrough = false
+			cnt++
+		}
+	}
+	m.mu.Unlock()
+	if cnt > 0 {
+		m.notify()
+	}
+	return cnt
+}
+
+// ToggleFixedThumbnail switches pin id into a fixed-size thumbnail (clamped to maxEdge on its longest side)
+// saving its pre-thumbnail position/size/zoom, or restores exact pre-thumbnail state when toggled off (P04).
+func (m *PinManager) ToggleFixedThumbnail(id string, maxEdge int) bool {
+	if maxEdge < 32 {
+		maxEdge = 160
+	}
+	entered := false
+	m.Update(id, func(p *PinItem) {
+		if p.ThumbnailMode && !p.ThumbnailFree {
+			p.ThumbnailMode = false
+			if p.HasPreThumb {
+				p.ScreenX = p.PreThumbX
+				p.ScreenY = p.PreThumbY
+				p.LogicalW = p.PreThumbW
+				p.LogicalH = p.PreThumbH
+				p.ZoomPct = p.PreThumbZoom
+				p.HasPreThumb = false
+			}
+			entered = false
+			return
+		}
+		if !p.ThumbnailMode {
+			p.PreThumbX = p.ScreenX
+			p.PreThumbY = p.ScreenY
+			p.PreThumbW = p.LogicalW
+			p.PreThumbH = p.LogicalH
+			p.PreThumbZoom = p.ZoomPct
+			p.HasPreThumb = true
+		}
+		base := p.ExportImage(false)
+		bw, bh := max(1, base.Bounds().Dx()), max(1, base.Bounds().Dy())
+		var tw, th int
+		if bw >= bh {
+			tw = maxEdge
+			th = max(24, (bh*maxEdge)/bw)
+		} else {
+			th = maxEdge
+			tw = max(24, (bw*maxEdge)/bh)
+		}
+		p.ThumbnailMode = true
+		p.ThumbnailFree = false
+		p.ThumbnailW = tw
+		p.ThumbnailH = th
+		entered = true
+	})
+	return entered
+}
+
+// ToggleFreeThumbnail switches pin id into a free-size thumbnail without altering its original ZoomPct,
+// remembering per-pin free thumbnail size and restoring pre-thumbnail state on exit (P07).
+func (m *PinManager) ToggleFreeThumbnail(id string, w, h int) bool {
+	entered := false
+	m.Update(id, func(p *PinItem) {
+		if p.ThumbnailMode && p.ThumbnailFree {
+			p.FreeThumbW = p.ThumbnailW
+			p.FreeThumbH = p.ThumbnailH
+			p.ThumbnailMode = false
+			p.ThumbnailFree = false
+			if p.HasPreThumb {
+				p.ScreenX = p.PreThumbX
+				p.ScreenY = p.PreThumbY
+				p.LogicalW = p.PreThumbW
+				p.LogicalH = p.PreThumbH
+				p.ZoomPct = p.PreThumbZoom
+				p.HasPreThumb = false
+			}
+			entered = false
+			return
+		}
+		if !p.ThumbnailMode {
+			p.PreThumbX = p.ScreenX
+			p.PreThumbY = p.ScreenY
+			p.PreThumbW = p.LogicalW
+			p.PreThumbH = p.LogicalH
+			p.PreThumbZoom = p.ZoomPct
+			p.HasPreThumb = true
+		}
+		tw, th := w, h
+		if tw <= 0 || th <= 0 {
+			if p.FreeThumbW > 0 && p.FreeThumbH > 0 {
+				tw, th = p.FreeThumbW, p.FreeThumbH
+			} else {
+				tw, th = 220, 140
+			}
+		}
+		p.ThumbnailMode = true
+		p.ThumbnailFree = true
+		p.ThumbnailW = clampInt(tw, 32, 1200)
+		p.ThumbnailH = clampInt(th, 32, 1200)
+		p.FreeThumbW = p.ThumbnailW
+		p.FreeThumbH = p.ThumbnailH
+		entered = true
+	})
+	return entered
+}
+
+// ReorderGroup moves group at index from to index to (P16).
+func (m *PinManager) ReorderGroup(from, to int) bool {
+	m.mu.Lock()
+	if from < 0 || from >= len(m.groups) || to < 0 || to >= len(m.groups) || from == to {
+		m.mu.Unlock()
+		return false
+	}
+	g := m.groups[from]
+	m.groups = append(m.groups[:from], m.groups[from+1:]...)
+	m.groups = append(m.groups[:to], append([]string{g}, m.groups[to:]...)...)
+	m.mu.Unlock()
+	m.notify()
+	return true
+}
+

@@ -438,11 +438,11 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 					selectTool(screencap.ToolRect)
 				}
 			})
-			snipIconBtn(snipIconPolyline, "折线", i18n.T("折线 / 直线", "Polyline / Line"), isLineGroup, false, func() {
+			snipIconBtn(snipIconPolyline, "折线", i18n.T("直线 / 折线", "Line / Polyline"), isLineGroup, false, func() {
 				if isLineGroup {
 					selectTool(ss.activeTool)
 				} else {
-					selectTool(screencap.ToolPolyline)
+					selectTool(screencap.ToolLine)
 				}
 			})
 			snipIconBtn(snipIconArrow, "箭头", i18n.T("箭头（7种样式 / 双向 / 反向）", "Arrow (7 styles / Bi / Rev)"), ss.activeTool == screencap.ToolArrow, false, func() {
@@ -470,7 +470,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 			snipIconBtn(snipIconMagnify, "放大", i18n.T("放大镜标注", "Magnifier Annotation"), ss.activeTool == screencap.ToolMagnify, false, func() {
 				selectTool(screencap.ToolMagnify)
 			})
-			snipIconBtn(snipIconEraser, "橡皮", i18n.T("橡皮擦", "Eraser"), ss.activeTool == screencap.ToolEraser, false, func() {
+			snipIconBtn(snipIconEraser, "橡皮", i18n.T("橡皮擦（默认自由涂抹）", "Eraser (Freehand Brush)"), ss.activeTool == screencap.ToolEraser, false, func() {
 				selectTool(screencap.ToolEraser)
 			})
 
@@ -506,7 +506,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 			snipIconBtn(snipIconCheck, "复制", i18n.T("复制到剪贴板并完成 (Enter / 双击)", "Copy to Clipboard (Enter)"), false, false, ss.commitCopy)
 		})
 
-		// Row 2: Drop-Down Contextual Property Bar (matching the reference screenshot!)
+		// Row 2: Drop-Down Contextual Property Bar (pure icons + palette)
 		if hasStyleRow {
 			activeCol := ss.pal.ColorForTool(ss.activeTool)
 			ui.Row().Style(
@@ -527,6 +527,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 							ss.pal.ActiveSlot = slot
 							ss.persistPalette()
 							ss.applyStyleToSelectedAnnotation()
+							ss.requestRepaint()
 							ss.bumpToolbar()
 						},
 					)
@@ -559,22 +560,24 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 						ss.bumpToolbar()
 					})
 				case isLineGroup:
-					snipSubIconBtn(snipIconLine, "直线", i18n.T("直线", "Line"), ss.activeTool == screencap.ToolLine, func() {
+					snipSubIconBtn(snipIconLine, "直线", i18n.T("直线（按住拖动，Shift 锁定 45°）", "Line (drag, Shift snaps 45 deg)"), ss.activeTool == screencap.ToolLine, func() {
 						_ = ss.commitActivePolyline()
 						ss.activeTool = screencap.ToolLine
 						ss.bumpToolbar()
 					})
-					snipSubIconBtn(snipIconPolyline, "多段折线", i18n.T("折线（单击加点，双击/Enter结束）", "Polyline"), ss.activeTool == screencap.ToolPolyline, func() {
+					snipSubIconBtn(snipIconPolyline, "多段折线", i18n.T("折线（单击加点，双击/右键/Enter 结束）", "Polyline (click vertices, double-click/Enter to finish)"), ss.activeTool == screencap.ToolPolyline, func() {
 						ss.activeTool = screencap.ToolPolyline
 						ss.bumpToolbar()
 					})
 				case isMosaicGroup:
 					snipSubIconBtn(snipIconMosaic, "马赛克格", i18n.T("马赛克", "Mosaic"), ss.activeTool == screencap.ToolMosaic, func() {
 						ss.activeTool = screencap.ToolMosaic
+						ss.requestRepaint()
 						ss.bumpToolbar()
 					})
 					snipSubIconBtn(snipIconBlur, "模糊", i18n.T("高斯模糊", "Blur"), ss.activeTool == screencap.ToolBlur, func() {
 						ss.activeTool = screencap.ToolBlur
+						ss.requestRepaint()
 						ss.bumpToolbar()
 					})
 				case ss.activeTool == screencap.ToolArrow:
@@ -636,26 +639,30 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 					})
 				}
 
-				// Brush Shape icons (Rect / Ellipse-Circle / Freehand) for Marker, Mosaic, Blur, Magnify, Eraser
+				// Brush Shape icons (Freehand first for brush tools, plus Rect / Ellipse-Circle)
 				switch ss.activeTool {
 				case screencap.ToolMarker, screencap.ToolMosaic, screencap.ToolBlur, screencap.ToolMagnify, screencap.ToolEraser:
-					snipSubIconBtn(snipIconRect, "矩形笔刷", i18n.T("矩形区域", "Rectangle Shape"), ss.brushShape == screencap.BrushRect, func() {
-						ss.brushShape = screencap.BrushRect
-						ss.applyStyleToSelectedAnnotation()
-						ss.bumpToolbar()
-					})
-					snipSubIconBtn(snipIconEllipse, "椭圆笔刷", i18n.T("椭圆 / 正圆 (Shift)", "Ellipse / Circle"), ss.brushShape == screencap.BrushEllipse, func() {
-						ss.brushShape = screencap.BrushEllipse
-						ss.applyStyleToSelectedAnnotation()
-						ss.bumpToolbar()
-					})
+					curBrush := ss.brushShapeFor(ss.activeTool)
 					if ss.activeTool != screencap.ToolMagnify {
-						snipSubIconBtn(snipIconFreehand, "自由笔刷", i18n.T("自由涂抹", "Freehand Brush"), ss.brushShape == screencap.BrushFreehand, func() {
-							ss.brushShape = screencap.BrushFreehand
+						snipSubIconBtn(snipIconFreehand, "自由笔刷", i18n.T("自由涂抹（Shift 画直线）", "Freehand Brush (Shift for straight line)"), curBrush == screencap.BrushFreehand, func() {
+							ss.setBrushShapeFor(ss.activeTool, screencap.BrushFreehand)
 							ss.applyStyleToSelectedAnnotation()
+							ss.requestRepaint()
 							ss.bumpToolbar()
 						})
 					}
+					snipSubIconBtn(snipIconRect, "矩形笔刷", i18n.T("矩形区域", "Rectangle Region"), curBrush == screencap.BrushRect, func() {
+						ss.setBrushShapeFor(ss.activeTool, screencap.BrushRect)
+						ss.applyStyleToSelectedAnnotation()
+						ss.requestRepaint()
+						ss.bumpToolbar()
+					})
+					snipSubIconBtn(snipIconEllipse, "椭圆笔刷", i18n.T("椭圆 / 正圆 (Shift)", "Ellipse / Circle Region"), curBrush == screencap.BrushEllipse, func() {
+						ss.setBrushShapeFor(ss.activeTool, screencap.BrushEllipse)
+						ss.applyStyleToSelectedAnnotation()
+						ss.requestRepaint()
+						ss.bumpToolbar()
+					})
 				}
 
 				// Text Outline Width & Color (pure icon + swatch)
