@@ -674,7 +674,7 @@ func AnnotationBounds(a Annotation) (float64, float64, float64, float64) {
 		return minX - pad, minY - pad, maxX + pad, maxY + pad
 	}
 	if a.Tool == ToolNumber {
-		r := float64(clampInt(a.FontScale, 1, 6)*6 + 8)
+		r := stepBadgeRadius(a) + 2
 		return a.X - r, a.Y - r, a.X + r, a.Y + r
 	}
 	if a.Tool == ToolText {
@@ -706,7 +706,7 @@ func hitAnnotation(a Annotation, px, py, tol float64) bool {
 		return false
 	}
 	if a.Tool == ToolNumber {
-		r := math.Max(14, float64(a.FontScale)*7+6)
+		r := stepBadgeRadius(a)
 		return math.Hypot(px-a.X, py-a.Y) <= r+tol
 	}
 	x0, y0, x1, y1 := AnnotationBounds(a)

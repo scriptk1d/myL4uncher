@@ -509,6 +509,9 @@ func (a *Application) Ready() {
 		if a.hotCorners != nil {
 			a.hotCorners.Stop()
 		}
+		if a.snipHost != nil {
+			a.snipHost.Shutdown()
+		}
 		desktop.CleanupWaylandPlacement()
 		_ = a.cfgStore.Flush()
 		a.frecency.Flush()
@@ -517,6 +520,16 @@ func (a *Application) Ready() {
 	})
 
 	a.registerInitialHotkeys(cfg)
+	if a.snipHost != nil {
+		// Pre-warm the hidden full-screen overlay window shortly after startup so F1 shows instantaneously.
+		time.AfterFunc(300*time.Millisecond, func() {
+			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
+				a.panelWin.Update(func() {
+					a.snipHost.Prewarm()
+				})
+			}
+		})
+	}
 	desktop.Power.OnResume(func() {
 		a.schedulePostResumeRecovery("resume")
 	})

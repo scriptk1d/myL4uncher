@@ -2,6 +2,7 @@ package app
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/core"
@@ -428,8 +429,8 @@ func (a *Application) ShowMainWithFeature(featureCode string, payload core.Paylo
 			if a.panelWin != nil && !a.panelWin.IsDestroyed() && a.panelWin.IsVisible() {
 				a.hideMainPanel()
 			}
-			skipClip := featureCode == "screenshot.snip" ||
-				(featureCode == "screenshot.pin_clipboard" && a.snipHost != nil && a.snipHost.IsActive())
+			skipClip := strings.HasPrefix(featureCode, "screenshot.") &&
+				(featureCode != "screenshot.pin_clipboard" || (a.snipHost != nil && a.snipHost.IsActive()))
 			if payload.IsEmpty() && !skipClip {
 				payload = a.readLiveClipboardPayload()
 			}

@@ -6,6 +6,7 @@ import (
 	"image/draw"
 	"math"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -45,16 +46,28 @@ func loadSystemOpenTypeFont() *opentype.Font {
 				"/System/Library/Fonts/Helvetica.ttc",
 			}
 		default:
-			candidates = []string{
+			if fc, err := exec.LookPath("fc-match"); err == nil {
+				for _, pat := range []string{"sans:lang=zh-cn", "sans:lang=zh", "sans"} {
+					if out, err := exec.Command(fc, "-f", "%{file}", pat).Output(); err == nil {
+						if p := strings.TrimSpace(string(out)); p != "" {
+							candidates = append(candidates, p)
+						}
+					}
+				}
+			}
+			candidates = append(candidates,
 				"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 				"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
 				"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 				"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+				"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+				"/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
 				"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+				"/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
 				"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 				"/usr/share/fonts/TTF/DejaVuSans.ttf",
 				"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-			}
+			)
 		}
 		for _, p := range candidates {
 			data, err := os.ReadFile(p)
@@ -74,6 +87,39 @@ func loadSystemOpenTypeFont() *opentype.Font {
 		}
 	})
 	return sysOTFont
+}
+
+// drawCenteredBadgeGlyph draws a crisp anti-aliased OpenType number centered inside a step badge disc.
+func drawCenteredBadgeGlyph(dst *image.NRGBA, cx, cy, r float64, label string, fg color.NRGBA) bool {
+	ot := loadSystemOpenTypeFont()
+	if ot == nil {
+		return false
+	}
+	sz := math.Max(10, r*1.18)
+	if len(label) >= 2 {
+		sz = math.Max(9, r*0.95)
+	}
+	face, err := opentype.NewFace(ot, &opentype.FaceOptions{Size: sz, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return false
+	}
+	defer face.Close()
+	d := &font.Drawer{
+		Dst:  dst,
+		Src:  image.NewUniform(fg),
+		Face: face,
+	}
+	bounds, adv := d.BoundString(label)
+	w := adv.Ceil()
+	h := (bounds.Max.Y - bounds.Min.Y).Ceil()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	x := int(math.Round(cx - float64(w)*0.5))
+	baselineY := int(math.Round(cy + float64(h)*0.5 - float64(bounds.Max.Y.Ceil())))
+	d.Dot = fixed.P(x, baselineY)
+	d.DrawString(label)
+	return true
 }
 
 func textFontSizePx(scale int) float64 {

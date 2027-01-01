@@ -2,6 +2,7 @@ package app
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -36,6 +37,36 @@ func computeLinuxRendererEnvSync(goos string, getenv func(string) string) map[st
 	return map[string]string{"MYGO_GPU": "0"}
 }
 
+// ensureKDEScreenshotDesktopPermission appends X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+// to the user's local .desktop entry so KDE Plasma 6 allows zero-latency raw-FD D-Bus capture.
+func ensureKDEScreenshotDesktopPermission() {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	dataHome := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
+	if dataHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return
+		}
+		dataHome = filepath.Join(home, ".local", "share")
+	}
+	p := filepath.Join(dataHome, "applications", linuxAppDesktopSlug+".desktop")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	txt := string(raw)
+	if strings.Contains(txt, "org.kde.KWin.ScreenShot2") {
+		return
+	}
+	if !strings.HasSuffix(txt, "\n") {
+		txt += "\n"
+	}
+	txt += "X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"
+	_ = os.WriteFile(p, []byte(txt), 0o644)
+}
+
 // SyncLinuxRendererEnv keeps the UI GPU probe consistent with GTK4 renderer selection.
 // When PrepareLinuxRuntime selects Cairo / disables Vulkan on virtualized displays
 // (such as virtio_gpu, vmwgfx, qxl, or headless framebuffers) and the user has not
@@ -45,4 +76,5 @@ func SyncLinuxRendererEnv() {
 	for k, v := range computeLinuxRendererEnvSync(runtime.GOOS, os.Getenv) {
 		_ = os.Setenv(k, v)
 	}
+	ensureKDEScreenshotDesktopPermission()
 }

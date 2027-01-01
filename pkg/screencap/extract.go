@@ -88,11 +88,16 @@ Write-Output $res.Text
 	}, errors.New("OCR engine unavailable (install tesseract-ocr)")
 }
 
-// DecodeBarcode scans img for QR codes or 1D/2D barcodes using zbarimg or python3 cv2/pyzbar fallback.
+// DecodeBarcode scans img for QR codes or 1D/2D barcodes using the built-in 100% pure-Go
+// gozxing decoder first (zero external dependencies), falling back to zbarimg if installed.
 func DecodeBarcode(ctx context.Context, img image.Image) (ExtractResult, error) {
 	if img == nil {
 		return ExtractResult{}, errors.New("no image to scan")
 	}
+	if res, err := decodeBarcodeBuiltIn(img); err == nil && strings.TrimSpace(res.Text) != "" {
+		return res, nil
+	}
+
 	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("myl4uncher-qr-%d.png", os.Getpid()))
 	data, err := EncodePNG(img)
 	if err != nil {
@@ -113,43 +118,9 @@ func DecodeBarcode(ctx context.Context, img image.Image) (ExtractResult, error) 
 				}, nil
 			}
 		}
-		return ExtractResult{}, errors.New("no QR code or barcode detected in image")
 	}
 
-	if py, err := exec.LookPath("python3"); err == nil {
-		pyScript := `import sys
-path = sys.argv[1]
-try:
-    from PIL import Image
-    from pyzbar.pyzbar import decode
-    res = [d.data.decode("utf-8", "replace") for d in decode(Image.open(path))]
-    if res:
-        print("\n".join(res))
-        sys.exit(0)
-except Exception:
-    pass
-try:
-    import cv2
-    img = cv2.imread(path)
-    det = cv2.QRCodeDetector()
-    val, _, _ = det.detectAndDecode(img)
-    if val:
-        print(val)
-        sys.exit(0)
-except Exception:
-    pass
-sys.exit(1)
-`
-		if out, err := exec.CommandContext(ctx, py, "-c", pyScript, tmp).Output(); err == nil {
-			if text := strings.TrimSpace(string(out)); text != "" {
-				return ExtractResult{Text: text, Engine: "python-qr"}, nil
-			}
-		}
-	}
-
-	return ExtractResult{
-		Warning: "Install zbar (zbarimg) to enable local QR & barcode decoding",
-	}, errors.New("zbarimg decoder not found in PATH")
+	return ExtractResult{}, errors.New("no QR code or barcode detected in image")
 }
 
 // SendToExternalApp dispatches a saved screenshot file path to a user-configured command template.

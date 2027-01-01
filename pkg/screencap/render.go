@@ -586,13 +586,28 @@ func applyEraserRegion(dst, orig *image.NRGBA, a Annotation) {
 	}
 }
 
+func stepBadgeRadius(a Annotation) float64 {
+	if a.StrokeWidth > 0 {
+		return math.Max(7.5, math.Min(36, a.StrokeWidth*0.5))
+	}
+	scale := clampInt(a.FontScale, 1, 10)
+	return math.Max(8.5, float64(scale)*5.5)
+}
+
 func drawStepBadge(dst *image.NRGBA, a Annotation, c color.NRGBA) {
-	scale := clampInt(a.FontScale, 1, 5)
-	r := float64(scale*6 + 8)
-	drawDisc(dst, a.X, a.Y, r+1.5, color.NRGBA{R: 255, G: 255, B: 255, A: 245})
+	r := stepBadgeRadius(a)
+	borderW := math.Max(1.2, math.Min(2.2, r*0.12))
+	drawDisc(dst, a.X, a.Y, r+borderW, color.NRGBA{R: 255, G: 255, B: 255, A: 245})
 	drawDisc(dst, a.X, a.Y, r, c)
 	label := fmt.Sprintf("%d", max(1, a.StepNumber))
-	tw := len(label) * 6 * scale
+	if drawCenteredBadgeGlyph(dst, a.X, a.Y, r, label, color.NRGBA{R: 255, G: 255, B: 255, A: 255}) {
+		return
+	}
+	scale := max(1, int(math.Round(r/9.5)))
+	if len(label) >= 2 && scale > 1 {
+		scale = max(1, int(math.Floor(r/10.5)))
+	}
+	tw := len(label)*6*scale - scale
 	th := 7 * scale
 	tx := int(math.Round(a.X)) - tw/2
 	ty := int(math.Round(a.Y)) - th/2

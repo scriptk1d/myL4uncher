@@ -15,6 +15,7 @@ import (
 
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/store"
+	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 	"github.com/scriptk1d/nothing/desktop"
 	s "github.com/scriptk1d/nothing/style"
@@ -103,6 +104,11 @@ type snipOverlayHost struct {
 
 	mu              sync.Mutex
 	active          *snipOverlaySession
+	capturing       bool
+	warmWin         *desktop.Window
+	warmDisp        image.Rectangle
+	warmRevSig      *ui.Signal[uint64]
+	warmCanvasEl    ui.Element
 	delayCancel     context.CancelFunc
 	lastSelDIP      ui.Rect
 	hasLastSel      bool
@@ -111,7 +117,182 @@ type snipOverlayHost struct {
 }
 
 func newSnipOverlayHost(deps SnipHostDeps) *snipOverlayHost {
-	return &snipOverlayHost{deps: deps}
+	return &snipOverlayHost{
+		deps:       deps,
+		warmRevSig: ui.NewSignal[uint64](1),
+	}
+}
+
+func (h *snipOverlayHost) currentActive() *snipOverlaySession {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	sess := h.active
+	h.mu.Unlock()
+	return sess
+}
+
+func (h *snipOverlayHost) buildWarmView() func() {
+	return func() {
+		uikit.ApplyRootSurface(ui.Current(), false)
+		ui.Box().
+			OnKey(func(ev ui.KeyEvent) bool {
+				ss := h.currentActive()
+				if ss == nil {
+					return false
+				}
+				handled, rebuildToolbar := ss.onKey(ev)
+				if handled {
+					h.warmCanvasEl.Repaint()
+					if rebuildToolbar {
+						ss.bumpToolbar()
+					}
+				}
+				return handled
+			}).
+			Style(uikit.PageFill, s.Position(s.Relative), s.Overflow(s.Clip), s.Radius(0)).
+			Children(func() {
+				h.warmCanvasEl = ui.Box().
+					Label("Snip Screen Mask Canvas").
+					Focusable().
+					AutoFocus().
+					OnPointerMove(func(x, y float32) {
+						ss := h.currentActive()
+						if ss == nil {
+							return
+						}
+						ss.onHoverMove(x, y)
+						h.warmCanvasEl.Repaint()
+					}).
+					OnPointer(func(ev ui.PointerEvent) {
+						ss := h.currentActive()
+						if ss == nil {
+							return
+						}
+						rebuildToolbar := ss.onCanvasPointer(ev)
+						h.warmCanvasEl.Repaint()
+						if rebuildToolbar {
+							ss.bumpToolbar()
+						}
+					}).
+					OnScroll(func(se ui.ScrollEvent) bool {
+						ss := h.currentActive()
+						if ss == nil {
+							return false
+						}
+						if ss.onCanvasScroll(se) {
+							h.warmCanvasEl.Repaint()
+							return true
+						}
+						return false
+					}).
+					Draw(func(p *ui.Painter, r ui.Rect) {
+						if ss := h.currentActive(); ss != nil {
+							ss.drawCanvas(p, r)
+						}
+					}).
+					Style(s.Width(s.Fill), s.Height(s.Fill), s.Cursor(s.CursorCrosshair), s.Radius(0))
+
+				ui.Dynamic(func() {
+					_ = i18n.LangSignal.Get()
+					_ = h.warmRevSig.Get()
+					ss := h.currentActive()
+					if ss == nil {
+						return
+					}
+					_ = ss.toolbarSig.Get()
+					ss.renderFloatingOverlays()
+				})
+			})
+	}
+}
+
+func (h *snipOverlayHost) ensureWarmWindow(db image.Rectangle) *desktop.Window {
+	h.mu.Lock()
+	w := h.warmWin
+	h.mu.Unlock()
+	if w != nil && !w.IsDestroyed() {
+		return w
+	}
+	if db.Empty() {
+		disp := desktop.Screen.PrimaryDisplay()
+		db = image.Rect(disp.Bounds.X, disp.Bounds.Y, disp.Bounds.X+disp.Bounds.Width, disp.Bounds.Y+disp.Bounds.Height)
+		if db.Empty() {
+			db = image.Rect(0, 0, 1920, 1080)
+		}
+	}
+	if desktop.NeedsWaylandCompositorMove() {
+		// Prime placement rule asynchronously so window creation never stalls on compositor script IPC.
+		go desktop.EnsureWaylandPanelRule(snipOverlayWindowTitle, db.Min.X, db.Min.Y, db.Dx(), db.Dy(), true)
+	}
+	win := desktop.NewWindow(desktop.WindowOptions{
+		Title:          snipOverlayWindowTitle,
+		Position:       &desktop.Point{X: db.Min.X, Y: db.Min.Y},
+		Width:          db.Dx(),
+		Height:         db.Dy(),
+		UseContentSize: true,
+		Frameless:      true,
+		FullScreen:     true,
+		AlwaysOnTop:    true,
+		SkipTaskbar:    true,
+		DisableShadow:  true,
+		Hidden:         true,
+		Content:        ui.View(h.buildWarmView()),
+	})
+	if win == nil {
+		return nil
+	}
+	win.OnClose(func(e *desktop.CloseEvent) {
+		if !e.Quitting {
+			e.PreventDefault()
+			if ss := h.currentActive(); ss != nil {
+				ss.closeOverlay()
+			} else {
+				win.Hide()
+			}
+		}
+	})
+	win.OnClosed(func() {
+		h.mu.Lock()
+		if h.warmWin == win {
+			h.warmWin = nil
+		}
+		h.active = nil
+		h.mu.Unlock()
+	})
+	h.mu.Lock()
+	h.warmWin = win
+	h.warmDisp = db
+	h.mu.Unlock()
+	return win
+}
+
+// Prewarm creates the hidden reusable full-screen overlay window ahead of time on the UI thread
+// so pressing F1 wakes up immediately without GTK/GPU surface creation latency.
+func (h *snipOverlayHost) Prewarm() {
+	if h == nil {
+		return
+	}
+	disp := desktop.Screen.PrimaryDisplay()
+	db := image.Rect(disp.Bounds.X, disp.Bounds.Y, disp.Bounds.X+disp.Bounds.Width, disp.Bounds.Y+disp.Bounds.Height)
+	_ = h.ensureWarmWindow(db)
+}
+
+// Shutdown destroys the pre-warmed overlay window cleanly on application exit.
+func (h *snipOverlayHost) Shutdown() {
+	if h == nil {
+		return
+	}
+	h.CancelPendingDelay()
+	h.mu.Lock()
+	w := h.warmWin
+	h.warmWin = nil
+	h.active = nil
+	h.mu.Unlock()
+	if w != nil && !w.IsDestroyed() {
+		w.Close()
+	}
 }
 
 // CancelPendingDelay cancels any in-flight delayed-snip countdown and returns true if one was active (C04).
@@ -233,6 +414,10 @@ func (h *snipOverlayHost) StartSnipWithOptions(opts SnipLaunchOptions) {
 		}
 		return
 	}
+	if h.capturing {
+		h.mu.Unlock()
+		return
+	}
 	// Cancel any prior pending delay timer before starting a new countdown or immediate capture (C04).
 	if h.delayCancel != nil {
 		h.delayCancel()
@@ -263,6 +448,15 @@ func (h *snipOverlayHost) StartSnipWithOptions(opts SnipLaunchOptions) {
 }
 
 func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
+	h.mu.Lock()
+	if h.capturing || h.active != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.capturing = true
+	warmWin := h.warmWin
+	h.mu.Unlock()
+
 	cfg := h.currentConfig()
 	scCfg := cfg.Screenshot
 
@@ -283,256 +477,290 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 		sf = 1.0
 	}
 
-	incCursor := scCfg.IncludeCursor
-	if opts.IncludeCursor != nil {
-		incCursor = *opts.IncludeCursor
+	// Ensure the reusable window exists on the UI thread BEFORE spawning the background capture goroutine,
+	// so presentation can happen immediately via warmWin.Update(...) without blocking the UI thread during capture.
+	if opts.AutoAction == "" && (warmWin == nil || warmWin.IsDestroyed()) {
+		warmWin = h.ensureWarmWindow(db)
 	}
 
-	mode := opts.Mode
-	if mode == "" {
-		mode = screencap.ModeFullScreen
-	}
+	runCapture := func() {
+		defer func() {
+			h.mu.Lock()
+			h.capturing = false
+			h.mu.Unlock()
+		}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
+		incCursor := scCfg.IncludeCursor
+		if opts.IncludeCursor != nil {
+			incCursor = *opts.IncludeCursor
+		}
 
-	var frozen *image.NRGBA
-	var wins []screencap.DetectedWindow
-	var winsCh chan []screencap.DetectedWindow
-	var initAnnotations []screencap.Annotation
-	isTransparentBoard := false
-	needAsyncDetect := false
+		mode := opts.Mode
+		if mode == "" {
+			mode = screencap.ModeFullScreen
+		}
 
-	switch {
-	case opts.HasHistoryIndex && h.deps.History != nil:
-		entries := h.deps.History.List()
-		if opts.OpenHistoryIdx >= 0 && opts.OpenHistoryIdx < len(entries) {
-			ent := entries[opts.OpenHistoryIdx]
-			if img, err := h.deps.History.LoadImage(ent); err == nil && img != nil {
-				frozen = img
-				initAnnotations = append([]screencap.Annotation(nil), ent.Annotations...)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		var frozen *image.NRGBA
+		var wins []screencap.DetectedWindow
+		var winsCh chan []screencap.DetectedWindow
+		var initAnnotations []screencap.Annotation
+		isTransparentBoard := false
+		needAsyncDetect := false
+
+		switch {
+		case opts.HasHistoryIndex && h.deps.History != nil:
+			entries := h.deps.History.List()
+			if opts.OpenHistoryIdx >= 0 && opts.OpenHistoryIdx < len(entries) {
+				ent := entries[opts.OpenHistoryIdx]
+				if img, err := h.deps.History.LoadImage(ent); err == nil && img != nil {
+					frozen = img
+					initAnnotations = append([]screencap.Annotation(nil), ent.Annotations...)
+				}
+			}
+		case mode == screencap.ModeWhiteboard:
+			bw, bh := opts.CustomW, opts.CustomH
+			if bw <= 0 {
+				bw = db.Dx()
+			}
+			if bh <= 0 {
+				bh = db.Dy()
+			}
+			frozen = screencap.NewWhiteboard(bw, bh, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+		case mode == screencap.ModeTransparentWhiteboard:
+			bw, bh := opts.CustomW, opts.CustomH
+			if bw <= 0 {
+				bw = db.Dx()
+			}
+			if bh <= 0 {
+				bh = db.Dy()
+			}
+			frozen = screencap.NewTransparentWhiteboard(bw, bh)
+			isTransparentBoard = true
+		default:
+			capMode := screencap.ModeFullScreen
+			if mode == screencap.ModeActiveWindow {
+				capMode = screencap.ModeActiveWindow
+			}
+			if capMode == screencap.ModeFullScreen && opts.AutoAction == "" {
+				winsCh = make(chan []screencap.DetectedWindow, 1)
+				needAsyncDetect = true
+				go func() {
+					bgCtx, bgCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+					defer bgCancel()
+					winsCh <- screencap.DetectVisibleWindows(bgCtx, db, sf, os.Getpid())
+				}()
+			}
+
+			res, err := screencap.Capture(ctx, screencap.CaptureOptions{
+				Mode:          capMode,
+				DisplayBounds: db,
+				MultiDisplay:  multi,
+				ScaleFactor:   sf,
+				IncludeCursor: incCursor,
+			})
+			if err != nil || res == nil || res.Image == nil {
+				if h.deps.NotifyFallback != nil && err != nil {
+					h.deps.NotifyFallback(err.Error())
+				}
+				return
+			}
+			frozen = res.Image
+			if winsCh != nil {
+				select {
+				case w := <-winsCh:
+					wins = w
+					winsCh = nil
+				default:
+				}
 			}
 		}
-	case mode == screencap.ModeWhiteboard:
-		bw, bh := opts.CustomW, opts.CustomH
-		if bw <= 0 {
-			bw = db.Dx()
-		}
-		if bh <= 0 {
-			bh = db.Dy()
-		}
-		frozen = screencap.NewWhiteboard(bw, bh, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-	case mode == screencap.ModeTransparentWhiteboard:
-		bw, bh := opts.CustomW, opts.CustomH
-		if bw <= 0 {
-			bw = db.Dx()
-		}
-		if bh <= 0 {
-			bh = db.Dy()
-		}
-		frozen = screencap.NewTransparentWhiteboard(bw, bh)
-		isTransparentBoard = true
-	default:
-		capMode := screencap.ModeFullScreen
-		if mode == screencap.ModeActiveWindow {
-			capMode = screencap.ModeActiveWindow
-		}
-		if capMode == screencap.ModeFullScreen && opts.AutoAction == "" {
-			winsCh = make(chan []screencap.DetectedWindow, 1)
-			needAsyncDetect = true
-			go func() {
-				bgCtx, bgCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-				defer bgCancel()
-				winsCh <- screencap.DetectVisibleWindows(bgCtx, db, sf, os.Getpid())
-			}()
-		}
 
-		res, err := screencap.Capture(ctx, screencap.CaptureOptions{
-			Mode:          capMode,
-			DisplayBounds: db,
-			MultiDisplay:  multi,
-			ScaleFactor:   sf,
-			IncludeCursor: incCursor,
-		})
-		if err != nil || res == nil || res.Image == nil {
-			if h.deps.NotifyFallback != nil && err != nil {
-				h.deps.NotifyFallback(err.Error())
-			}
+		if frozen == nil {
 			return
 		}
-		frozen = res.Image
-		if winsCh != nil {
-			// Non-blocking check: use windows immediately if already ready, otherwise never delay showing the overlay!
-			select {
-			case w := <-winsCh:
-				wins = w
-				winsCh = nil
-			default:
+
+		sess := newSnipOverlaySession(h, frozen, db, sf, wins)
+		sess.captureMode = mode
+		sess.includeCursor = incCursor
+		sess.multiDisplay = multi
+		sess.transparentBoard = isTransparentBoard
+		sess.superSnipActive = opts.SuperSnip
+		if len(initAnnotations) > 0 {
+			sess.doc.Annotations = initAnnotations
+			sess.rebuildRenderedBitmap()
+		}
+
+		// Apply launch options overrides.
+		if opts.Unit != "" {
+			sess.sizeUnit = opts.Unit
+		}
+		if opts.AspectRatio != "" {
+			sess.aspectRatio = opts.AspectRatio
+		}
+		if opts.CornerRadius > 0 {
+			sess.cornerRadius = opts.CornerRadius
+		}
+		if opts.ShadowExport != nil {
+			sess.shadowExport = *opts.ShadowExport
+		}
+		if opts.OutputPath != "" {
+			sess.cliOutputPath = opts.OutputPath
+		}
+		if opts.ExternalCmd != "" {
+			sess.cliExternalCmd = opts.ExternalCmd
+		}
+		if opts.OnRegionPicked != nil {
+			sess.onRegionPicked = opts.OnRegionPicked
+		}
+
+		// Apply pre-locked selection for repeat-last, custom size, initial rect, whiteboard, or active window.
+		if opts.RepeatLast {
+			if lastSel, ok := h.LastSelection(); ok {
+				sess.selRect = clampDIPRect(lastSel, sess.canvasW, sess.canvasH)
+				sess.selLocked = true
 			}
-		}
-	}
-
-	if frozen == nil {
-		return
-	}
-
-	sess := newSnipOverlaySession(h, frozen, db, sf, wins)
-	sess.captureMode = mode
-	sess.includeCursor = incCursor
-	sess.multiDisplay = multi
-	sess.transparentBoard = isTransparentBoard
-	sess.superSnipActive = opts.SuperSnip
-	if len(initAnnotations) > 0 {
-		sess.doc.Annotations = initAnnotations
-		sess.rebuildRenderedBitmap()
-	}
-
-	// Apply launch options overrides.
-	if opts.Unit != "" {
-		sess.sizeUnit = opts.Unit
-	}
-	if opts.AspectRatio != "" {
-		sess.aspectRatio = opts.AspectRatio
-	}
-	if opts.CornerRadius > 0 {
-		sess.cornerRadius = opts.CornerRadius
-	}
-	if opts.ShadowExport != nil {
-		sess.shadowExport = *opts.ShadowExport
-	}
-	if opts.OutputPath != "" {
-		sess.cliOutputPath = opts.OutputPath
-	}
-	if opts.ExternalCmd != "" {
-		sess.cliExternalCmd = opts.ExternalCmd
-	}
-	if opts.OnRegionPicked != nil {
-		sess.onRegionPicked = opts.OnRegionPicked
-	}
-
-	// Apply pre-locked selection for repeat-last, custom size, initial rect, whiteboard, or active window.
-	if opts.RepeatLast {
-		if lastSel, ok := h.LastSelection(); ok {
-			sess.selRect = clampDIPRect(lastSel, sess.canvasW, sess.canvasH)
+		} else if !opts.InitialRect.Empty() {
+			r := opts.InitialRect.Canon()
+			sess.selRect = clampDIPRect(ui.Rect{
+				X: float32(r.Min.X),
+				Y: float32(r.Min.Y),
+				W: float32(r.Dx()),
+				H: float32(r.Dy()),
+			}, sess.canvasW, sess.canvasH)
+			sess.selLocked = true
+		} else if opts.CustomW > 0 && opts.CustomH > 0 {
+			w := min(float32(opts.CustomW), sess.canvasW)
+			hgt := min(float32(opts.CustomH), sess.canvasH)
+			sess.selRect = ui.Rect{
+				X: max(0, (sess.canvasW-w)*0.5),
+				Y: max(0, (sess.canvasH-hgt)*0.5),
+				W: w,
+				H: hgt,
+			}
+			sess.selLocked = true
+		} else if mode == screencap.ModeActiveWindow || mode == screencap.ModeWhiteboard || mode == screencap.ModeTransparentWhiteboard {
+			sess.selRect = ui.Rect{
+				X: max(0, (sess.canvasW-min(sess.canvasW, float32(frozen.Bounds().Dx())/float32(sf)))*0.5),
+				Y: max(0, (sess.canvasH-min(sess.canvasH, float32(frozen.Bounds().Dy())/float32(sf)))*0.5),
+				W: min(sess.canvasW, float32(frozen.Bounds().Dx())/float32(sf)),
+				H: min(sess.canvasH, float32(frozen.Bounds().Dy())/float32(sf)),
+			}
+			if mode == screencap.ModeActiveWindow {
+				sess.selRect = ui.Rect{X: 0, Y: 0, W: sess.canvasW, H: sess.canvasH}
+			}
 			sess.selLocked = true
 		}
-	} else if !opts.InitialRect.Empty() {
-		r := opts.InitialRect.Canon()
-		sess.selRect = clampDIPRect(ui.Rect{
-			X: float32(r.Min.X),
-			Y: float32(r.Min.Y),
-			W: float32(r.Dx()),
-			H: float32(r.Dy()),
-		}, sess.canvasW, sess.canvasH)
-		sess.selLocked = true
-	} else if opts.CustomW > 0 && opts.CustomH > 0 {
-		w := min(float32(opts.CustomW), sess.canvasW)
-		hgt := min(float32(opts.CustomH), sess.canvasH)
-		sess.selRect = ui.Rect{
-			X: max(0, (sess.canvasW-w)*0.5),
-			Y: max(0, (sess.canvasH-hgt)*0.5),
-			W: w,
-			H: hgt,
+
+		// Headless CLI AutoAction path: commit immediately without opening an interactive mask window.
+		if opts.AutoAction != "" {
+			if !sess.selLocked {
+				sess.selRect = ui.Rect{X: 0, Y: 0, W: sess.canvasW, H: sess.canvasH}
+				sess.selLocked = true
+			}
+			sess.runAutoAction(opts.AutoAction)
+			return
 		}
-		sess.selLocked = true
-	} else if mode == screencap.ModeActiveWindow || mode == screencap.ModeWhiteboard || mode == screencap.ModeTransparentWhiteboard {
-		sess.selRect = ui.Rect{
-			X: max(0, (sess.canvasW-min(sess.canvasW, float32(frozen.Bounds().Dx())/float32(sf)))*0.5),
-			Y: max(0, (sess.canvasH-min(sess.canvasH, float32(frozen.Bounds().Dy())/float32(sf)))*0.5),
-			W: min(sess.canvasW, float32(frozen.Bounds().Dx())/float32(sf)),
-			H: min(sess.canvasH, float32(frozen.Bounds().Dy())/float32(sf)),
-		}
-		if mode == screencap.ModeActiveWindow {
-			sess.selRect = ui.Rect{X: 0, Y: 0, W: sess.canvasW, H: sess.canvasH}
-		}
-		sess.selLocked = true
-	}
 
-	// Headless CLI AutoAction path: commit immediately without opening an interactive mask window.
-	if opts.AutoAction != "" {
-		if !sess.selLocked {
-			sess.selRect = ui.Rect{X: 0, Y: 0, W: sess.canvasW, H: sess.canvasH}
-			sess.selLocked = true
-		}
-		sess.runAutoAction(opts.AutoAction)
-		return
-	}
+		present := func() {
+			win := warmWin
+			if win == nil || win.IsDestroyed() {
+				win = h.ensureWarmWindow(db)
+			}
+			if win == nil {
+				h.clearActive(sess)
+				return
+			}
+			sess.win = win
+			sess.bindRepaint(func() { h.warmCanvasEl.Repaint() })
+			h.mu.Lock()
+			h.active = sess
+			movedDisp := h.warmDisp != db
+			if movedDisp {
+				h.warmDisp = db
+			}
+			h.mu.Unlock()
+			if movedDisp {
+				win.SetPosition(db.Min.X, db.Min.Y)
+				win.SetSize(db.Dx(), db.Dy())
+				if desktop.NeedsWaylandCompositorMove() {
+					go desktop.UpdateWaylandPanelPosition(snipOverlayWindowTitle, db.Min.X, db.Min.Y, db.Dx(), db.Dy(), true)
+				}
+			}
+			h.warmRevSig.Set(h.warmRevSig.Peek() + 1)
+			h.warmCanvasEl.Repaint()
+			win.SetFullScreen(true)
+			win.SetAlwaysOnTop(true)
+			win.Show()
+			win.Focus()
 
-	h.mu.Lock()
-	h.active = sess
-	h.mu.Unlock()
-
-	if desktop.NeedsWaylandCompositorMove() {
-		desktop.EnsureWaylandPanelRule(snipOverlayWindowTitle, db.Min.X, db.Min.Y, db.Dx(), db.Dy(), true)
-	}
-
-	win := desktop.NewWindow(desktop.WindowOptions{
-		Title:          snipOverlayWindowTitle,
-		Position:       &desktop.Point{X: db.Min.X, Y: db.Min.Y},
-		Width:          db.Dx(),
-		Height:         db.Dy(),
-		UseContentSize: true,
-		Frameless:      true,
-		FullScreen:     true,
-		AlwaysOnTop:    true,
-		SkipTaskbar:    true,
-		DisableShadow:  true,
-		Content:        ui.View(sess.buildView()),
-	})
-	if win == nil {
-		h.clearActive(sess)
-		return
-	}
-	sess.win = win
-	win.SetFullScreen(true)
-	win.SetAlwaysOnTop(true)
-	win.OnClosed(func() {
-		h.clearActive(sess)
-	})
-	win.Show()
-	win.Focus()
-
-	if needAsyncDetect {
-		go func(ch chan []screencap.DetectedWindow, initialWins []screencap.DetectedWindow) {
-			wList := initialWins
-			if ch != nil {
-				wList = <-ch
-				if len(wList) > 0 {
+			if needAsyncDetect {
+				go func(ch chan []screencap.DetectedWindow, initialWins []screencap.DetectedWindow) {
+					wList := initialWins
+					if ch != nil {
+						wList = <-ch
+						if h.currentActive() != sess {
+							return
+						}
+						if len(wList) > 0 {
+							sess.detMu.Lock()
+							sess.windows = wList
+							sess.detMu.Unlock()
+							if !win.IsDestroyed() {
+								win.Update(func() {
+									if h.currentActive() != sess {
+										return
+									}
+									if !sess.selLocked && sess.hasMouse {
+										sess.updateHoverWindow(sess.mouseX, sess.mouseY)
+										sess.requestRepaint()
+									}
+								})
+							}
+						}
+					}
+					if len(wList) == 0 || h.currentActive() != sess {
+						return
+					}
+					elCtx, elCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+					defer elCancel()
+					elems := screencap.DetectUIElements(elCtx, wList, frozen, db, sf, os.Getpid())
+					if len(elems) == 0 || h.currentActive() != sess {
+						return
+					}
 					sess.detMu.Lock()
-					sess.windows = wList
+					sess.elements = elems
 					sess.detMu.Unlock()
-					if sess.win != nil && !sess.win.IsDestroyed() {
-						sess.win.Update(func() {
+					if !win.IsDestroyed() {
+						win.Update(func() {
+							if h.currentActive() != sess {
+								return
+							}
 							if !sess.selLocked && sess.hasMouse {
 								sess.updateHoverWindow(sess.mouseX, sess.mouseY)
 								sess.requestRepaint()
 							}
 						})
 					}
-				}
+				}(winsCh, wins)
 			}
-			if len(wList) == 0 {
-				return
-			}
-			elCtx, elCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-			defer elCancel()
-			elems := screencap.DetectUIElements(elCtx, wList, frozen, db, sf, os.Getpid())
-			if len(elems) == 0 {
-				return
-			}
-			sess.detMu.Lock()
-			sess.elements = elems
-			sess.detMu.Unlock()
-			if sess.win != nil && !sess.win.IsDestroyed() {
-				sess.win.Update(func() {
-					if !sess.selLocked && sess.hasMouse {
-						sess.updateHoverWindow(sess.mouseX, sess.mouseY)
-						sess.requestRepaint()
-					}
-				})
-			}
-		}(winsCh, wins)
+		}
+
+		if warmWin != nil && !warmWin.IsDestroyed() {
+			warmWin.Update(present)
+		} else {
+			present()
+		}
 	}
+
+	if opts.AutoAction == "" && warmWin != nil && !warmWin.IsDestroyed() {
+		// Offload screen capture & bitmap prep to a goroutine so the F1 hotkey returns immediately (<1ms).
+		go runCapture()
+		return
+	}
+	runCapture()
 }
 
 func (h *snipOverlayHost) clearActive(sess *snipOverlaySession) {
@@ -1145,8 +1373,11 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 	updated.ArrowStyle = ss.arrowStyle
 	updated.ArrowDirection = ss.arrowDir
 	updated.BrushShape = ss.brushShapeFor(updated.Tool)
-	if updated.Tool == screencap.ToolText || updated.Tool == screencap.ToolNumber {
+	if updated.Tool == screencap.ToolText {
 		updated.FontScale = max(2, int(math.Round(float64(ss.penSlot+2)*sx)))
+	} else if updated.Tool == screencap.ToolNumber {
+		updated.StrokeWidth = float64(18+ss.penSlot*4) * sx
+		updated.FontScale = max(1, int(math.Round(float64(ss.penSlot+1)*sx)))
 	}
 	if ss.doc.Update(updated) {
 		ss.rebuildRenderedBitmap()
@@ -1454,12 +1685,16 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 
 			if ss.activeTool == screencap.ToolNumber {
 				sx, _ := ss.imageScale()
+				if sx <= 0 {
+					sx = 1
+				}
 				ss.doc.Add(screencap.Annotation{
-					Tool:      screencap.ToolNumber,
-					X:         imgPt.X,
-					Y:         imgPt.Y,
-					Color:     screencap.FromNRGBA(ss.pal.ColorForTool(screencap.ToolNumber)),
-					FontScale: max(2, int(math.Round(float64(ss.penSlot+2)*sx))),
+					Tool:        screencap.ToolNumber,
+					X:           imgPt.X,
+					Y:           imgPt.Y,
+					Color:       screencap.FromNRGBA(ss.pal.ColorForTool(screencap.ToolNumber)),
+					StrokeWidth: float64(18+ss.penSlot*4) * sx,
+					FontScale:   max(1, int(math.Round(float64(ss.penSlot+1)*sx))),
 				})
 				ss.rebuildRenderedBitmap()
 				return true
@@ -2647,12 +2882,36 @@ func (ss *snipOverlaySession) runQuickQR() {
 }
 
 func (ss *snipOverlaySession) closeOverlay() {
+	var isWarm bool
+	var warmRev *ui.Signal[uint64]
+	var w *desktop.Window
 	if ss.host != nil {
-		ss.host.clearActive(ss)
+		ss.host.mu.Lock()
+		if ss.host.active == ss {
+			ss.host.active = nil
+		}
+		isWarm = ss.win != nil && ss.win == ss.host.warmWin
+		warmRev = ss.host.warmRevSig
+		ss.host.mu.Unlock()
 	}
+	ss.bmpMu.Lock()
+	ss.renderedBmp = nil
+	ss.renderedImg = nil
+	ss.bmpMu.Unlock()
 	if ss.win != nil {
-		w := ss.win
+		w = ss.win
 		ss.win = nil
+	}
+	if isWarm {
+		if warmRev != nil {
+			warmRev.Set(warmRev.Peek() + 1)
+		}
+		if w != nil && !w.IsDestroyed() {
+			w.Hide()
+		}
+		return
+	}
+	if w != nil && !w.IsDestroyed() {
 		w.Close()
 	}
 }

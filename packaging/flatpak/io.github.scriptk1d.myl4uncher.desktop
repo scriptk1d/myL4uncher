@@ -11,3 +11,4 @@ Categories=Utility;
 Keywords=launcher;search;clipboard;crypto;keepass;kdbx;notes;markdown;fileshare;network;topology;
 StartupNotify=true
 StartupWMClass=myL4uncher
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

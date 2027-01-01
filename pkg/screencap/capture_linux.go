@@ -10,11 +10,15 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"github.com/godbus/dbus/v5"
 )
 
 // ProbeCaptureBackends reports which Linux screen capture backends are available.
@@ -23,21 +27,30 @@ func ProbeCaptureBackends() []BackendInfo {
 		name   string
 		detail string
 	}{
+		{"kwin-dbus", "KDE KWin ScreenShot2 native D-Bus raw-FD capture"},
+		{"xdg-desktop-portal", "XDG Desktop Portal native D-Bus capture"},
 		{"grim", "Wayland (wlroots) native capture"},
-		{"spectacle", "KDE Plasma Wayland/X11 capture"},
-		{"gdbus", "GNOME Shell / XDG Portal D-Bus capture"},
-		{"gnome-screenshot", "GNOME Wayland/X11 CLI capture"},
+		{"spectacle", "KDE Plasma Wayland/X11 CLI fallback"},
+		{"gnome-shell-dbus", "GNOME Shell native D-Bus capture"},
+		{"gnome-screenshot", "GNOME Wayland/X11 CLI fallback"},
 		{"maim", "X11 fast region/window capture"},
 		{"scrot", "X11 lightweight capture"},
 		{"import", "ImageMagick X11 capture"},
 		{"ffmpeg", "X11 x11grab lossless frame capture"},
 	}
+	hasBus := getSessionDBus() != nil
 	out := make([]BackendInfo, 0, len(candidates))
 	for _, c := range candidates {
-		_, err := exec.LookPath(c.name)
+		avail := false
+		if c.name == "kwin-dbus" || c.name == "xdg-desktop-portal" || c.name == "gnome-shell-dbus" {
+			avail = hasBus
+		} else {
+			_, err := exec.LookPath(c.name)
+			avail = err == nil
+		}
 		out = append(out, BackendInfo{
 			Name:      c.name,
-			Available: err == nil,
+			Available: avail,
 			Detail:    c.detail,
 		})
 	}
@@ -45,12 +58,31 @@ func ProbeCaptureBackends() []BackendInfo {
 }
 
 var (
-	linuxCapMu          sync.Mutex
-	lastGoodLinuxCap    string
+	linuxCapMu       sync.Mutex
+	lastGoodLinuxCap string
+	sessionBusMu     sync.Mutex
+	sessionBusConn   *dbus.Conn
+	portalTokenSeq   atomic.Uint64
 )
+
+func getSessionDBus() *dbus.Conn {
+	sessionBusMu.Lock()
+	defer sessionBusMu.Unlock()
+	if sessionBusConn != nil && sessionBusConn.Connected() {
+		return sessionBusConn
+	}
+	conn, err := dbus.SessionBus()
+	if err != nil {
+		return nil
+	}
+	sessionBusConn = conn
+	return sessionBusConn
+}
 
 func runLinuxCapBackend(ctx context.Context, name string, opts CaptureOptions) (*image.NRGBA, error) {
 	switch name {
+	case "kwin-dbus":
+		return captureWithKWinDBus(ctx, opts)
 	case "grim":
 		return captureWithGrim(ctx, opts)
 	case "spectacle":
@@ -92,15 +124,16 @@ func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, stri
 		desk := strings.ToLower(strings.TrimSpace(os.Getenv("XDG_CURRENT_DESKTOP")))
 		switch {
 		case strings.Contains(desk, "kde") || strings.Contains(desk, "plasma") || strings.TrimSpace(os.Getenv("KDE_FULL_SESSION")) != "":
-			order = []string{"spectacle", "xdg-desktop-portal", "grim", "gnome-shell-dbus", "gnome-screenshot"}
+			// Native KWin ScreenShot2 raw-FD (~20ms) -> resident XDG Portal D-Bus (~60ms) -> grim -> spectacle CLI fallback.
+			order = []string{"kwin-dbus", "xdg-desktop-portal", "grim", "spectacle", "gnome-shell-dbus"}
 		case strings.Contains(desk, "gnome"):
-			order = []string{"gnome-shell-dbus", "gnome-screenshot", "xdg-desktop-portal", "grim", "spectacle"}
+			order = []string{"gnome-shell-dbus", "xdg-desktop-portal", "gnome-screenshot", "grim", "spectacle"}
 		default:
-			order = []string{"grim", "spectacle", "gnome-shell-dbus", "gnome-screenshot", "xdg-desktop-portal"}
+			order = []string{"grim", "kwin-dbus", "xdg-desktop-portal", "gnome-shell-dbus", "spectacle", "gnome-screenshot"}
 		}
 		order = append(order, "maim", "scrot", "import")
 	} else {
-		order = []string{"maim", "scrot", "import", "spectacle", "gnome-screenshot", "ffmpeg-x11grab"}
+		order = []string{"maim", "scrot", "import", "kwin-dbus", "spectacle", "gnome-screenshot", "ffmpeg-x11grab"}
 	}
 
 	for _, name := range order {
@@ -251,10 +284,210 @@ func captureWithSpectacle(ctx context.Context, opts CaptureOptions) (*image.NRGB
 	return img, nil
 }
 
-func captureWithGnomeShellDBus(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
-	bin, err := exec.LookPath("gdbus")
+func dbusVariantUint32(m map[string]dbus.Variant, key string) (uint32, bool) {
+	v, ok := m[key]
+	if !ok {
+		return 0, false
+	}
+	switch val := v.Value().(type) {
+	case uint32:
+		return val, true
+	case int32:
+		if val >= 0 {
+			return uint32(val), true
+		}
+	case uint64:
+		return uint32(val), true
+	case int64:
+		if val >= 0 {
+			return uint32(val), true
+		}
+	}
+	return 0, false
+}
+
+// decodeQImageRaw converts raw framebuffer bytes from KWin ScreenShot2 (Qt QImage::Format) into *image.NRGBA.
+func decodeQImageRaw(raw []byte, width, height, stride, format int) (*image.NRGBA, error) {
+	if width <= 0 || height <= 0 || stride <= 0 {
+		return nil, errors.New("invalid KWin screenshot dimensions")
+	}
+	minBytesPerPixel := 4
+	if format == 13 || format == 29 {
+		minBytesPerPixel = 3
+	}
+	if stride < width*minBytesPerPixel {
+		return nil, fmt.Errorf("invalid KWin screenshot stride %d for width %d", stride, width)
+	}
+	if len(raw) < stride*height {
+		return nil, fmt.Errorf("short KWin screenshot pipe payload: got %d need %d", len(raw), stride*height)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, width, height))
+	switch format {
+	case 4: // QImage::Format_RGB32 (little-endian BGRX)
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			for i := 0; i < width*4; i += 4 {
+				dstRow[i+0] = srcRow[i+2]
+				dstRow[i+1] = srcRow[i+1]
+				dstRow[i+2] = srcRow[i+0]
+				dstRow[i+3] = 255
+			}
+		}
+	case 5, 6: // QImage::Format_ARGB32 / Format_ARGB32_Premultiplied (little-endian BGRA)
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			for i := 0; i < width*4; i += 4 {
+				b, g, r, a := srcRow[i+0], srcRow[i+1], srcRow[i+2], srcRow[i+3]
+				if format == 6 && a > 0 && a < 255 {
+					r = uint8(min(255, int(r)*255/int(a)))
+					g = uint8(min(255, int(g)*255/int(a)))
+					b = uint8(min(255, int(b)*255/int(a)))
+				}
+				dstRow[i+0] = r
+				dstRow[i+1] = g
+				dstRow[i+2] = b
+				dstRow[i+3] = a
+			}
+		}
+	case 16: // QImage::Format_RGBX8888
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			for i := 0; i < width*4; i += 4 {
+				dstRow[i+0] = srcRow[i+0]
+				dstRow[i+1] = srcRow[i+1]
+				dstRow[i+2] = srcRow[i+2]
+				dstRow[i+3] = 255
+			}
+		}
+	case 17, 18: // QImage::Format_RGBA8888 / Format_RGBA8888_Premultiplied
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			if format == 17 {
+				copy(dstRow, srcRow)
+			} else {
+				for i := 0; i < width*4; i += 4 {
+					r, g, b, a := srcRow[i+0], srcRow[i+1], srcRow[i+2], srcRow[i+3]
+					if a > 0 && a < 255 {
+						r = uint8(min(255, int(r)*255/int(a)))
+						g = uint8(min(255, int(g)*255/int(a)))
+						b = uint8(min(255, int(b)*255/int(a)))
+					}
+					dstRow[i+0] = r
+					dstRow[i+1] = g
+					dstRow[i+2] = b
+					dstRow[i+3] = a
+				}
+			}
+		}
+	case 13: // QImage::Format_RGB888
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*3]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			for x := 0; x < width; x++ {
+				dstRow[x*4+0] = srcRow[x*3+0]
+				dstRow[x*4+1] = srcRow[x*3+1]
+				dstRow[x*4+2] = srcRow[x*3+2]
+				dstRow[x*4+3] = 255
+			}
+		}
+	case 29: // QImage::Format_BGR888
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*3]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			for x := 0; x < width; x++ {
+				dstRow[x*4+0] = srcRow[x*3+2]
+				dstRow[x*4+1] = srcRow[x*3+1]
+				dstRow[x*4+2] = srcRow[x*3+0]
+				dstRow[x*4+3] = 255
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported KWin QImage format %d", format)
+	}
+	return dst, nil
+}
+
+// captureWithKWinDBus grabs raw framebuffer pixels straight from KDE KWin over D-Bus UnixFD
+// without spawning spectacle or encoding/decoding PNG (~15-25ms).
+func captureWithKWinDBus(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
+	conn := getSessionDBus()
+	if conn == nil {
+		return nil, errors.New("D-Bus session bus unavailable")
+	}
+	rPipe, wPipe, err := os.Pipe()
 	if err != nil {
 		return nil, err
+	}
+	defer rPipe.Close()
+
+	// Drain pipe concurrently so KWin never blocks when writing large 4K framebuffers.
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readRes, 1)
+	go func() {
+		b, rErr := io.ReadAll(rPipe)
+		readCh <- readRes{data: b, err: rErr}
+	}()
+
+	kwinOpts := map[string]dbus.Variant{
+		"include-cursor":    dbus.MakeVariant(opts.IncludeCursor),
+		"native-resolution": dbus.MakeVariant(true),
+	}
+	obj := conn.Object("org.kde.KWin", dbus.ObjectPath("/org/kde/KWin/ScreenShot2"))
+	var call *dbus.Call
+	switch {
+	case opts.Mode == ModeActiveWindow:
+		kwinOpts["include-decoration"] = dbus.MakeVariant(true)
+		call = obj.CallWithContext(ctx, "org.kde.KWin.ScreenShot2.CaptureActiveWindow", 0, kwinOpts, dbus.UnixFD(wPipe.Fd()))
+	case opts.Mode == ModeFullScreen && opts.MultiDisplay:
+		call = obj.CallWithContext(ctx, "org.kde.KWin.ScreenShot2.CaptureActiveScreen", 0, kwinOpts, dbus.UnixFD(wPipe.Fd()))
+	case opts.Mode == ModeRegion && !opts.Region.Empty():
+		r := opts.Region.Canon()
+		call = obj.CallWithContext(ctx, "org.kde.KWin.ScreenShot2.CaptureArea", 0, int32(r.Min.X), int32(r.Min.Y), uint32(r.Dx()), uint32(r.Dy()), kwinOpts, dbus.UnixFD(wPipe.Fd()))
+	default:
+		call = obj.CallWithContext(ctx, "org.kde.KWin.ScreenShot2.CaptureWorkspace", 0, kwinOpts, dbus.UnixFD(wPipe.Fd()))
+	}
+	// Close parent write-end immediately after passing FD over D-Bus so reader receives EOF once KWin finishes writing.
+	_ = wPipe.Close()
+
+	var meta map[string]dbus.Variant
+	if err := call.Store(&meta); err != nil {
+		return nil, err
+	}
+	var rr readRes
+	select {
+	case rr = <-readCh:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if rr.err != nil {
+		return nil, rr.err
+	}
+	w, okW := dbusVariantUint32(meta, "width")
+	h, okH := dbusVariantUint32(meta, "height")
+	stride, okS := dbusVariantUint32(meta, "stride")
+	qfmt, okF := dbusVariantUint32(meta, "format")
+	if !okW || !okH || !okS || !okF {
+		return nil, errors.New("incomplete KWin ScreenShot2 metadata")
+	}
+	img, err := decodeQImageRaw(rr.data, int(w), int(h), int(stride), int(qfmt))
+	if err != nil {
+		return nil, err
+	}
+	return cropForDisplayBounds(img, opts), nil
+}
+
+// captureWithGnomeShellDBus invokes org.gnome.Shell.Screenshot directly over D-Bus in-process (zero gdbus spawn).
+func captureWithGnomeShellDBus(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
+	conn := getSessionDBus()
+	if conn == nil {
+		return nil, errors.New("D-Bus session bus unavailable")
 	}
 	tmp, cleanup, err := createTempPNGPath("myl4uncher-cap-gnomeshell")
 	if err != nil {
@@ -262,44 +495,29 @@ func captureWithGnomeShellDBus(ctx context.Context, opts CaptureOptions) (*image
 	}
 	defer cleanup()
 
-	incCur := "false"
-	if opts.IncludeCursor {
-		incCur = "true"
-	}
-	var args []string
+	obj := conn.Object("org.gnome.Shell.Screenshot", dbus.ObjectPath("/org/gnome/Shell/Screenshot"))
+	var call *dbus.Call
 	if opts.Mode == ModeActiveWindow {
-		args = []string{
-			"call", "--session",
-			"--dest", "org.gnome.Shell.Screenshot",
-			"--object-path", "/org/gnome/Shell/Screenshot",
-			"--method", "org.gnome.Shell.Screenshot.ScreenshotWindow",
-			"true", incCur, "false", tmp,
-		}
+		call = obj.CallWithContext(ctx, "org.gnome.Shell.Screenshot.ScreenshotWindow", 0, true, opts.IncludeCursor, false, tmp)
 	} else if (opts.Mode == ModeRegion && !opts.Region.Empty()) || (opts.Mode == ModeFullScreen && opts.MultiDisplay && !opts.DisplayBounds.Empty()) {
 		r := opts.Region.Canon()
 		if opts.Mode == ModeFullScreen {
 			r = opts.DisplayBounds.Canon()
 		}
-		args = []string{
-			"call", "--session",
-			"--dest", "org.gnome.Shell.Screenshot",
-			"--object-path", "/org/gnome/Shell/Screenshot",
-			"--method", "org.gnome.Shell.Screenshot.ScreenshotArea",
-			fmt.Sprintf("%d", r.Min.X), fmt.Sprintf("%d", r.Min.Y),
-			fmt.Sprintf("%d", r.Dx()), fmt.Sprintf("%d", r.Dy()),
-			"false", tmp,
-		}
+		call = obj.CallWithContext(ctx, "org.gnome.Shell.Screenshot.ScreenshotArea", 0, int32(r.Min.X), int32(r.Min.Y), int32(r.Dx()), int32(r.Dy()), false, tmp)
 	} else {
-		args = []string{
-			"call", "--session",
-			"--dest", "org.gnome.Shell.Screenshot",
-			"--object-path", "/org/gnome/Shell/Screenshot",
-			"--method", "org.gnome.Shell.Screenshot.Screenshot",
-			incCur, "false", tmp,
-		}
+		call = obj.CallWithContext(ctx, "org.gnome.Shell.Screenshot.Screenshot", 0, opts.IncludeCursor, false, tmp)
 	}
-	if err := exec.CommandContext(ctx, bin, args...).Run(); err != nil {
-		return nil, err
+	var ok bool
+	var outFile string
+	if err := call.Store(&ok, &outFile); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("gnome-shell screenshot returned false")
+	}
+	if outFile != "" {
+		tmp = outFile
 	}
 	data, err := os.ReadFile(tmp)
 	if err != nil || len(data) == 0 {
@@ -308,148 +526,72 @@ func captureWithGnomeShellDBus(ctx context.Context, opts CaptureOptions) (*image
 	return decodeToNRGBA(data)
 }
 
-const xdgPortalPyScript = `
-import sys
-try:
-    import gi
-    gi.require_version('Gio', '2.0')
-    from gi.repository import Gio, GLib
-
-    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    loop = GLib.MainLoop()
-    uri_out = []
-
-    def on_resp(conn, sender, path, iface, sig, params):
-        code, res = params.unpack()
-        if code == 0 and 'uri' in res:
-            uri_out.append(res['uri'])
-        loop.quit()
-
-    sub = bus.signal_subscribe(
-        'org.freedesktop.portal.Desktop',
-        'org.freedesktop.portal.Request',
-        'Response',
-        None, None, Gio.DBusSignalFlags.NONE, on_resp
-    )
-    GLib.timeout_add(3500, lambda: (loop.quit(), False)[1])
-    bus.call_sync(
-        'org.freedesktop.portal.Desktop',
-        '/org/freedesktop/portal/desktop',
-        'org.freedesktop.portal.Screenshot',
-        'Screenshot',
-        GLib.Variant('(sa{sv})', ('', {'interactive': GLib.Variant('b', False)})),
-        GLib.VariantType('(o)'),
-        Gio.DBusCallFlags.NONE, 3000, None
-    )
-    loop.run()
-    bus.signal_unsubscribe(sub)
-    if not uri_out:
-        sys.exit(1)
-    print(uri_out[0])
-except ImportError:
-    import ctypes, os, time
-    gio = ctypes.CDLL('libgio-2.0.so.0')
-    glib = ctypes.CDLL('libglib-2.0.so.0')
-    gobj = ctypes.CDLL('libgobject-2.0.so.0')
-
-    gio.g_bus_get_sync.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-    gio.g_bus_get_sync.restype = ctypes.c_void_p
-    gio.g_dbus_connection_get_unique_name.argtypes = [ctypes.c_void_p]
-    gio.g_dbus_connection_get_unique_name.restype = ctypes.c_char_p
-    gio.g_dbus_connection_signal_subscribe.argtypes = [
-        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p
-    ]
-    gio.g_dbus_connection_signal_subscribe.restype = ctypes.c_uint
-    gio.g_dbus_connection_signal_unsubscribe.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    gio.g_dbus_connection_call_sync.argtypes = [
-        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
-    ]
-    gio.g_dbus_connection_call_sync.restype = ctypes.c_void_p
-
-    glib.g_variant_new_parsed.restype = ctypes.c_void_p
-    glib.g_variant_get_child_value.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    glib.g_variant_get_child_value.restype = ctypes.c_void_p
-    glib.g_variant_get_uint32.argtypes = [ctypes.c_void_p]
-    glib.g_variant_get_uint32.restype = ctypes.c_uint32
-    glib.g_variant_lookup_value.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-    glib.g_variant_lookup_value.restype = ctypes.c_void_p
-    glib.g_variant_get_string.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    glib.g_variant_get_string.restype = ctypes.c_char_p
-    glib.g_variant_unref.argtypes = [ctypes.c_void_p]
-    glib.g_main_context_default.restype = ctypes.c_void_p
-    glib.g_main_context_iteration.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    glib.g_main_context_iteration.restype = ctypes.c_int
-
-    bus = gio.g_bus_get_sync(2, None, None)
-    if not bus:
-        sys.exit(1)
-    uniq = gio.g_dbus_connection_get_unique_name(bus).decode('utf-8').lstrip(':').replace('.', '_')
-    tok = f'myl4cap_{os.getpid()}'
-    req_path = f'/org/freedesktop/portal/desktop/request/{uniq}/{tok}'.encode('utf-8')
-    uri_out = []
-    done = [False]
-
-    CBTYPE = ctypes.CFUNCTYPE(
-        None, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p
-    )
-    def on_sig(conn, sender, path, iface, sig, params, udata):
-        c0 = glib.g_variant_get_child_value(params, 0)
-        c1 = glib.g_variant_get_child_value(params, 1)
-        code = glib.g_variant_get_uint32(c0)
-        if code == 0 and c1:
-            uv = glib.g_variant_lookup_value(c1, b'uri', None)
-            if uv:
-                s = glib.g_variant_get_string(uv, None)
-                if s:
-                    uri_out.append(s.decode('utf-8'))
-                glib.g_variant_unref(uv)
-        glib.g_variant_unref(c0)
-        glib.g_variant_unref(c1)
-        done[0] = True
-
-    cb = CBTYPE(on_sig)
-    sub_id = gio.g_dbus_connection_signal_subscribe(
-        bus, b'org.freedesktop.portal.Desktop', b'org.freedesktop.portal.Request',
-        b'Response', req_path, None, 0, cb, None, None
-    )
-    parsed = glib.g_variant_new_parsed(
-        f"('', {{'interactive': <false>, 'handle_token': <'{tok}'>}})".encode('utf-8')
-    )
-    ret = gio.g_dbus_connection_call_sync(
-        bus, b'org.freedesktop.portal.Desktop', b'/org/freedesktop/portal/desktop',
-        b'org.freedesktop.portal.Screenshot', b'Screenshot',
-        parsed, None, 0, 3000, None, None
-    )
-    if not ret:
-        gio.g_dbus_connection_signal_unsubscribe(bus, sub_id)
-        sys.exit(1)
-    glib.g_variant_unref(ret)
-    ctx_def = glib.g_main_context_default()
-    deadline = time.monotonic() + 3.5
-    while not done[0] and time.monotonic() < deadline:
-        glib.g_main_context_iteration(ctx_def, 1)
-    gio.g_dbus_connection_signal_unsubscribe(bus, sub_id)
-    if not uri_out:
-        sys.exit(1)
-    print(uri_out[0])
-`
-
+// captureWithXDGPortal invokes org.freedesktop.portal.Screenshot directly in-process over godbus/dbus/v5,
+// communicating with the already-resident xdg-desktop-portal-kde/gnome daemon with zero subprocess startup.
 func captureWithXDGPortal(ctx context.Context, opts CaptureOptions) (*image.NRGBA, error) {
-	py, err := exec.LookPath("python3")
-	if err != nil {
+	conn := getSessionDBus()
+	if conn == nil {
+		return nil, errors.New("D-Bus session bus unavailable")
+	}
+	names := conn.Names()
+	if len(names) == 0 {
+		return nil, errors.New("D-Bus unique name unavailable")
+	}
+	sender := strings.ReplaceAll(strings.TrimPrefix(names[0], ":"), ".", "_")
+	tok := fmt.Sprintf("myl4cap_%d_%d", os.Getpid(), portalTokenSeq.Add(1))
+	reqPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", sender, tok))
+
+	if err := conn.AddMatchSignal(
+		dbus.WithMatchInterface("org.freedesktop.portal.Request"),
+		dbus.WithMatchMember("Response"),
+		dbus.WithMatchObjectPath(reqPath),
+	); err != nil {
 		return nil, err
 	}
-	out, err := exec.CommandContext(ctx, py, "-c", xdgPortalPyScript).Output()
-	if err != nil {
+	defer func() {
+		_ = conn.RemoveMatchSignal(
+			dbus.WithMatchInterface("org.freedesktop.portal.Request"),
+			dbus.WithMatchMember("Response"),
+			dbus.WithMatchObjectPath(reqPath),
+		)
+	}()
+
+	sigCh := make(chan *dbus.Signal, 4)
+	conn.Signal(sigCh)
+	defer conn.RemoveSignal(sigCh)
+
+	portalOpts := map[string]dbus.Variant{
+		"interactive":  dbus.MakeVariant(false),
+		"handle_token": dbus.MakeVariant(tok),
+	}
+	obj := conn.Object("org.freedesktop.portal.Desktop", dbus.ObjectPath("/org/freedesktop/portal/desktop"))
+	var handle dbus.ObjectPath
+	if err := obj.CallWithContext(ctx, "org.freedesktop.portal.Screenshot.Screenshot", 0, "", portalOpts).Store(&handle); err != nil {
 		return nil, err
 	}
-	rawURI := strings.TrimSpace(string(out))
-	u, err := url.Parse(rawURI)
+
+	var rawURI string
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case sig := <-sigCh:
+			if sig == nil || sig.Path != reqPath || len(sig.Body) < 2 {
+				continue
+			}
+			code, _ := sig.Body[0].(uint32)
+			if code != 0 {
+				return nil, fmt.Errorf("portal screenshot declined or failed (code=%d)", code)
+			}
+			res, _ := sig.Body[1].(map[string]dbus.Variant)
+			if uv, ok := res["uri"]; ok {
+				rawURI, _ = uv.Value().(string)
+			}
+			goto gotURI
+		}
+	}
+gotURI:
+	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil || u.Scheme != "file" || u.Path == "" {
 		return nil, errors.New("invalid portal screenshot URI")
 	}

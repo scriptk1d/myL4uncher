@@ -46,6 +46,18 @@
   </recommends>
 
   <releases>
+    <release version="0.7.3" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.7.3</url>
+      <description>
+        <p>Eliminated F1 screenshot wakeup latency via in-process Linux D-Bus capture (native KDE KWin ScreenShot2 raw framebuffer pipe, resident XDG Desktop Portal, and GNOME Shell D-Bus with zero subprocess cold-starts) plus a pre-warmed reusable full-screen overlay window and background capture goroutine; added a 100% pure-Go built-in offline QR code and 1D/2D barcode decoder (multi-QR, Code128/39/93, EAN/UPC, ITF, Codabar, DataMatrix, Aztec) with automatic quiet-zone padding, dark-mode inversion, upscaling, and rotation retries; reduced step-number annotation badges to compact 18-34 DIP discs with anti-aliased centered digits; and added Linux fc-match CJK font discovery for crisp multilingual text annotations.</p>
+      </description>
+    </release>
+    <release version="0.7.2" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.7.2</url>
+      <description>
+        <p>Overhauled vector arrow preview, freehand eraser and brush ergonomics with live brush rings, direct handle manipulation with single-step undo, unified CommitCapture pipeline, floating pin lifecycle with GIF playback and atomic backup recovery, and end-to-end acceptance test suites.</p>
+      </description>
+    </release>
     <release version="0.7.1" date="2027-01-01">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.7.1</url>
       <description>
