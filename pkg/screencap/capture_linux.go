@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 // ProbeCaptureBackends reports which Linux screen capture backends are available.
@@ -43,50 +44,74 @@ func ProbeCaptureBackends() []BackendInfo {
 	return out
 }
 
+var (
+	linuxCapMu          sync.Mutex
+	lastGoodLinuxCap    string
+)
+
+func runLinuxCapBackend(ctx context.Context, name string, opts CaptureOptions) (*image.NRGBA, error) {
+	switch name {
+	case "grim":
+		return captureWithGrim(ctx, opts)
+	case "spectacle":
+		return captureWithSpectacle(ctx, opts)
+	case "gnome-shell-dbus":
+		return captureWithGnomeShellDBus(ctx, opts)
+	case "gnome-screenshot":
+		return captureWithGnomeScreenshot(ctx, opts)
+	case "xdg-desktop-portal":
+		return captureWithXDGPortal(ctx, opts)
+	case "maim":
+		return captureWithMaim(ctx, opts)
+	case "scrot":
+		return captureWithScrot(ctx, opts)
+	case "import":
+		return captureWithImport(ctx, opts)
+	case "ffmpeg-x11grab":
+		return captureWithFFmpegX11(ctx, opts)
+	default:
+		return nil, errors.New("unknown capture backend")
+	}
+}
+
 func captureNative(ctx context.Context, opts CaptureOptions) (*image.NRGBA, string, image.Rectangle, error) {
 	isWayland := isWaylandSession()
 
-	if isWayland {
-		// 1. wlroots compositors (Hyprland, Sway, River, Niri)
-		if img, err := captureWithGrim(ctx, opts); err == nil {
-			return img, "grim", img.Bounds(), nil
-		}
-		// 2. KDE Plasma 5 / 6 Wayland
-		if img, err := captureWithSpectacle(ctx, opts); err == nil {
-			return img, "spectacle", img.Bounds(), nil
-		}
-		// 3. GNOME 42+ Wayland built-in Shell D-Bus screenshot (works without gnome-screenshot CLI)
-		if img, err := captureWithGnomeShellDBus(ctx, opts); err == nil {
-			return img, "gnome-shell-dbus", img.Bounds(), nil
-		}
-		// 4. Legacy/installed gnome-screenshot CLI
-		if img, err := captureWithGnomeScreenshot(ctx, opts); err == nil {
-			return img, "gnome-screenshot", img.Bounds(), nil
-		}
-		// 5. Universal Wayland XDG Desktop Portal Screenshot (KDE/GNOME/Cosmic/wlroots fallback)
-		if img, err := captureWithXDGPortal(ctx, opts); err == nil {
-			return img, "xdg-desktop-portal", img.Bounds(), nil
+	// Fast path: reuse the previously proven working capture backend on first try.
+	linuxCapMu.Lock()
+	cached := lastGoodLinuxCap
+	linuxCapMu.Unlock()
+	if cached != "" {
+		if img, err := runLinuxCapBackend(ctx, cached, opts); err == nil {
+			return img, cached, img.Bounds(), nil
 		}
 	}
 
-	if img, err := captureWithMaim(ctx, opts); err == nil {
-		return img, "maim", img.Bounds(), nil
-	}
-	if img, err := captureWithScrot(ctx, opts); err == nil {
-		return img, "scrot", img.Bounds(), nil
-	}
-	if img, err := captureWithImport(ctx, opts); err == nil {
-		return img, "import", img.Bounds(), nil
-	}
-	if !isWayland {
-		if img, err := captureWithSpectacle(ctx, opts); err == nil {
-			return img, "spectacle", img.Bounds(), nil
+	var order []string
+	if isWayland {
+		desk := strings.ToLower(strings.TrimSpace(os.Getenv("XDG_CURRENT_DESKTOP")))
+		switch {
+		case strings.Contains(desk, "kde") || strings.Contains(desk, "plasma") || strings.TrimSpace(os.Getenv("KDE_FULL_SESSION")) != "":
+			order = []string{"spectacle", "xdg-desktop-portal", "grim", "gnome-shell-dbus", "gnome-screenshot"}
+		case strings.Contains(desk, "gnome"):
+			order = []string{"gnome-shell-dbus", "gnome-screenshot", "xdg-desktop-portal", "grim", "spectacle"}
+		default:
+			order = []string{"grim", "spectacle", "gnome-shell-dbus", "gnome-screenshot", "xdg-desktop-portal"}
 		}
-		if img, err := captureWithGnomeScreenshot(ctx, opts); err == nil {
-			return img, "gnome-screenshot", img.Bounds(), nil
+		order = append(order, "maim", "scrot", "import")
+	} else {
+		order = []string{"maim", "scrot", "import", "spectacle", "gnome-screenshot", "ffmpeg-x11grab"}
+	}
+
+	for _, name := range order {
+		if name == cached {
+			continue
 		}
-		if img, err := captureWithFFmpegX11(ctx, opts); err == nil {
-			return img, "ffmpeg-x11grab", img.Bounds(), nil
+		if img, err := runLinuxCapBackend(ctx, name, opts); err == nil {
+			linuxCapMu.Lock()
+			lastGoodLinuxCap = name
+			linuxCapMu.Unlock()
+			return img, name, img.Bounds(), nil
 		}
 	}
 

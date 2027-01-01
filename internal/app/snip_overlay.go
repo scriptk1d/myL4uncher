@@ -79,8 +79,9 @@ type SnipLaunchOptions struct {
 	AutoAction      string // optional CLI headless commit: "copy", "copy_file", "save", "pin", "ocr", "qr", "external", "share"
 	OutputPath      string // optional explicit file output path for CLI
 	ExternalCmd     string // optional override command for CLI --external
-	OpenHistoryIdx  int    // >= 0 opens directly onto history entry replay
+	OpenHistoryIdx  int                     // >= 0 opens directly onto history entry replay
 	HasHistoryIndex bool
+	OnRegionPicked  func(r image.Rectangle) // optional callback when used as an interactive region picker
 }
 
 // SnipHostDeps wires application services into the full-screen snip & direct annotation overlay.
@@ -258,9 +259,10 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 
 	var frozen *image.NRGBA
 	var wins []screencap.DetectedWindow
-	var elements []screencap.UIElement
+	var winsCh chan []screencap.DetectedWindow
 	var initAnnotations []screencap.Annotation
 	isTransparentBoard := false
+	needAsyncDetect := false
 
 	switch {
 	case opts.HasHistoryIndex && h.deps.History != nil:
@@ -292,17 +294,20 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 		frozen = screencap.NewTransparentWhiteboard(bw, bh)
 		isTransparentBoard = true
 	default:
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			wins = screencap.DetectVisibleWindows(ctx, db, sf, os.Getpid())
-		}()
-
 		capMode := screencap.ModeFullScreen
 		if mode == screencap.ModeActiveWindow {
 			capMode = screencap.ModeActiveWindow
 		}
+		if capMode == screencap.ModeFullScreen && opts.AutoAction == "" {
+			winsCh = make(chan []screencap.DetectedWindow, 1)
+			needAsyncDetect = true
+			go func() {
+				bgCtx, bgCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+				defer bgCancel()
+				winsCh <- screencap.DetectVisibleWindows(bgCtx, db, sf, os.Getpid())
+			}()
+		}
+
 		res, err := screencap.Capture(ctx, screencap.CaptureOptions{
 			Mode:          capMode,
 			DisplayBounds: db,
@@ -310,7 +315,6 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 			ScaleFactor:   sf,
 			IncludeCursor: incCursor,
 		})
-		wg.Wait()
 		if err != nil || res == nil || res.Image == nil {
 			if h.deps.NotifyFallback != nil && err != nil {
 				h.deps.NotifyFallback(err.Error())
@@ -318,8 +322,14 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 			return
 		}
 		frozen = res.Image
-		if capMode == screencap.ModeFullScreen {
-			elements = screencap.DetectUIElements(ctx, wins, frozen, db, sf, os.Getpid())
+		if winsCh != nil {
+			// Non-blocking check: use windows immediately if already ready, otherwise never delay showing the overlay!
+			select {
+			case w := <-winsCh:
+				wins = w
+				winsCh = nil
+			default:
+			}
 		}
 	}
 
@@ -328,7 +338,6 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 	}
 
 	sess := newSnipOverlaySession(h, frozen, db, sf, wins)
-	sess.elements = elements
 	sess.captureMode = mode
 	sess.includeCursor = incCursor
 	sess.multiDisplay = multi
@@ -357,6 +366,9 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 	}
 	if opts.ExternalCmd != "" {
 		sess.cliExternalCmd = opts.ExternalCmd
+	}
+	if opts.OnRegionPicked != nil {
+		sess.onRegionPicked = opts.OnRegionPicked
 	}
 
 	// Apply pre-locked selection for repeat-last, custom size, initial rect, whiteboard, or active window.
@@ -440,6 +452,48 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 	})
 	win.Show()
 	win.Focus()
+
+	if needAsyncDetect {
+		go func(ch chan []screencap.DetectedWindow, initialWins []screencap.DetectedWindow) {
+			wList := initialWins
+			if ch != nil {
+				wList = <-ch
+				if len(wList) > 0 {
+					sess.detMu.Lock()
+					sess.windows = wList
+					sess.detMu.Unlock()
+					if sess.win != nil && !sess.win.IsDestroyed() {
+						sess.win.Update(func() {
+							if !sess.selLocked && sess.hasMouse {
+								sess.updateHoverWindow(sess.mouseX, sess.mouseY)
+								sess.requestRepaint()
+							}
+						})
+					}
+				}
+			}
+			if len(wList) == 0 {
+				return
+			}
+			elCtx, elCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer elCancel()
+			elems := screencap.DetectUIElements(elCtx, wList, frozen, db, sf, os.Getpid())
+			if len(elems) == 0 {
+				return
+			}
+			sess.detMu.Lock()
+			sess.elements = elems
+			sess.detMu.Unlock()
+			if sess.win != nil && !sess.win.IsDestroyed() {
+				sess.win.Update(func() {
+					if !sess.selLocked && sess.hasMouse {
+						sess.updateHoverWindow(sess.mouseX, sess.mouseY)
+						sess.requestRepaint()
+					}
+				})
+			}
+		}(winsCh, wins)
+	}
 }
 
 func (h *snipOverlayHost) clearActive(sess *snipOverlaySession) {
@@ -464,6 +518,7 @@ type snipOverlaySession struct {
 	win        *desktop.Window
 	dispBounds image.Rectangle
 	dispScale  float64
+	detMu      sync.RWMutex
 	windows    []screencap.DetectedWindow
 	elements   []screencap.UIElement
 
@@ -476,6 +531,7 @@ type snipOverlaySession struct {
 	historyIdx       int // -1 = live capture, >=0 = replaying HistoryStore entry
 	cliOutputPath    string
 	cliExternalCmd   string
+	onRegionPicked   func(r image.Rectangle)
 
 	doc         *screencap.Document
 	pal         screencap.PaletteConfig
@@ -546,6 +602,7 @@ type snipOverlaySession struct {
 	dimHSig        *ui.Signal[string]
 	dimRadiusSig   *ui.Signal[string]
 	palEditing     bool
+	moreToolsOpen  bool
 	palHexSig      *ui.Signal[string]
 	palJSONSig     *ui.Signal[string]
 	extractResSig  *ui.Signal[string]
@@ -583,7 +640,10 @@ func newSnipOverlaySession(
 	}
 	pal.Normalize()
 
-	rendered := doc.Render()
+	rendered := doc.Base
+	if rendered == nil || len(doc.Annotations) > 0 {
+		rendered = doc.Render()
+	}
 	ss := &snipOverlaySession{
 		host:           host,
 		dispBounds:     dispBounds,
@@ -730,8 +790,13 @@ func (ss *snipOverlaySession) effectiveTargetDIP() ui.Rect {
 }
 
 func (ss *snipOverlaySession) updateHoverWindow(x, y float32) {
-	if len(ss.elements) > 0 {
-		stack := screencap.ElementHitStack(ss.elements, int(x), int(y), int(ss.canvasW), int(ss.canvasH))
+	ss.detMu.RLock()
+	elems := ss.elements
+	wins := ss.windows
+	ss.detMu.RUnlock()
+
+	if len(elems) > 0 {
+		stack := screencap.ElementHitStack(elems, int(x), int(y), int(ss.canvasW), int(ss.canvasH))
 		ss.hoverStack = stack
 		// Default to the window layer so single-click reliably snaps the full window;
 		// scrolling mouse wheel or pressing Tab/[/] steps cleanly into child elements or up to full screen.
@@ -750,7 +815,7 @@ func (ss *snipOverlaySession) updateHoverWindow(x, y float32) {
 			return
 		}
 	}
-	w, ok := screencap.HitTestWindow(ss.windows, int(x), int(y), int(ss.canvasW), int(ss.canvasH))
+	w, ok := screencap.HitTestWindow(wins, int(x), int(y), int(ss.canvasW), int(ss.canvasH))
 	ss.hoverWin = w
 	ss.hasHoverWin = ok || (w.Bounds.Dx() > 0 && w.Bounds.Dy() > 0)
 	ss.hoverStack = nil
@@ -2013,6 +2078,21 @@ func (ss *snipOverlaySession) runAutoAction(action string) {
 }
 
 func (ss *snipOverlaySession) commitCopy() {
+	if ss.onRegionPicked != nil {
+		cb := ss.onRegionPicked
+		targetDIP := ss.effectiveTargetDIP()
+		imgRect := ss.dipRectToImageRect(targetDIP)
+		sf := ss.dispScale
+		if sf <= 0 {
+			sf = 1.0
+		}
+		ox := int(math.Round(float64(ss.dispBounds.Min.X) * sf))
+		oy := int(math.Round(float64(ss.dispBounds.Min.Y) * sf))
+		picked := image.Rect(ox+imgRect.Min.X, oy+imgRect.Min.Y, ox+imgRect.Max.X, oy+imgRect.Max.Y)
+		ss.closeOverlay()
+		cb(picked)
+		return
+	}
 	cropped, screenRect := ss.cropFinalSelection()
 	if data, err := screencap.EncodePNG(cropped); err == nil {
 		_ = screencap.WriteImageToClipboard(cropped, data, desktop.Clipboard.WriteImage)
@@ -2042,8 +2122,13 @@ func (ss *snipOverlaySession) commitCopyAsFile() {
 
 func (ss *snipOverlaySession) commitPin() {
 	cropped, screenRect := ss.cropFinalSelection()
-	if ss.host != nil && ss.host.deps.Pins != nil {
-		it := ss.host.deps.Pins.AddImagePinAt(
+	host := ss.host
+	onDone := ss.onTestComplete
+	// Close the full-screen always-on-top F1 mask BEFORE opening the pin window
+	// so the floating pin immediately receives top stacking & focus cleanly.
+	ss.closeOverlay()
+	if host != nil && host.deps.Pins != nil {
+		it := host.deps.Pins.AddImagePinAt(
 			fmt.Sprintf("%dx%d", cropped.Bounds().Dx(), cropped.Bounds().Dy()),
 			cropped,
 			screenRect.Min.X,
@@ -2051,23 +2136,22 @@ func (ss *snipOverlaySession) commitPin() {
 			max(48, screenRect.Dx()),
 			max(36, screenRect.Dy()),
 		)
-		if ss.host.deps.ConfigStore != nil && it != nil {
-			sc := ss.host.deps.ConfigStore.Get().Screenshot
-			ss.host.deps.Pins.Update(it.ID, func(p *screencap.PinItem) {
+		if host.deps.ConfigStore != nil && it != nil {
+			sc := host.deps.ConfigStore.Get().Screenshot
+			host.deps.Pins.Update(it.ID, func(p *screencap.PinItem) {
 				p.AllWorkspaces = sc.PinAllWorkspaces
 				p.ThumbnailW = sc.DefaultThumbW
 				p.ThumbnailH = sc.DefaultThumbH
 			})
-			it = ss.host.deps.Pins.Get(it.ID)
+			it = host.deps.Pins.Get(it.ID)
 		}
-		if ss.host.deps.PinWindows != nil {
-			ss.host.deps.PinWindows.OpenOrSyncPin(it)
+		if host.deps.PinWindows != nil {
+			host.deps.PinWindows.OpenOrSyncPin(it)
 		}
 	}
-	if ss.onTestComplete != nil {
-		ss.onTestComplete("pin", cropped, screenRect)
+	if onDone != nil {
+		onDone("pin", cropped, screenRect)
 	}
-	ss.closeOverlay()
 }
 
 func (ss *snipOverlaySession) commitSave() {

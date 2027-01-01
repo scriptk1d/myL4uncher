@@ -46,6 +46,12 @@
   </recommends>
 
   <releases>
+    <release version="0.7.1" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.7.1</url>
+      <description>
+        <p>Instant F1 screenshot startup via asynchronous window/element detection, single-display fast path, cached Linux capture backend, and zero-copy initial frame rendering; redesigned the F1 annotation bar into a compact pure-icon strip with a drop-down contextual bar (proportional dot pen tips, hatch fill toggle, sub-shape icons, checkerboard rainbow active color tile, and 2-row draggable color swatch grid); fixed floating pin duplicate window re-entrancy, immediate bitmap repaint on transforms, and crop drag handling; and overhauled cross-platform Screen Recording across Wayland, X11, Windows, and macOS with composited ffmpeg-pipe fallback, XDG Portal PipeWire support, encoder probing, visual region picking, async stop/cancel, and a compact floating recording HUD.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2027-01-01">
       <url type="details">https://github.com/scriptk1d/myL4uncher/releases/tag/v0.7.0</url>
       <description>

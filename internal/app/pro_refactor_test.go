@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"image"
+	"image/color"
 	"path/filepath"
 	"testing"
 	"time"
@@ -165,8 +166,11 @@ func TestSnipOverlay_ProFeaturesInteraction(t *testing.T) {
 		t.Fatalf("expected Key4 to select pen slot index 3, got %d", sess.penSlot)
 	}
 
-	// 3. Drag selection, draw rotatable round rect, select & rotate with ]
+	// 3. Drag selection, open Shapes contextual bar, pick RoundRect, draw, select & rotate with ]
 	tt.Drag(ui.Point{X: 200, Y: 120}, ui.Point{X: 900, Y: 520})
+	if err := tt.Click("矩形"); err != nil {
+		t.Fatalf("click 矩形: %v", err)
+	}
 	if err := tt.Click("圆矩"); err != nil {
 		t.Fatalf("click 圆矩: %v", err)
 	}
@@ -189,6 +193,40 @@ func TestSnipOverlay_ProFeaturesInteraction(t *testing.T) {
 
 	if unt := tt.Untracked(); len(unt) > 0 {
 		t.Fatalf("untracked signal reads in pro snip overlay test: %v", unt)
+	}
+}
+
+func TestPinManager_AddImagePinAtAtomicSingleNotify(t *testing.T) {
+	pm := screencap.NewPinManager()
+	notifyCount := 0
+	var observedPos bool
+	var observedW, observedH int
+	pm.OnChange(func() {
+		notifyCount++
+		items := pm.Items("")
+		if len(items) == 1 {
+			observedPos = items[0].HasScreenPos
+			observedW = items[0].LogicalW
+			observedH = items[0].LogicalH
+		}
+	})
+
+	img := screencap.NewWhiteboard(400, 300, color.NRGBA{R: 56, G: 189, B: 248, A: 255})
+	it := pm.AddImagePinAt("1:1 Pin", img, 120, 80, 200, 150)
+	if it == nil {
+		t.Fatalf("expected non-nil pin item")
+	}
+	if notifyCount != 1 {
+		t.Fatalf("expected AddImagePinAt to fire OnChange exactly once, got %d", notifyCount)
+	}
+	if !observedPos || observedW != 200 || observedH != 150 {
+		t.Fatalf("expected final position & logical size on first notify, got pos=%v size=%dx%d", observedPos, observedW, observedH)
+	}
+
+	// Quiet initial position storage must not trigger additional OnChange notifications.
+	pm.SetInitialPositionQuiet(it.ID, 300, 240)
+	if notifyCount != 1 {
+		t.Fatalf("expected SetInitialPositionQuiet not to notify, got count=%d", notifyCount)
 	}
 }
 

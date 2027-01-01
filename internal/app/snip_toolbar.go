@@ -8,32 +8,215 @@ import (
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/screencap"
-	"github.com/scriptk1d/nothing/button"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
 )
 
-// --- Floating In-Place Screen Toolbar, Contextual Properties, Swatch Drag-Reorder & Inline Popovers ---
+// Proportional solid circle SVGs for the 1-5 pen tip selectors in the contextual bar.
+var snipDotIcons = [5]*ui.SVG{
+	ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="1.8"/></svg>`)),
+	ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.0"/></svg>`)),
+	ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="4.2"/></svg>`)),
+	ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.3"/></svg>`)),
+	ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.4"/></svg>`)),
+}
 
-func (ss *snipOverlaySession) computeToolbarPlacement(hasStyleRow bool) (rightInset, topY float32) {
-	estW := min(float32(940), max(360, ss.canvasW-16))
-	tbH := float32(78)
+// --- Compact Pure-Icon Floating Screen Toolbar & Contextual Drop-Down Property Bar ---
+
+func (ss *snipOverlaySession) computeToolbarPlacement(hasStyleRow, hasMoreRow bool) (rightInset, topY float32) {
+	estW := min(float32(560), max(340, ss.canvasW-16))
+	tbH := float32(34)
 	if hasStyleRow {
-		tbH = 118
+		tbH += 38
+	}
+	if hasMoreRow {
+		tbH += 36
 	}
 	sel := ss.selRect
 	rightInset = ss.canvasW - (sel.X + sel.W)
 	maxRight := max(8, ss.canvasW-estW-8)
 	rightInset = max(8, min(rightInset, maxRight))
 
-	y := sel.Y + sel.H + 8
+	y := sel.Y + sel.H + 6
 	if y+tbH > ss.canvasH-8 {
-		y = sel.Y - tbH - 8
+		y = sel.Y - tbH - 6
 	}
 	if y < 8 {
-		y = max(8, min(sel.Y+sel.H-tbH-10, ss.canvasH-tbH-8))
+		y = max(8, min(sel.Y+sel.H-tbH-8, ss.canvasH-tbH-8))
 	}
 	return rightInset, y
+}
+
+func snipDivider() {
+	ui.Box().Style(
+		s.Width(1), s.Height(18), s.Margin(0, 2),
+		s.Background(s.Palette.BorderStrong), s.Radius(0),
+	)
+}
+
+func snipIconBtn(svg *ui.SVG, a11yLabel, tooltip string, active, disabled bool, onClick func()) {
+	bg := s.Palette.Surface
+	fg := s.Palette.Text
+	if active {
+		bg = s.Palette.Accent
+		fg = s.RGB(255, 255, 255)
+	} else if disabled {
+		fg = s.Palette.TextMuted
+	}
+	box := ui.Box().
+		Label(a11yLabel).
+		Tooltip(tooltip).
+		Style(
+			s.Width(28), s.Height(28),
+			s.Justify(s.Center), s.Align(s.Center),
+			s.Background(bg), s.Radius(0),
+			s.When(!active && !disabled, s.Hover(s.Background(s.Palette.SurfaceHover))),
+			s.When(!disabled, s.Cursor(s.CursorPointer)),
+		).
+		Children(func() {
+			ui.Icon(svg).Style(s.Width(16), s.Height(16), s.TextColor(fg))
+		})
+	if !disabled && onClick != nil {
+		box.OnClick(onClick)
+	}
+}
+
+func snipSubIconBtn(svg *ui.SVG, a11yLabel, tooltip string, active bool, onClick func()) {
+	bg := s.Palette.Surface
+	fg := s.Palette.Text
+	if active {
+		bg = s.Palette.Accent
+		fg = s.RGB(255, 255, 255)
+	}
+	ui.Box().
+		Label(a11yLabel).
+		Tooltip(tooltip).
+		OnClick(onClick).
+		Style(
+			s.Width(26), s.Height(26),
+			s.Justify(s.Center), s.Align(s.Center),
+			s.Background(bg), s.Radius(0),
+			s.When(!active, s.Hover(s.Background(s.Palette.SurfaceHover))),
+			s.Cursor(s.CursorPointer),
+		).
+		Children(func() {
+			ui.Icon(svg).Style(s.Width(15), s.Height(15), s.TextColor(fg))
+		})
+}
+
+func blendOverSolid(fg color.NRGBA, bgR, bgG, bgB uint8, alphaPct int) s.Color {
+	a := float64(clampInt(alphaPct, 10, 100)) / 100.0
+	r := uint8(float64(fg.R)*a + float64(bgR)*(1-a))
+	g := uint8(float64(fg.G)*a + float64(bgG)*(1-a))
+	b := uint8(float64(fg.B)*a + float64(bgB)*(1-a))
+	return s.RGB(r, g, b)
+}
+
+func (ss *snipOverlaySession) renderActiveColorTile(activeCol color.NRGBA) {
+	op := ss.pal.OpacityPct
+	ui.Box().
+		Label(i18n.T("调色板", "Palette")).
+		Tooltip(fmt.Sprintf("%s (%d%%)", i18n.T("当前颜色：点击自定义/分享调色板，滚轮调透明度", "Active color: click to edit/share palette, scroll for opacity"), op)).
+		OnClick(func() {
+			ss.palEditing = !ss.palEditing
+			ss.bumpToolbar()
+		}).
+		OnScroll(func(se ui.ScrollEvent) bool {
+			if se.DY == 0 {
+				return false
+			}
+			delta := 5
+			if se.DY > 0 {
+				delta = -5
+			}
+			ss.pal.AdjustOpacity(delta)
+			ss.persistPalette()
+			ss.applyStyleToSelectedAnnotation()
+			ss.bumpToolbar()
+			return true
+		}).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			// Crisp 4px checkerboard composited with active color at live opacity
+			cell := float32(4)
+			for cy := float32(0); cy < r.H; cy += cell {
+				for cx := float32(0); cx < r.W; cx += cell {
+					var bg uint8 = 232
+					if (int(cx/cell)+int(cy/cell))%2 == 1 {
+						bg = 186
+					}
+					cw := min(cell, r.W-cx)
+					ch := min(cell, r.H-cy)
+					p.Fill(ui.Rect{X: r.X + cx, Y: r.Y + cy, W: cw, H: ch}, blendOverSolid(activeCol, bg, bg, bg, op), 0)
+				}
+			}
+			// Compact bottom-right rainbow corner accent matching the reference picker tile
+			stripes := []s.Color{
+				s.RGB(239, 68, 68),
+				s.RGB(245, 158, 11),
+				s.RGB(34, 197, 94),
+				s.RGB(56, 189, 248),
+				s.RGB(168, 85, 247),
+			}
+			for i, col := range stripes {
+				sz := float32(10 - i*2)
+				if sz <= 0 {
+					break
+				}
+				p.Fill(ui.Rect{X: r.X + r.W - sz, Y: r.Y + r.H - sz, W: sz, H: sz}, col, 0)
+			}
+			p.Border(r, s.Palette.BorderStrong, 1, 0)
+		}).
+		Style(s.Width(26), s.Height(26), s.Radius(0), s.Cursor(s.CursorPointer))
+}
+
+func (ss *snipOverlaySession) renderSwatchCell(idx int, activeCol color.NRGBA) {
+	c := ss.pal.Swatches[idx].ToNRGBA()
+	isCur := c.R == activeCol.R && c.G == activeCol.G && c.B == activeCol.B
+	bw := float32(1)
+	bc := s.Palette.BorderStrong
+	if isCur {
+		bw = 2
+		bc = s.Palette.Accent
+	}
+	iCopy := idx
+	ui.Box().
+		Tooltip(i18n.T("点击选色；拖拽可重排调色板；滚轮调透明度", "Click to pick; drag to reorder; scroll for opacity")).
+		OnPointer(func(ev ui.PointerEvent) {
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button == 0 {
+					ss.swatchDragFrom = iCopy
+				}
+			case ui.PointerRelease:
+				if ss.swatchDragFrom >= 0 && ss.swatchDragFrom != iCopy {
+					if ss.pal.MoveSwatch(ss.swatchDragFrom, iCopy) {
+						ss.persistPalette()
+						ss.bumpToolbar()
+					}
+				} else {
+					ss.pal.SetToolColor(ss.activeTool, c)
+					ss.persistPalette()
+					ss.applyStyleToSelectedAnnotation()
+					ss.bumpToolbar()
+				}
+				ss.swatchDragFrom = -1
+			}
+		}).
+		OnHover(func(inside bool) {
+			if inside && ss.swatchDragFrom >= 0 && ss.swatchDragFrom != iCopy {
+				if ss.pal.MoveSwatch(ss.swatchDragFrom, iCopy) {
+					ss.swatchDragFrom = iCopy
+					ss.persistPalette()
+					ss.bumpToolbar()
+				}
+			}
+		}).
+		Style(
+			s.Width(12), s.Height(12), s.Radius(0),
+			s.Background(s.RGB(c.R, c.G, c.B)),
+			s.BorderWidth(bw), s.BorderColor(bc),
+			s.Cursor(s.CursorPointer),
+		)
 }
 
 func (ss *snipOverlaySession) renderFloatingOverlays() {
@@ -59,7 +242,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 				}).
 				AutoFocus().
 				Style(s.Width(190), s.Height(26), uikit.SquareInput)
-			uikit.PrimaryButtonSM(i18n.T("确定", "OK"), func() {
+			snipSubIconBtn(snipIconCheck, "OK", i18n.T("确认文字", "Confirm Text"), true, func() {
 				ss.commitPendingText()
 				ss.requestRepaint()
 				ss.bumpToolbar()
@@ -111,8 +294,8 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 					ss.bumpToolbar()
 				})
 			}
-			uikit.PrimaryButtonSM(i18n.T("应用", "Apply"), ss.applyDimEditor)
-			uikit.ChipButton("×", "", false, func() {
+			snipSubIconBtn(snipIconCheck, "Apply", i18n.T("应用尺寸", "Apply"), true, ss.applyDimEditor)
+			snipSubIconBtn(snipIconClose, "CloseDim", i18n.T("关闭", "Close"), false, func() {
 				ss.dimEditing = false
 				ss.bumpToolbar()
 			})
@@ -130,7 +313,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(i18n.T("自定义调色板与笔尖数 (1-5)", "Custom Palette & Pen Tips (1-5)")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
-				uikit.ChipButton("×", "", false, func() {
+				snipSubIconBtn(snipIconClose, "ClosePal", i18n.T("关闭", "Close"), false, func() {
 					ss.palEditing = false
 					ss.bumpToolbar()
 				})
@@ -201,12 +384,12 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		).Children(func() {
 			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4)).Children(func() {
 				ui.Text(i18n.T("识别结果", "Extracted Output")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
-				uikit.ChipButton(i18n.T("复制", "Copy"), "", false, func() {
+				snipSubIconBtn(snipIconCopy, "CopyOCR", i18n.T("复制结果", "Copy"), false, func() {
 					if ss.host != nil && ss.host.deps.CopyText != nil {
 						ss.host.deps.CopyText(res)
 					}
 				})
-				uikit.ChipButton("×", "", false, func() {
+				snipSubIconBtn(snipIconClose, "CloseOCR", i18n.T("关闭", "Close"), false, func() {
 					ss.extractResSig.Set("")
 					ss.bumpToolbar()
 				})
@@ -217,152 +400,185 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		})
 	}
 
-	// 5. Floating Screen-Mask 15-Tool Pro Annotation & Commit Toolbar
+	// 5. Compact Pure-Icon Floating Toolbar + Contextual Drop-Down Property Bar
 	hasStyleRow := ss.activeTool != screencap.ToolSelect || ss.doc.SelectedID != 0
-	tbRight, tbY := ss.computeToolbarPlacement(hasStyleRow)
+	hasMoreRow := ss.moreToolsOpen
+	tbRight, tbY := ss.computeToolbarPlacement(hasStyleRow, hasMoreRow)
+
+	selectTool := func(tk screencap.ToolKind) {
+		_ = ss.commitPendingText()
+		_ = ss.commitActivePolyline()
+		if ss.activeTool == tk {
+			ss.activeTool = screencap.ToolSelect
+		} else {
+			ss.activeTool = tk
+		}
+		ss.requestRepaint()
+		ss.bumpToolbar()
+	}
+
+	isShapeGroup := ss.activeTool == screencap.ToolRect || ss.activeTool == screencap.ToolRoundRect || ss.activeTool == screencap.ToolEllipse
+	isLineGroup := ss.activeTool == screencap.ToolLine || ss.activeTool == screencap.ToolPolyline
+	isMosaicGroup := ss.activeTool == screencap.ToolMosaic || ss.activeTool == screencap.ToolBlur
 
 	ui.Column().Style(
-		s.Position(s.Absolute), s.Right(tbRight), s.Top(tbY), s.MaxWidth(max(360, ss.canvasW-16)),
-		s.Gap(4), s.Padding(5, 7),
-		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+		s.Position(s.Absolute), s.Right(tbRight), s.Top(tbY), s.MaxWidth(max(340, ss.canvasW-16)),
+		s.Gap(4), s.Align(s.Start), s.Radius(0),
 	).Children(func() {
-		// Row 1: All 15 Annotation Tools + Undo/Redo
-		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(3), s.Align(s.Center), s.Wrap(true)).Children(func() {
-			tools := []struct {
-				k  screencap.ToolKind
-				zh string
-				en string
-			}{
-				{screencap.ToolSelect, "选", "Sel"},
-				{screencap.ToolRect, "矩形", "Rect"},
-				{screencap.ToolRoundRect, "圆矩", "Rnd"},
-				{screencap.ToolEllipse, "椭圆", "Oval"},
-				{screencap.ToolLine, "直线", "Line"},
-				{screencap.ToolPolyline, "折线", "Poly"},
-				{screencap.ToolArrow, "箭头", "Arrow"},
-				{screencap.ToolPencil, "画笔", "Pen"},
-				{screencap.ToolMarker, "记号", "Mark"},
-				{screencap.ToolMosaic, "马赛克", "Mosaic"},
-				{screencap.ToolBlur, "模糊", "Blur"},
-				{screencap.ToolNumber, "序号", "123"},
-				{screencap.ToolMagnify, "放大", "Zoom"},
-				{screencap.ToolText, "文字", "Text"},
-				{screencap.ToolEraser, "橡皮", "Erase"},
-			}
-			for _, item := range tools {
-				tk := item.k
-				uikit.ChipButton(i18n.T(item.zh, item.en), "", ss.activeTool == tk, func() {
-					_ = ss.commitPendingText()
-					_ = ss.commitActivePolyline()
-					ss.activeTool = tk
+		// Row 1: Pure Icon-Only Main Strip (1px accent frame, solid surface, vertical dividers)
+		ui.Row().Style(
+			s.Direction(s.Horizontal), s.Padding(1, 2), s.Gap(1), s.Align(s.Center),
+			s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+		).Children(func() {
+			// Group 1: Primary Drawing Tools (pure icons, zero text!)
+			snipIconBtn(snipIconShapes, "矩形", i18n.T("形状（矩形 / 圆角矩形 / 椭圆）", "Shapes (Rect / RoundRect / Ellipse)"), isShapeGroup, false, func() {
+				if isShapeGroup {
+					selectTool(ss.activeTool)
+				} else {
+					selectTool(screencap.ToolRect)
+				}
+			})
+			snipIconBtn(snipIconPolyline, "折线", i18n.T("折线 / 直线", "Polyline / Line"), isLineGroup, false, func() {
+				if isLineGroup {
+					selectTool(ss.activeTool)
+				} else {
+					selectTool(screencap.ToolPolyline)
+				}
+			})
+			snipIconBtn(snipIconArrow, "箭头", i18n.T("箭头（7种样式 / 双向 / 反向）", "Arrow (7 styles / Bi / Rev)"), ss.activeTool == screencap.ToolArrow, false, func() {
+				selectTool(screencap.ToolArrow)
+			})
+			snipIconBtn(snipIconPencil, "画笔", i18n.T("画笔", "Pencil"), ss.activeTool == screencap.ToolPencil, false, func() {
+				selectTool(screencap.ToolPencil)
+			})
+			snipIconBtn(snipIconMarker, "记号", i18n.T("记号笔 / 荧光笔", "Marker / Highlighter"), ss.activeTool == screencap.ToolMarker, false, func() {
+				selectTool(screencap.ToolMarker)
+			})
+			snipIconBtn(snipIconMosaic, "马赛克", i18n.T("马赛克 / 模糊", "Mosaic / Blur"), isMosaicGroup, false, func() {
+				if isMosaicGroup {
+					selectTool(ss.activeTool)
+				} else {
+					selectTool(screencap.ToolMosaic)
+				}
+			})
+			snipIconBtn(snipIconText, "文字", i18n.T("文本标注（支持背景填充与描边）", "Text Annotation"), ss.activeTool == screencap.ToolText, false, func() {
+				selectTool(screencap.ToolText)
+			})
+			snipIconBtn(snipIconNumber, "序号", i18n.T("序号标注", "Step Number"), ss.activeTool == screencap.ToolNumber, false, func() {
+				selectTool(screencap.ToolNumber)
+			})
+			snipIconBtn(snipIconMagnify, "放大", i18n.T("放大镜标注", "Magnifier Annotation"), ss.activeTool == screencap.ToolMagnify, false, func() {
+				selectTool(screencap.ToolMagnify)
+			})
+			snipIconBtn(snipIconEraser, "橡皮", i18n.T("橡皮擦", "Eraser"), ss.activeTool == screencap.ToolEraser, false, func() {
+				selectTool(screencap.ToolEraser)
+			})
+
+			snipDivider()
+
+			// Group 2: Undo / Redo
+			snipIconBtn(snipIconUndo, "撤销", i18n.T("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"), false, !ss.doc.CanUndo(), func() {
+				if ss.doc.Undo() {
+					ss.rebuildRenderedBitmap()
 					ss.requestRepaint()
 					ss.bumpToolbar()
-				})
-			}
-
-			uikit.Button(button.Options{
-				Label:          "↶",
-				Variant:        button.VariantGhost,
-				Size:           button.SizeSM,
-				Disabled:       !ss.doc.CanUndo(),
-				DisabledReason: i18n.T("无撤销项 (Ctrl+Z)", "Nothing to undo"),
-				OnClick: func() {
-					if ss.doc.Undo() {
-						ss.rebuildRenderedBitmap()
-						ss.requestRepaint()
-						ss.bumpToolbar()
-					}
-				},
-			})
-			uikit.Button(button.Options{
-				Label:          "↷",
-				Variant:        button.VariantGhost,
-				Size:           button.SizeSM,
-				Disabled:       !ss.doc.CanRedo(),
-				DisabledReason: i18n.T("无重做项 (Ctrl+Y)", "Nothing to redo"),
-				OnClick: func() {
-					if ss.doc.Redo() {
-						ss.rebuildRenderedBitmap()
-						ss.requestRepaint()
-						ss.bumpToolbar()
-					}
-				},
-			})
-		})
-
-		// Row 2: Capture Utilities (Size/Unit/Ratio/Round, Shadow, Refresh, Stitch, History) + OCR/QR/Share/Ext + Commit Actions
-		ui.Row().Style(s.Direction(s.Horizontal), s.Gap(3), s.Align(s.Center), s.Wrap(true)).Children(func() {
-			uikit.ChipButton(i18n.T("尺寸", "Size"), i18n.T("输入尺寸/单位/比例/圆角 (Ctrl+G)", "Size/Unit/Ratio/Round (Ctrl+G)"), ss.dimEditing || ss.cornerRadius > 0 || ss.aspectRatio != screencap.RatioFree, func() {
-				if ss.dimEditing {
-					ss.dimEditing = false
-				} else {
-					ss.openDimEditor()
 				}
-				ss.bumpToolbar()
 			})
-			uikit.ChipButton(i18n.T("阴影", "Shadow"), i18n.T("带阴影/边框导出", "Export with shadow & border"), ss.shadowExport, func() {
-				ss.shadowExport = !ss.shadowExport
-				ss.bumpToolbar()
+			snipIconBtn(snipIconRedo, "重做", i18n.T("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"), false, !ss.doc.CanRedo(), func() {
+				if ss.doc.Redo() {
+					ss.rebuildRenderedBitmap()
+					ss.requestRepaint()
+					ss.bumpToolbar()
+				}
 			})
-			uikit.ChipButton("↻", i18n.T("刷新底图保留标注 (F5)", "Refresh base image (F5)"), false, ss.refreshBaseCapture)
-			uikit.ChipButton(i18n.T("长图", "Stitch"), i18n.T("超级截屏：滚动追加拼接长图", "Super Snip: append scrolled frame"), ss.stitchSess != nil, ss.appendScrollStitchFrame)
-			uikit.ChipButton("‹", i18n.T("重放上一条截图历史 (,)", "Previous history (,)"), false, func() { ss.stepHistoryReplay(1) })
-			uikit.ChipButton("›", i18n.T("重放下一条截图历史 (.)", "Next history (.)"), false, func() { ss.stepHistoryReplay(-1) })
 
-			uikit.ChipButton("OCR", i18n.T("文字识别", "OCR text"), false, ss.runQuickOCR)
-			uikit.ChipButton("QR", i18n.T("识别二维码/条形码", "Decode QR/Barcode"), false, ss.runQuickQR)
-			uikit.ChipButton(i18n.T("分享", "Share"), i18n.T("原生分享 (Windows 10+)", "Native Share"), false, ss.commitNativeShare)
-			uikit.ChipButton(i18n.T("发送", "Ext"), i18n.T("发送到外部程序", "Send to external app"), false, ss.commitSendExternal)
-			uikit.SecondaryButtonSM(i18n.T("贴图 F2", "Pin F2"), ss.commitPin)
-			uikit.SecondaryButtonSM(i18n.T("复制文件", "File"), ss.commitCopyAsFile)
-			uikit.SecondaryButtonSM(i18n.T("另存", "Save As"), ss.commitManualSaveAs)
-			uikit.SecondaryButtonSM(i18n.T("保存", "Save"), ss.commitSave)
-			uikit.DangerButtonSM("×", ss.closeOverlay)
-			uikit.PrimaryButtonSM(i18n.T("✓ 复制", "✓ Copy"), ss.commitCopy)
+			snipDivider()
+
+			// Group 3: Pin / Save / Copy File / More / Close / Copy Confirm
+			snipIconBtn(snipIconPin, "贴图", i18n.T("贴图到屏幕 (F2)", "Pin to Screen (F2)"), false, false, ss.commitPin)
+			snipIconBtn(snipIconSave, "保存", i18n.T("快速保存 (Ctrl+S)", "Quick Save (Ctrl+S)"), false, false, ss.commitSave)
+			snipIconBtn(snipIconCopy, "复制文件", i18n.T("复制截图为文件 (Ctrl+Shift+C)", "Copy Screenshot as File (Ctrl+Shift+C)"), false, false, ss.commitCopyAsFile)
+			snipIconBtn(snipIconMore, "更多", i18n.T("更多工具（尺寸/圆角/阴影/刷新/长图/历史/OCR/二维码/另存/分享）", "More Utilities (Size/Shadow/Refresh/Stitch/History/OCR/QR/Save As/Share)"), ss.moreToolsOpen, false, func() {
+				ss.moreToolsOpen = !ss.moreToolsOpen
+				ss.bumpToolbar()
+			})
+			snipIconBtn(snipIconClose, "取消", i18n.T("退出截屏 (Esc)", "Cancel (Esc)"), false, false, ss.closeOverlay)
+			snipIconBtn(snipIconCheck, "复制", i18n.T("复制到剪贴板并完成 (Enter / 双击)", "Copy to Clipboard (Enter)"), false, false, ss.commitCopy)
 		})
 
-		// Row 2: Contextual Style Properties (1-5 Pen Tips, Pattern, Arrow Style/Dir, Brush Shape, Fill/Outline, Draggable Swatches, Scroll Opacity, Rotate)
+		// Row 2: Drop-Down Contextual Property Bar (matching the reference screenshot!)
 		if hasStyleRow {
-			ui.Row().Style(s.Direction(s.Horizontal), s.Gap(4), s.Align(s.Center), s.Wrap(true)).Children(func() {
-				// 1-5 Pen Tips
+			activeCol := ss.pal.ColorForTool(ss.activeTool)
+			ui.Row().Style(
+				s.Direction(s.Horizontal), s.Padding(2, 4), s.Gap(2), s.Align(s.Center),
+				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+			).Children(func() {
+				// 1. Proportional Solid Dot Pen Tip Selectors (1-5 tips)
 				penCount := ss.pal.EffectivePenCount()
-				for idx := 0; idx < penCount; idx++ {
+				for idx := 0; idx < penCount && idx < len(snipDotIcons); idx++ {
 					slot := idx
-					uikit.ChipButton(fmt.Sprintf("%d", slot+1), fmt.Sprintf("%dpx", ss.pal.PenSizes[slot]), ss.penSlot == slot, func() {
-						ss.penSlot = slot
-						ss.pal.ActiveSlot = slot
-						ss.persistPalette()
+					snipSubIconBtn(
+						snipDotIcons[slot],
+						fmt.Sprintf("笔尖%d", slot+1),
+						fmt.Sprintf("%s %d (%dpx)", i18n.T("笔尖", "Pen Tip"), slot+1, ss.pal.PenSizes[slot]),
+						ss.penSlot == slot,
+						func() {
+							ss.penSlot = slot
+							ss.pal.ActiveSlot = slot
+							ss.persistPalette()
+							ss.applyStyleToSelectedAnnotation()
+							ss.bumpToolbar()
+						},
+					)
+				}
+
+				// 2. Diagonal Hatch Fill Toggle (for Shapes & Text)
+				if isShapeGroup || ss.activeTool == screencap.ToolText {
+					snipSubIconBtn(snipIconHatch, "填充", i18n.T("填充 / 文字背景填充", "Toggle Fill / Text Background"), ss.filled, func() {
+						ss.filled = !ss.filled
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
 				}
 
-				// Dashed / Dotted / Solid for Rect, RoundRect, Ellipse, Line, Polyline, Arrow, Pencil
-				switch ss.activeTool {
-				case screencap.ToolRect, screencap.ToolRoundRect, screencap.ToolEllipse,
-					screencap.ToolLine, screencap.ToolPolyline, screencap.ToolArrow, screencap.ToolPencil:
-					patLbl := map[screencap.StrokePattern]string{
-						screencap.PatternSolid:  i18n.T("实线", "Solid"),
-						screencap.PatternDashed: i18n.T("虚线", "Dash"),
-						screencap.PatternDotted: i18n.T("点线", "Dot"),
-					}[ss.pattern]
-					uikit.ChipButton(patLbl, i18n.T("切换实线/虚线/点线", "Cycle stroke pattern"), ss.pattern != screencap.PatternSolid, func() {
-						switch ss.pattern {
-						case screencap.PatternSolid:
-							ss.pattern = screencap.PatternDashed
-						case screencap.PatternDashed:
-							ss.pattern = screencap.PatternDotted
-						default:
-							ss.pattern = screencap.PatternSolid
-						}
-						ss.applyStyleToSelectedAnnotation()
+				snipDivider()
+
+				// 3. Tool-Specific Sub-Shape & Variant Icons
+				switch {
+				case isShapeGroup:
+					snipSubIconBtn(snipIconRect, "矩形框", i18n.T("矩形", "Rectangle"), ss.activeTool == screencap.ToolRect, func() {
+						ss.activeTool = screencap.ToolRect
 						ss.bumpToolbar()
 					})
-				}
-
-				// Arrow styles & Bidirectional / Reverse direction
-				if ss.activeTool == screencap.ToolArrow {
-					uikit.ChipButton(string(ss.arrowStyle), i18n.T("切换箭头样式", "Cycle arrow style"), false, func() {
+					snipSubIconBtn(snipIconRoundRect, "圆矩", i18n.T("圆角矩形", "Rounded Rectangle"), ss.activeTool == screencap.ToolRoundRect, func() {
+						ss.activeTool = screencap.ToolRoundRect
+						ss.bumpToolbar()
+					})
+					snipSubIconBtn(snipIconEllipse, "椭圆", i18n.T("椭圆 / 正圆 (Shift)", "Ellipse / Circle (Shift)"), ss.activeTool == screencap.ToolEllipse, func() {
+						ss.activeTool = screencap.ToolEllipse
+						ss.bumpToolbar()
+					})
+				case isLineGroup:
+					snipSubIconBtn(snipIconLine, "直线", i18n.T("直线", "Line"), ss.activeTool == screencap.ToolLine, func() {
+						_ = ss.commitActivePolyline()
+						ss.activeTool = screencap.ToolLine
+						ss.bumpToolbar()
+					})
+					snipSubIconBtn(snipIconPolyline, "多段折线", i18n.T("折线（单击加点，双击/Enter结束）", "Polyline"), ss.activeTool == screencap.ToolPolyline, func() {
+						ss.activeTool = screencap.ToolPolyline
+						ss.bumpToolbar()
+					})
+				case isMosaicGroup:
+					snipSubIconBtn(snipIconMosaic, "马赛克格", i18n.T("马赛克", "Mosaic"), ss.activeTool == screencap.ToolMosaic, func() {
+						ss.activeTool = screencap.ToolMosaic
+						ss.bumpToolbar()
+					})
+					snipSubIconBtn(snipIconBlur, "模糊", i18n.T("高斯模糊", "Blur"), ss.activeTool == screencap.ToolBlur, func() {
+						ss.activeTool = screencap.ToolBlur
+						ss.bumpToolbar()
+					})
+				case ss.activeTool == screencap.ToolArrow:
+					snipSubIconBtn(snipIconArrow, "箭头样式", fmt.Sprintf("%s: %s", i18n.T("切换箭头样式", "Arrow Style"), ss.arrowStyle), false, func() {
 						order := []screencap.ArrowStyle{
 							screencap.ArrowClassic, screencap.ArrowOpen, screencap.ArrowDiamond,
 							screencap.ArrowBlock, screencap.ArrowStealth, screencap.ArrowCircle, screencap.ArrowHollow,
@@ -376,12 +592,13 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
-					dirLbl := map[screencap.ArrowDirection]string{
-						screencap.ArrowForward:       "→",
-						screencap.ArrowBidirectional: "↔",
-						screencap.ArrowReverse:       "←",
-					}[ss.arrowDir]
-					uikit.ChipButton(dirLbl, i18n.T("正向/双向/反向箭头", "Forward/Bidirectional/Reverse"), ss.arrowDir != screencap.ArrowForward, func() {
+					dirSVG := snipIconArrowFwd
+					if ss.arrowDir == screencap.ArrowBidirectional {
+						dirSVG = snipIconArrowBi
+					} else if ss.arrowDir == screencap.ArrowReverse {
+						dirSVG = snipIconArrowRev
+					}
+					snipSubIconBtn(dirSVG, "箭头方向", i18n.T("切换正向 / 双向 / 反向箭头", "Toggle Forward / Bidirectional / Reverse"), ss.arrowDir != screencap.ArrowForward, func() {
 						switch ss.arrowDir {
 						case screencap.ArrowForward:
 							ss.arrowDir = screencap.ArrowBidirectional
@@ -395,192 +612,148 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 					})
 				}
 
-				// Brush Shape (Rect / Ellipse-Circle / Freehand) for Marker, Mosaic, Blur, Magnify, Eraser
+				// Stroke Pattern icon (Solid / Dashed / Dotted)
 				switch ss.activeTool {
-				case screencap.ToolMarker, screencap.ToolMosaic, screencap.ToolBlur, screencap.ToolMagnify, screencap.ToolEraser:
-					shLbl := map[screencap.BrushShape]string{
-						screencap.BrushRect:     i18n.T("矩形", "Rect"),
-						screencap.BrushEllipse:  i18n.T("椭圆/圆", "Oval"),
-						screencap.BrushFreehand: i18n.T("自由涂抹", "Free"),
-					}[ss.brushShape]
-					uikit.ChipButton(shLbl, i18n.T("切换形状（按住Shift画正圆）", "Cycle brush shape (Shift=circle)"), ss.brushShape != screencap.BrushRect, func() {
-						if ss.activeTool == screencap.ToolMagnify {
-							if ss.brushShape == screencap.BrushRect {
-								ss.brushShape = screencap.BrushEllipse
-							} else {
-								ss.brushShape = screencap.BrushRect
-							}
-						} else {
-							switch ss.brushShape {
-							case screencap.BrushRect:
-								ss.brushShape = screencap.BrushEllipse
-							case screencap.BrushEllipse:
-								ss.brushShape = screencap.BrushFreehand
-							default:
-								ss.brushShape = screencap.BrushRect
-							}
+				case screencap.ToolRect, screencap.ToolRoundRect, screencap.ToolEllipse,
+					screencap.ToolLine, screencap.ToolPolyline, screencap.ToolArrow, screencap.ToolPencil:
+					patSVG := snipIconSolid
+					if ss.pattern == screencap.PatternDashed {
+						patSVG = snipIconDashed
+					} else if ss.pattern == screencap.PatternDotted {
+						patSVG = snipIconDotted
+					}
+					snipSubIconBtn(patSVG, "线型", i18n.T("切换实线 / 虚线 / 点线", "Cycle Solid / Dashed / Dotted"), ss.pattern != screencap.PatternSolid, func() {
+						switch ss.pattern {
+						case screencap.PatternSolid:
+							ss.pattern = screencap.PatternDashed
+						case screencap.PatternDashed:
+							ss.pattern = screencap.PatternDotted
+						default:
+							ss.pattern = screencap.PatternSolid
 						}
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
 				}
 
-				// Fill toggle + Text background fill + Text outline width/color
-				if ss.activeTool == screencap.ToolRect || ss.activeTool == screencap.ToolRoundRect || ss.activeTool == screencap.ToolEllipse || ss.activeTool == screencap.ToolText {
-					uikit.ChipButton(i18n.T("填充", "Fill"), i18n.T("背景/图形填充", "Toggle fill"), ss.filled, func() {
-						ss.filled = !ss.filled
+				// Brush Shape icons (Rect / Ellipse-Circle / Freehand) for Marker, Mosaic, Blur, Magnify, Eraser
+				switch ss.activeTool {
+				case screencap.ToolMarker, screencap.ToolMosaic, screencap.ToolBlur, screencap.ToolMagnify, screencap.ToolEraser:
+					snipSubIconBtn(snipIconRect, "矩形笔刷", i18n.T("矩形区域", "Rectangle Shape"), ss.brushShape == screencap.BrushRect, func() {
+						ss.brushShape = screencap.BrushRect
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
+					snipSubIconBtn(snipIconEllipse, "椭圆笔刷", i18n.T("椭圆 / 正圆 (Shift)", "Ellipse / Circle"), ss.brushShape == screencap.BrushEllipse, func() {
+						ss.brushShape = screencap.BrushEllipse
+						ss.applyStyleToSelectedAnnotation()
+						ss.bumpToolbar()
+					})
+					if ss.activeTool != screencap.ToolMagnify {
+						snipSubIconBtn(snipIconFreehand, "自由笔刷", i18n.T("自由涂抹", "Freehand Brush"), ss.brushShape == screencap.BrushFreehand, func() {
+							ss.brushShape = screencap.BrushFreehand
+							ss.applyStyleToSelectedAnnotation()
+							ss.bumpToolbar()
+						})
+					}
 				}
+
+				// Text Outline Width & Color (pure icon + swatch)
 				if ss.activeTool == screencap.ToolText {
-					uikit.ChipButton(fmt.Sprintf("%s:%dpx", i18n.T("描边", "Stroke"), ss.outlineWidth), i18n.T("点击循环文字描边宽度 0-5px", "Cycle text outline width"), ss.outlineWidth > 0, func() {
+					snipSubIconBtn(snipIconText, "文字描边", fmt.Sprintf("%s: %dpx", i18n.T("文字描边宽度（点击循环 0-5px）", "Text Outline Width"), ss.outlineWidth), ss.outlineWidth > 0, func() {
 						ss.outlineWidth = (ss.outlineWidth + 1) % 6
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
-					uikit.ChipButton(i18n.T("描边色", "OutCol"), i18n.T("切换文字描边颜色", "Cycle text outline color"), false, func() {
-						presets := []color.NRGBA{
-							{R: 0, G: 0, B: 0, A: 235},
-							{R: 255, G: 255, B: 255, A: 240},
-							{R: 239, G: 68, B: 68, A: 240},
-							{R: 56, G: 189, B: 248, A: 240},
-							{R: 245, G: 158, B: 11, A: 240},
-						}
-						next := presets[0]
-						for i, pCol := range presets {
-							if pCol.R == ss.outlineColor.R && pCol.G == ss.outlineColor.G && pCol.B == ss.outlineColor.B {
-								next = presets[(i+1)%len(presets)]
-								break
+					oc := ss.outlineColor
+					ui.Box().
+						Label("描边色").
+						Tooltip(i18n.T("点击切换文字描边颜色", "Cycle Text Outline Color")).
+						OnClick(func() {
+							presets := []color.NRGBA{
+								{R: 0, G: 0, B: 0, A: 235},
+								{R: 255, G: 255, B: 255, A: 240},
+								{R: 239, G: 68, B: 68, A: 240},
+								{R: 56, G: 189, B: 248, A: 240},
+								{R: 245, G: 158, B: 11, A: 240},
 							}
-						}
-						ss.outlineColor = next
-						ss.applyStyleToSelectedAnnotation()
-						ss.bumpToolbar()
-					})
+							next := presets[0]
+							for i, pCol := range presets {
+								if pCol.R == ss.outlineColor.R && pCol.G == ss.outlineColor.G && pCol.B == ss.outlineColor.B {
+									next = presets[(i+1)%len(presets)]
+									break
+								}
+							}
+							ss.outlineColor = next
+							ss.applyStyleToSelectedAnnotation()
+							ss.bumpToolbar()
+						}).
+						Style(
+							s.Width(16), s.Height(16), s.Margin(0, 2), s.Radius(0),
+							s.Background(s.RGB(oc.R, oc.G, oc.B)),
+							s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong),
+							s.Cursor(s.CursorPointer),
+						)
 				}
 
-				// Draggable Palette Swatches (drag horizontally to reorder colors + scroll wheel adjusts opacity!)
-				activeCol := ss.pal.ColorForTool(ss.activeTool)
-				ui.Row().
-					OnScroll(func(se ui.ScrollEvent) bool {
-						if se.DY == 0 {
-							return false
-						}
-						delta := 5
-						if se.DY > 0 {
-							delta = -5
-						}
-						ss.pal.AdjustOpacity(delta)
-						ss.persistPalette()
-						ss.applyStyleToSelectedAnnotation()
-						ss.bumpToolbar()
-						return true
-					}).
-					Style(s.Direction(s.Horizontal), s.Gap(3), s.Align(s.Center)).
-					Children(func() {
-						for idx, sw := range ss.pal.Swatches {
-							iCopy := idx
-							c := sw.ToNRGBA()
-							isCur := c.R == activeCol.R && c.G == activeCol.G && c.B == activeCol.B
-							bw := float32(1)
-							bc := s.Palette.Border
-							if isCur {
-								bw = 2
-								bc = s.Palette.Accent
-							}
-							ui.Box().
-								Tooltip(i18n.T("点击选色；拖拽可重排调色板；滚轮调透明度", "Click to pick; drag to reorder; scroll for opacity")).
-								OnPointer(func(ev ui.PointerEvent) {
-									switch ev.Kind {
-									case ui.PointerPress:
-										if ev.Button == 0 {
-											ss.swatchDragFrom = iCopy
-										}
-									case ui.PointerRelease:
-										if ss.swatchDragFrom >= 0 && ss.swatchDragFrom != iCopy {
-											if ss.pal.MoveSwatch(ss.swatchDragFrom, iCopy) {
-												ss.persistPalette()
-												ss.bumpToolbar()
-											}
-										} else {
-											ss.pal.SetToolColor(ss.activeTool, c)
-											ss.persistPalette()
-											ss.applyStyleToSelectedAnnotation()
-											ss.bumpToolbar()
-										}
-										ss.swatchDragFrom = -1
-									}
-								}).
-								OnHover(func(inside bool) {
-									if inside && ss.swatchDragFrom >= 0 && ss.swatchDragFrom != iCopy {
-										if ss.pal.MoveSwatch(ss.swatchDragFrom, iCopy) {
-											ss.swatchDragFrom = iCopy
-											ss.persistPalette()
-											ss.bumpToolbar()
-										}
-									}
-								}).
-								Style(
-									s.Width(20), s.Height(20), s.Radius(0),
-									s.Background(s.RGB(c.R, c.G, c.B)),
-									s.BorderWidth(bw), s.BorderColor(bc),
-									s.Cursor(s.CursorPointer),
-								)
-						}
-					})
+				snipDivider()
 
-				// Opacity Pill (Click or Scroll Wheel adjusts 10%..100%)
-				ui.Box().
-					OnScroll(func(se ui.ScrollEvent) bool {
-						if se.DY == 0 {
-							return false
-						}
-						delta := 5
-						if se.DY > 0 {
-							delta = -5
-						}
-						ss.pal.AdjustOpacity(delta)
-						ss.persistPalette()
-						ss.applyStyleToSelectedAnnotation()
-						ss.bumpToolbar()
-						return true
-					}).
-					Children(func() {
-						uikit.ChipButton(fmt.Sprintf("%d%%", ss.pal.OpacityPct), i18n.T("滚轮或点击调整颜色透明度", "Scroll or click to adjust opacity"), ss.pal.OpacityPct < 100, func() {
-							next := ss.pal.OpacityPct - 15
-							if next < 15 {
-								next = 100
+				// 4. Active Color Checkerboard+Rainbow Tile + Compact 2-Row Draggable Swatch Grid
+				ss.renderActiveColorTile(activeCol)
+
+				total := len(ss.pal.Swatches)
+				if total > 0 {
+					half := (total + 1) / 2
+					ui.Column().
+						OnScroll(func(se ui.ScrollEvent) bool {
+							if se.DY == 0 {
+								return false
 							}
-							ss.pal.OpacityPct = next
+							delta := 5
+							if se.DY > 0 {
+								delta = -5
+							}
+							ss.pal.AdjustOpacity(delta)
 							ss.persistPalette()
 							ss.applyStyleToSelectedAnnotation()
 							ss.bumpToolbar()
+							return true
+						}).
+						Style(s.Gap(2), s.Margin(0, 2)).
+						Children(func() {
+							ui.Row().Style(s.Direction(s.Horizontal), s.Gap(2)).Children(func() {
+								for i := 0; i < half; i++ {
+									ss.renderSwatchCell(i, activeCol)
+								}
+							})
+							if half < total {
+								ui.Row().Style(s.Direction(s.Horizontal), s.Gap(2)).Children(func() {
+									for i := half; i < total; i++ {
+										ss.renderSwatchCell(i, activeCol)
+									}
+								})
+							}
 						})
-					})
+				}
 
-				uikit.ChipButton(i18n.T("色板", "Pal"), i18n.T("自定义与分享调色板 / 笔尖数量", "Customize & share palette"), ss.palEditing, func() {
-					ss.palEditing = !ss.palEditing
-					ss.bumpToolbar()
-				})
-
-				// Secondary Editing Controls when an annotation is selected
+				// 5. Secondary Editing Icons when an annotation is selected
 				if sel := ss.doc.Selected(); sel != nil {
+					snipDivider()
 					if screencap.CanRotate(sel.Tool) {
-						uikit.ChipButton("↺15°", i18n.T("逆时针旋转 ([)", "Rotate CCW ([)"), false, func() {
+						snipSubIconBtn(snipIconRotCCW, "逆时针旋转", i18n.T("逆时针旋转 15° ([)", "Rotate CCW 15° ([)"), false, func() {
 							if ss.doc.RotateBy(sel.ID, -15) {
 								ss.rebuildRenderedBitmap()
 								ss.requestRepaint()
 							}
 						})
-						uikit.ChipButton("↻15°", i18n.T("顺时针旋转 (])", "Rotate CW (])"), false, func() {
+						snipSubIconBtn(snipIconRotCW, "顺时针旋转", i18n.T("顺时针旋转 15° (])", "Rotate CW 15° (])"), false, func() {
 							if ss.doc.RotateBy(sel.ID, 15) {
 								ss.rebuildRenderedBitmap()
 								ss.requestRepaint()
 							}
 						})
 					}
-					uikit.DangerButtonSM(i18n.T("删", "Del"), func() {
+					snipSubIconBtn(snipIconTrash, "删除标注", i18n.T("删除选中标注 (Delete)", "Delete Annotation (Delete)"), false, func() {
 						if ss.doc.Delete(sel.ID) {
 							ss.rebuildRenderedBitmap()
 							ss.requestRepaint()
@@ -588,6 +761,42 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 						}
 					})
 				}
+			})
+		}
+
+		// Row 3 (Collapsible): Pure-Icon Utility Strip (toggled via 'More ...' icon)
+		if hasMoreRow {
+			ui.Row().Style(
+				s.Direction(s.Horizontal), s.Padding(1, 2), s.Gap(1), s.Align(s.Center),
+				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+			).Children(func() {
+				snipIconBtn(snipIconSelect, "选", i18n.T("自由选中 / 二次编辑", "Select / Transform"), ss.activeTool == screencap.ToolSelect, false, func() {
+					ss.activeTool = screencap.ToolSelect
+					ss.bumpToolbar()
+				})
+				snipIconBtn(snipIconSize, "尺寸", i18n.T("输入尺寸 / px-dip 单位 / 长宽比 / 圆角 (Ctrl+G)", "Size / Unit / Ratio / Round (Ctrl+G)"), ss.dimEditing || ss.cornerRadius > 0 || ss.aspectRatio != screencap.RatioFree, false, func() {
+					if ss.dimEditing {
+						ss.dimEditing = false
+					} else {
+						ss.openDimEditor()
+					}
+					ss.bumpToolbar()
+				})
+				snipIconBtn(snipIconShadow, "阴影", i18n.T("带阴影/边框导出", "Export with Shadow & Border"), ss.shadowExport, false, func() {
+					ss.shadowExport = !ss.shadowExport
+					ss.bumpToolbar()
+				})
+				snipIconBtn(snipIconRefresh, "刷新", i18n.T("刷新截图底图并保留标注 (F5)", "Refresh Base Image (F5)"), false, false, ss.refreshBaseCapture)
+				snipIconBtn(snipIconStitch, "长图", i18n.T("超级截屏：追加滚动拼接长图", "Super Snip: Append Scroll Stitch"), ss.stitchSess != nil, false, ss.appendScrollStitchFrame)
+				snipIconBtn(snipIconPrev, "上一历史", i18n.T("重放上一条截图历史 (,)", "Previous History (,)"), false, false, func() { ss.stepHistoryReplay(1) })
+				snipIconBtn(snipIconNext, "下一历史", i18n.T("重放下一条截图历史 (.)", "Next History (.)"), false, false, func() { ss.stepHistoryReplay(-1) })
+				snipDivider()
+				snipIconBtn(snipIconOCR, "OCR", i18n.T("文字识别 (OCR)", "OCR Text Recognition"), false, false, ss.runQuickOCR)
+				snipIconBtn(snipIconQR, "QR", i18n.T("识别二维码 / 条形码", "Decode QR / Barcode"), false, false, ss.runQuickQR)
+				snipDivider()
+				snipIconBtn(snipIconSaveAs, "另存", i18n.T("另存为…（手动保存时可自动隐藏截图窗）", "Save As…"), false, false, ss.commitManualSaveAs)
+				snipIconBtn(snipIconShare, "分享", i18n.T("原生分享 (Windows 10+)", "Native Share"), false, false, ss.commitNativeShare)
+				snipIconBtn(snipIconExtApp, "发送", i18n.T("发送截图到外部应用程序", "Send to External App"), false, false, ss.commitSendExternal)
 			})
 		}
 	})

@@ -58,6 +58,7 @@ type pinWindowHost struct {
 	copyText func(string)
 	mu       sync.Mutex
 	wins     map[string]*floatingPin
+	opening  map[string]bool
 }
 
 func newPinWindowHost(pm *screencap.PinManager, saveDir ...func() string) *pinWindowHost {
@@ -69,6 +70,7 @@ func newPinWindowHost(pm *screencap.PinManager, saveDir ...func() string) *pinWi
 		pm:      pm,
 		saveDir: sd,
 		wins:    map[string]*floatingPin{},
+		opening: map[string]bool{},
 	}
 }
 
@@ -133,6 +135,9 @@ func (h *pinWindowHost) mutatePin(id string, fn func(*screencap.PinItem)) {
 	fp.bmpMu.Lock()
 	fp.bmp = ui.NewBitmap(updated.EffectiveImage())
 	fp.bmpMu.Unlock()
+	if fp.repaintFn != nil {
+		fp.repaintFn()
+	}
 	fp.revSig.Set(fp.revSig.Peek() + 1)
 }
 
@@ -762,27 +767,57 @@ func (h *pinWindowHost) buildPinView(id string, fp *floatingPin) func() {
 						if b != nil {
 							p.Image(b, r, ui.FillBox)
 						}
-						if fp.cropMode {
-							p.Fill(r, s.RGBA(0, 0, 0, 0.28), 0)
-							if fp.cropDragging {
-								x0 := min(fp.cropStart.X, fp.cropCurr.X)
-								y0 := min(fp.cropStart.Y, fp.cropCurr.Y)
-								w := float32(math.Abs(float64(fp.cropCurr.X - fp.cropStart.X)))
-								hgt := float32(math.Abs(float64(fp.cropCurr.Y - fp.cropStart.Y)))
-								p.Border(ui.Rect{X: r.X + x0, Y: r.Y + y0, W: w, H: hgt}, s.Palette.Accent, 2, 0)
-							}
-						}
 					}).
 					DragWindow().
 					Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Radius(0))
 				fp.repaintFn = func() { pinCanvas.Repaint() }
 
-				// Inline Size / Zoom Input Bar or Editable Color Card Overlay or Hover Corner Pill
+				// Inline Crop Capture Surface / Size Editor / Color Card Editor / Hover Corner Pill
 				ui.Dynamic(func() {
 					_ = fp.revSig.Get()
 					cur := h.pm.Get(id)
 					if cur == nil {
 						return
+					}
+
+					if fp.cropMode {
+						var cropEl ui.Element
+						cropEl = ui.Box().
+							OnPointer(func(ev ui.PointerEvent) {
+								switch ev.Kind {
+								case ui.PointerPress:
+									if ev.Button == 0 {
+										fp.cropDragging = true
+										fp.cropStart = ui.Point{X: ev.X, Y: ev.Y}
+										fp.cropCurr = ui.Point{X: ev.X, Y: ev.Y}
+										cropEl.Repaint()
+									} else if ev.Button == 1 {
+										fp.cropMode = false
+										fp.cropDragging = false
+										fp.revSig.Set(fp.revSig.Peek() + 1)
+									}
+								case ui.PointerMove:
+									if fp.cropDragging {
+										fp.cropCurr = ui.Point{X: ev.X, Y: ev.Y}
+										cropEl.Repaint()
+									}
+								case ui.PointerRelease:
+									if fp.cropDragging {
+										h.commitPinCrop(id, fp)
+									}
+								}
+							}).
+							Draw(func(p *ui.Painter, r ui.Rect) {
+								p.Border(r, s.Palette.Accent, 2, 0)
+								if fp.cropDragging {
+									x0 := min(fp.cropStart.X, fp.cropCurr.X)
+									y0 := min(fp.cropStart.Y, fp.cropCurr.Y)
+									w := float32(math.Abs(float64(fp.cropCurr.X - fp.cropStart.X)))
+									hgt := float32(math.Abs(float64(fp.cropCurr.Y - fp.cropStart.Y)))
+									p.Border(ui.Rect{X: r.X + x0, Y: r.Y + y0, W: w, H: hgt}, s.RGB(245, 158, 11), 2, 0)
+								}
+							}).
+							Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Cursor(s.CursorCrosshair), s.Radius(0))
 					}
 
 					if fp.sizeEditing {
@@ -854,7 +889,26 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		return
 	}
 	h.mu.Lock()
+	if h.opening == nil {
+		h.opening = map[string]bool{}
+	}
 	fp, exists := h.wins[item.ID]
+	if !exists && h.opening[item.ID] {
+		h.mu.Unlock()
+		return
+	}
+	if !exists {
+		if !item.Visible {
+			h.mu.Unlock()
+			return
+		}
+		h.opening[item.ID] = true
+		defer func(id string) {
+			h.mu.Lock()
+			delete(h.opening, id)
+			h.mu.Unlock()
+		}(item.ID)
+	}
 	h.mu.Unlock()
 
 	eff := item.EffectiveImage()
@@ -883,6 +937,9 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 				return
 			}
 			fp.revSig.Set(fp.revSig.Peek() + 1)
+			if fp.repaintFn != nil {
+				fp.repaintFn()
+			}
 			fp.win.SetAlwaysOnTop(item.AlwaysOnTop)
 			fp.win.SetVisibleOnAllWorkspaces(item.AllWorkspaces)
 			fp.win.SetOpacity(item.Opacity)
@@ -902,10 +959,6 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			}
 		}
 		fp.win.Update(applySync)
-		return
-	}
-
-	if !item.Visible {
 		return
 	}
 
@@ -935,11 +988,7 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			sx = max(disp.WorkArea.X+8, min(sx, disp.WorkArea.X+max(8, disp.WorkArea.Width-w-8)))
 			sy = max(disp.WorkArea.Y+8, min(sy, disp.WorkArea.Y+max(8, disp.WorkArea.Height-hgt-8)))
 		}
-		h.pm.Update(id, func(p *screencap.PinItem) {
-			p.ScreenX = sx
-			p.ScreenY = sy
-			p.HasScreenPos = true
-		})
+		h.pm.SetInitialPositionQuiet(id, sx, sy)
 	}
 	fp.lastPosX, fp.lastPosY = sx, sy
 	fp.lastW, fp.lastH = w, hgt
@@ -955,11 +1004,7 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 			fp.bmpMu.Unlock()
 			if fp.win != nil && !fp.win.IsDestroyed() {
 				fp.win.Update(func() {
-					h.pm.Update(id, func(p *screencap.PinItem) {
-						p.ScreenX = nx
-						p.ScreenY = ny
-						p.HasScreenPos = true
-					})
+					h.pm.SetInitialPositionQuiet(id, nx, ny)
 				})
 			}
 		})
@@ -990,6 +1035,7 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 	win.OnClosed(func() {
 		h.mu.Lock()
 		delete(h.wins, id)
+		delete(h.opening, id)
 		h.mu.Unlock()
 	})
 
@@ -1006,6 +1052,7 @@ func (h *pinWindowHost) ClosePin(id string) {
 	h.mu.Lock()
 	fp := h.wins[id]
 	delete(h.wins, id)
+	delete(h.opening, id)
 	h.mu.Unlock()
 	if fp != nil && fp.win != nil && !fp.win.IsDestroyed() {
 		fp.win.Close()
@@ -1036,8 +1083,9 @@ func (h *pinWindowHost) SyncAllPins(items []*screencap.PinItem) {
 		if it.Visible {
 			h.mu.Lock()
 			_, open := h.wins[it.ID]
+			inFlight := h.opening[it.ID]
 			h.mu.Unlock()
-			if !open {
+			if !open && !inFlight {
 				h.OpenOrSyncPin(it)
 			}
 		}

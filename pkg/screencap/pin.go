@@ -396,17 +396,53 @@ func (m *PinManager) SoloID() string {
 }
 
 // AddImagePinAt pins an image with an explicit initial screen position and logical DIP size
-// so pressing F2 on a snipped region places the floating sticker 1:1 without shifting by 1 pixel.
+// in a single atomic operation so listeners never observe an intermediate unpositioned item.
 func (m *PinManager) AddImagePinAt(title string, img *image.NRGBA, screenX, screenY, logicalW, logicalH int) *PinItem {
-	it := m.AddImagePin(title, img)
-	m.Update(it.ID, func(p *PinItem) {
-		p.ScreenX = screenX
-		p.ScreenY = screenY
-		p.HasScreenPos = true
-		p.LogicalW = logicalW
-		p.LogicalH = logicalH
-	})
-	return m.Get(it.ID)
+	m.mu.Lock()
+	m.nextSeq++
+	id := fmt.Sprintf("pin-%d", m.nextSeq)
+	if strings.TrimSpace(title) == "" {
+		title = fmt.Sprintf("Pin #%d", m.nextSeq)
+	}
+	it := &PinItem{
+		ID:            id,
+		Kind:          PinImage,
+		Title:         title,
+		Group:         m.activeGroup,
+		SourceImage:   CloneNRGBA(img),
+		AlwaysOnTop:   true,
+		AllWorkspaces: true,
+		Opacity:       1.0,
+		ZoomPct:       100,
+		AlphaBgMode:   AlphaBgCheckerboard,
+		Visible:       true,
+		ScreenX:       screenX,
+		ScreenY:       screenY,
+		HasScreenPos:  true,
+		LogicalW:      logicalW,
+		LogicalH:      logicalH,
+		CreatedAt:     time.Now(),
+	}
+	m.items = append([]*PinItem{it}, m.items...)
+	cp := *it
+	m.mu.Unlock()
+	m.notify()
+	return &cp
+}
+
+// SetInitialPositionQuiet stores a pin's initial screen position without firing OnChange listeners,
+// preventing re-entrant SyncAllPins -> OpenOrSyncPin loops during initial window creation.
+func (m *PinManager) SetInitialPositionQuiet(id string, sx, sy int) {
+	m.mu.Lock()
+	for _, it := range m.items {
+		if it.ID == id {
+			it.ScreenX = sx
+			it.ScreenY = sy
+			it.HasScreenPos = true
+			break
+		}
+	}
+	m.mu.Unlock()
 }
 
 // RenameGroup renames an existing pin group and migrates all member pins to newName.

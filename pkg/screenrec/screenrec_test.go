@@ -110,3 +110,122 @@ func TestBuiltInGIFRecorderLifecyclePauseResumeStopAndCancel(t *testing.T) {
 		t.Fatalf("expected canceled output file to be cleaned up")
 	}
 }
+
+func TestParseAVFoundationDevices(t *testing.T) {
+	sample := `
+[AVFoundation indev @ 0x7f] AVFoundation video devices:
+[AVFoundation indev @ 0x7f] [0] FaceTime HD Camera
+[AVFoundation indev @ 0x7f] [1] Desk View Camera
+[AVFoundation indev @ 0x7f] [2] Capture screen 0
+[AVFoundation indev @ 0x7f] [3] Capture screen 1
+[AVFoundation indev @ 0x7f] AVFoundation audio devices:
+[AVFoundation indev @ 0x7f] [0] MacBook Pro Microphone
+`
+	v, a := parseAVFoundationDevices(sample)
+	if v != "2" || a != "0" {
+		t.Fatalf("expected (2, 0), got (%q, %q)", v, a)
+	}
+}
+
+func TestTailBufferAndValidateRecordedOutput(t *testing.T) {
+	tb := newTailBuffer(64)
+	_, _ = tb.Write([]byte("line1\nline2\nline3\nfinal error detail\n"))
+	summary := tb.LastSummary()
+	if summary == "" || summary == "line1" {
+		t.Fatalf("unexpected tail summary: %q", summary)
+	}
+
+	dir := t.TempDir()
+	emptyPath := filepath.Join(dir, "empty.mp4")
+	_ = os.WriteFile(emptyPath, nil, 0o644)
+	if err := validateRecordedOutput(emptyPath, nil, "encoder failed"); err == nil {
+		t.Fatalf("expected empty file to fail validation")
+	}
+	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected empty failed output file to be removed")
+	}
+
+	okPath := filepath.Join(dir, "ok.mp4")
+	_ = os.WriteFile(okPath, []byte("fake-mp4-bytes"), 0o644)
+	if err := validateRecordedOutput(okPath, nil, ""); err != nil {
+		t.Fatalf("expected non-empty file to validate cleanly, got %v", err)
+	}
+}
+
+func TestAppendFFmpegCodecArgsPadsOddDimensions(t *testing.T) {
+	args := appendFFmpegCodecArgs(nil, FormatMP4, QualityMedium, ffmpegEncoderCaps{mp4Codec: "libx264"})
+	foundPad := false
+	foundFaststart := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "pad=ceil(iw/2)*2:ceil(ih/2)*2" {
+			foundPad = true
+		}
+		if args[i] == "+faststart" {
+			foundFaststart = true
+		}
+	}
+	if !foundPad || !foundFaststart {
+		t.Fatalf("expected pad filter and faststart in MP4 args: %v", args)
+	}
+}
+
+func TestFFmpegPipeRecorderIfFFmpegInstalled(t *testing.T) {
+	if _, ok := lookupBin("ffmpeg"); !ok {
+		t.Skip("ffmpeg not installed in test environment")
+	}
+	dir := t.TempDir()
+	hs := NewHistoryStore(filepath.Join(dir, "hist"), 10)
+	rec := NewRecorder(hs)
+
+	var frameIdx atomic.Int32
+	fakeSource := func(_ context.Context, _ screencap.CaptureOptions) (*image.NRGBA, error) {
+		n := frameIdx.Add(1)
+		// Deliberately use odd dimensions (161x101) to prove clamping & padding work cleanly.
+		c := color.NRGBA{R: uint8((n * 35) % 255), G: 90, B: 200, A: 255}
+		return screencap.NewWhiteboard(161, 101, c), nil
+	}
+
+	var doneEntry RecordingEntry
+	var doneErr error
+	doneCh := make(chan struct{}, 1)
+	rec.SetCallbacks(nil, func(e RecordingEntry, err error) {
+		doneEntry = e
+		doneErr = err
+		doneCh <- struct{}{}
+	})
+
+	err := rec.Start(RecordOptions{
+		Mode:        screencap.ModeFullScreen,
+		Format:      FormatMP4,
+		FPS:         10,
+		Quality:     QualityLow,
+		OutputDir:   dir,
+		FrameSource: fakeSource,
+	})
+	if err != nil {
+		t.Fatalf("Start ffmpeg-pipe MP4 recording failed: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if !rec.Pause() {
+		t.Fatalf("expected Pause to succeed on ffmpeg-pipe")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if !rec.Resume() {
+		t.Fatalf("expected Resume to succeed on ffmpeg-pipe")
+	}
+	time.Sleep(200 * time.Millisecond)
+	rec.Stop()
+
+	select {
+	case <-doneCh:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("timed out waiting for ffmpeg-pipe completion")
+	}
+	if doneErr != nil {
+		t.Fatalf("ffmpeg-pipe finished with error: %v", doneErr)
+	}
+	if doneEntry.SizeBytes <= 0 || doneEntry.Width != 160 || doneEntry.Height != 100 {
+		t.Fatalf("unexpected ffmpeg-pipe entry: %+v", doneEntry)
+	}
+}
+

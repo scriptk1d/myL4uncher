@@ -1,13 +1,16 @@
 package app
 
 import (
+	"fmt"
 	"image/color"
 	"sync"
+	"time"
 
 	"github.com/scriptk1d/myL4uncher/internal/i18n"
 	"github.com/scriptk1d/myL4uncher/internal/uikit"
 	"github.com/scriptk1d/myL4uncher/pkg/screencap"
 	pkgrec "github.com/scriptk1d/myL4uncher/pkg/screenrec"
+	"github.com/scriptk1d/nothing/components"
 	"github.com/scriptk1d/nothing/desktop"
 	s "github.com/scriptk1d/nothing/style"
 	"github.com/scriptk1d/nothing/ui"
@@ -45,7 +48,7 @@ func newRecOverlayHost(layer *pkgrec.LiveAnnotationLayer) *recOverlayHost {
 
 func (h *recOverlayHost) buildView() func() {
 	return func() {
-		uikit.ApplyRootSurface(ui.Current(), false)
+		uikit.ApplyRootSurface(ui.Current(), true)
 		var canvasEl ui.Element
 		ui.Column().
 			Focusable().
@@ -66,7 +69,7 @@ func (h *recOverlayHost) buildView() func() {
 			}).
 			Style(uikit.PageFill, s.BorderWidth(2), s.BorderColor(s.Palette.Accent), s.Radius(0)).
 			Children(func() {
-				// Floating industrial annotation toolbar (reactive)
+				// Floating solid opaque industrial annotation toolbar
 				ui.Dynamic(func() {
 					_ = i18n.LangSignal.Get()
 					_ = h.revSig.Get()
@@ -134,7 +137,7 @@ func (h *recOverlayHost) buildView() func() {
 					})
 				})
 
-				// Stable Live Drawing Canvas (never destroyed during pointer drags)
+				// Stable transparent live drawing canvas (never blocks desktop below or drops pointer capture)
 				canvasEl = ui.Box().
 					Label("Live Recording Annotation Surface").
 					OnPointer(func(ev ui.PointerEvent) {
@@ -226,7 +229,7 @@ func (h *recOverlayHost) buildView() func() {
 							}
 						}
 					}).
-					Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Palette.Background), s.Radius(0))
+					Style(s.Width(s.Fill), s.Grow(1), s.Radius(0))
 			})
 	}
 }
@@ -245,6 +248,7 @@ func (h *recOverlayHost) Toggle() {
 		Width:       960,
 		Height:      580,
 		Frameless:   true,
+		Transparent: true,
 		AlwaysOnTop: true,
 		SkipTaskbar: true,
 		Content:     ui.View(h.buildView()),
@@ -252,7 +256,6 @@ func (h *recOverlayHost) Toggle() {
 	if win == nil {
 		return
 	}
-	win.SetOpacity(0.88)
 	win.SetVisibleOnAllWorkspaces(true)
 	win.OnClosed(func() {
 		h.mu.Lock()
@@ -274,4 +277,134 @@ func (h *recOverlayHost) Close() {
 	if w != nil {
 		w.Close()
 	}
+}
+
+// recHudHost renders a compact always-on-top floating recording HUD bar while recording is active,
+// allowing the user to pause, annotate, stop, or cancel without keeping the full Studio window open.
+type recHudHost struct {
+	rec     *pkgrec.Recorder
+	overlay *recOverlayHost
+
+	mu      sync.Mutex
+	win     *desktop.Window
+	snapSig *ui.Signal[pkgrec.StatusSnapshot]
+}
+
+func newRecHudHost(rec *pkgrec.Recorder, overlay *recOverlayHost) *recHudHost {
+	return &recHudHost{
+		rec:     rec,
+		overlay: overlay,
+		snapSig: ui.NewSignal(pkgrec.StatusSnapshot{State: pkgrec.StateIdle}),
+	}
+}
+
+func (h *recHudHost) Sync(snap pkgrec.StatusSnapshot) {
+	h.snapSig.Set(snap)
+	if snap.State == pkgrec.StateIdle {
+		h.Close()
+		return
+	}
+	h.ensureOpen()
+}
+
+func (h *recHudHost) ensureOpen() {
+	h.mu.Lock()
+	if h.win != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+
+	win := desktop.NewWindow(desktop.WindowOptions{
+		Title:       "myL4uncher Recording HUD",
+		Width:       470,
+		Height:      42,
+		Frameless:   true,
+		AlwaysOnTop: true,
+		SkipTaskbar: true,
+		Content:     ui.View(h.buildView()),
+	})
+	if win == nil {
+		return
+	}
+	win.SetVisibleOnAllWorkspaces(true)
+	if disp := desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint()); disp.Bounds.Width > 0 {
+		x := disp.Bounds.X + max(0, (disp.Bounds.Width-470)/2)
+		y := disp.Bounds.Y + 14
+		win.SetPosition(x, y)
+	}
+	win.OnClosed(func() {
+		h.mu.Lock()
+		h.win = nil
+		h.mu.Unlock()
+	})
+	h.mu.Lock()
+	h.win = win
+	h.mu.Unlock()
+	win.ShowInactive()
+}
+
+func (h *recHudHost) Close() {
+	h.mu.Lock()
+	w := h.win
+	h.win = nil
+	h.mu.Unlock()
+	if w != nil {
+		w.Close()
+	}
+}
+
+func (h *recHudHost) buildView() func() {
+	return func() {
+		uikit.ApplyRootSurface(ui.Current(), false)
+		ui.Dynamic(func() {
+			_ = i18n.LangSignal.Get()
+			snap := h.snapSig.Get()
+			isFinalizing := snap.State == pkgrec.StateFinalizing
+
+			ui.Row().DragWindow().Style(
+				uikit.PageFill,
+				s.Direction(s.Horizontal), s.Padding(6, 10), s.Gap(6), s.Align(s.Center),
+				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+			).Children(func() {
+				var label string
+				tone := components.ToneDanger
+				switch snap.State {
+				case pkgrec.StateCountdown:
+					label = fmt.Sprintf("%s %ds", i18n.T("倒计时", "In"), snap.CountdownLeft)
+					tone = components.ToneWarning
+				case pkgrec.StatePaused:
+					label = fmt.Sprintf("❚❚ %s", formatHudDuration(snap.Elapsed))
+					tone = components.ToneWarning
+				case pkgrec.StateFinalizing:
+					label = i18n.T("保存中…", "Saving…")
+					tone = components.ToneAccent
+				default:
+					label = fmt.Sprintf("● %s · %df", formatHudDuration(snap.Elapsed), snap.FrameCount)
+					tone = components.ToneDanger
+				}
+				uikit.StatusBadge(label, tone)
+				ui.Box().Style(s.Grow(1))
+				if snap.CanPauseResume && !isFinalizing {
+					if snap.State == pkgrec.StatePaused {
+						uikit.ChipButton(i18n.T("继续", "Resume"), "", false, func() { h.rec.Resume() })
+					} else if snap.State == pkgrec.StateRecording {
+						uikit.ChipButton(i18n.T("暂停", "Pause"), "", false, func() { h.rec.Pause() })
+					}
+				}
+				if h.overlay != nil {
+					uikit.ChipButton(i18n.T("标注", "Draw"), "", false, func() { h.overlay.Toggle() })
+				}
+				if !isFinalizing {
+					uikit.PrimaryButtonSM(i18n.T("停止", "Stop"), func() { go h.rec.Stop() })
+					uikit.DangerButtonSM(i18n.T("取消", "Cancel"), func() { go h.rec.Cancel() })
+				}
+			})
+		})
+	}
+}
+
+func formatHudDuration(d time.Duration) string {
+	sec := int(d.Seconds())
+	return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
 }

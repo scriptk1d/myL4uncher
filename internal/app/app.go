@@ -209,10 +209,13 @@ func newApplication(applyOSTheme bool) *Application {
 				hidAny = true
 			}
 			if hidAny {
-				time.Sleep(55 * time.Millisecond)
+				time.Sleep(25 * time.Millisecond)
+			}
+			displays := desktop.Screen.Displays()
+			if len(displays) == 1 {
+				return displays[0], false
 			}
 			cursor := a.resolveCursorPoint(true)
-			displays := desktop.Screen.Displays()
 			disp := desktop.Screen.DisplayNearestPoint(cursor)
 			return disp, len(displays) > 1
 		},
@@ -225,7 +228,15 @@ func newApplication(applyOSTheme bool) *Application {
 	shotProv.SetSnipOverlayHost(snipHost)
 	registry.Register(shotProv)
 	recProv := screenrec.NewProvider(cfgStore, dataDir)
-	recProv.SetOverlayHost(newRecOverlayHost(recProv.LiveAnnotations()))
+	recOverlay := newRecOverlayHost(recProv.LiveAnnotations())
+	recProv.SetOverlayHost(recOverlay)
+	recProv.SetHUDHost(newRecHudHost(recProv.Recorder(), recOverlay))
+	recProv.SetRegionPicker(func(onPicked func(image.Rectangle)) {
+		snipHost.StartSnipWithOptions(SnipLaunchOptions{
+			Mode:           screencap.ModeFullScreen,
+			OnRegionPicked: onPicked,
+		})
+	})
 	registry.Register(recProv)
 
 	a.hotCorners = newHotCornerMonitor(cfgStore, a.dispatchQuickAction)
