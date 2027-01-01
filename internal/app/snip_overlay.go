@@ -722,6 +722,18 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 			win.SetAlwaysOnTop(true)
 			win.Show()
 			win.Focus()
+			h.warmCanvasEl.Focus()
+			if desktop.IsWaylandSession() {
+				time.AfterFunc(40*time.Millisecond, func() {
+					desktop.RunOnMain(func() {
+						defer safeRecover("snipOverlay.waylandFocus")
+						if h.currentActive() == sess && !sess.textEditing && !sess.dimEditing && !sess.palEditing && !sess.fontPickerOpen && !win.IsDestroyed() {
+							win.Focus()
+							h.warmCanvasEl.Focus()
+						}
+					})
+				})
+			}
 
 			if needAsyncDetect {
 				go func(ch chan []screencap.DetectedWindow, initialWins []screencap.DetectedWindow) {
@@ -880,6 +892,7 @@ type snipOverlaySession struct {
 	brushDiamDIP   float64
 	textFontDIP    float64
 	numberDiamDIP  float64
+	numberStyle    screencap.NumberStyle
 	fontFamily     string
 	fontOptions    []screencap.FontOption
 	textBold       bool
@@ -897,6 +910,10 @@ type snipOverlaySession struct {
 	magnifyZoom    float64
 	mosaicSize     int
 	blurRadius     int
+
+	// Cached crisp nearest-neighbor pixel-matrix bitmap for the magnifier loupe
+	loupeCacheKey string
+	loupeCacheBmp *ui.Bitmap
 
 	// Automatic background QR/barcode detection for the active selection
 	autoDetectQR bool
@@ -1058,6 +1075,7 @@ func newSnipOverlaySession(
 		brushDiamDIP:   max(16, initPen*5.0),
 		textFontDIP:    defaultTextSz,
 		numberDiamDIP:  22,
+		numberStyle:    screencap.NumberFilledCircle,
 		fontFamily:     fontFam,
 		exportFormat:   exportFmt,
 		exportQuality:  exportQual,
@@ -1117,6 +1135,15 @@ func (ss *snipOverlaySession) requestRepaint() {
 
 func (ss *snipOverlaySession) bumpToolbar() {
 	ss.toolbarSig.Set(ss.toolbarSig.Peek() + 1)
+}
+
+func (ss *snipOverlaySession) refocusCanvas() {
+	if ss == nil || ss.textEditing || ss.dimEditing || ss.palEditing || ss.fontPickerOpen {
+		return
+	}
+	if ss.focusCanvasFn != nil {
+		ss.focusCanvasFn()
+	}
 }
 
 func (ss *snipOverlaySession) bumpTextEditor() {
@@ -1400,6 +1427,11 @@ func (ss *snipOverlaySession) syncStyleFromSelected() {
 	case screencap.ToolNumber:
 		if sel.StrokeWidth > 0 {
 			ss.numberDiamDIP = math.Round(sel.StrokeWidth / sx)
+		}
+		if sel.NumberStyle != "" {
+			ss.numberStyle = sel.NumberStyle
+		} else {
+			ss.numberStyle = screencap.NumberFilledCircle
 		}
 	case screencap.ToolMosaic:
 		if sel.MosaicSize > 0 {
@@ -1890,6 +1922,7 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 	case screencap.ToolNumber:
 		updated.StrokeWidth = max(14, ss.numberDiamDIP) * sx
 		updated.FontScale = max(1, int(math.Round(float64(ss.penSlot+1)*sx)))
+		updated.NumberStyle = ss.numberStyle
 	case screencap.ToolMagnify:
 		updated.MagnifyZoom = ss.magnifyZoom
 	case screencap.ToolMosaic:
@@ -2233,6 +2266,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					Color:       screencap.FromNRGBA(ss.pal.ColorForTool(screencap.ToolNumber)),
 					StrokeWidth: max(14, ss.numberDiamDIP) * sx,
 					FontScale:   max(1, int(math.Round(float64(ss.penSlot+1)*sx))),
+					NumberStyle: ss.numberStyle,
 				})
 				ss.rebuildRenderedBitmap()
 				return true
@@ -2433,6 +2467,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 		return true
 
 	case ui.PointerRelease:
+		ss.refocusCanvas()
 		if ss.gesture == gestureNone || ss.gesture == gesturePolyline {
 			return false
 		}
@@ -2839,6 +2874,14 @@ func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolba
 			}
 		}
 	}
+	if !modPrimary && (ev.Code == ui.CodeEnter || ev.Code == ui.CodeNumpadEnter) {
+		if ss.gesture == gesturePolyline {
+			ss.commitActivePolyline()
+			return true, true
+		}
+		ss.commitCopy()
+		return true, false
+	}
 	return false, false
 }
 
@@ -3174,18 +3217,26 @@ func (ss *snipOverlaySession) CommitCapture(dest CaptureDestination) error {
 	switch dest {
 	case DestCopy:
 		cropped, screenRect, targetDIP, imgRect := ss.renderFinalSelection()
-		if data, err := screencap.EncodePNG(cropped); err == nil {
-			_ = screencap.WriteImageToClipboard(cropped, data, desktop.Clipboard.WriteImage)
-		} else {
+		if ss.onTestComplete != nil {
+			ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
+			ss.onTestComplete("copy", cropped, screenRect)
+			ss.closeOverlay()
+			return nil
+		}
+		data, err := screencap.EncodePNG(cropped)
+		if err != nil {
 			ss.statusBanner = i18n.T("复制失败: ", "Copy failed: ") + err.Error()
 			ss.requestRepaint()
 			return err
 		}
 		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
-		if ss.onTestComplete != nil {
-			ss.onTestComplete("copy", cropped, screenRect)
-		}
 		ss.closeOverlay()
+		// Dispatch clipboard write off the UI main thread so desktop.Clipboard.WriteImage
+		// (which marshals via onMain) can never deadlock inside a GTK key/click handler.
+		go func(img *image.NRGBA, pngBytes []byte) {
+			defer safeRecover("snipOverlay.copyClipboard")
+			_ = screencap.WriteImageToClipboard(img, pngBytes, desktop.Clipboard.WriteImage)
+		}(cropped, data)
 		return nil
 
 	case DestCopyFile:
@@ -3197,17 +3248,23 @@ func (ss *snipOverlaySession) CommitCapture(dest CaptureDestination) error {
 			ss.requestRepaint()
 			return err
 		}
-		if err := screencap.WriteFileToClipboard(outPath, desktop.Clipboard.WriteFiles); err != nil && ss.host != nil && ss.host.deps.CopyText != nil {
-			ss.host.deps.CopyText(outPath)
-		}
-		if ss.host != nil && ss.host.deps.NotifyFallback != nil {
-			ss.host.deps.NotifyFallback(i18n.T("已复制截图为文件: ", "Copied screenshot as file: ") + outPath)
-		}
 		ss.recordCommitSideEffects(cropped, targetDIP, imgRect, dest)
 		if ss.onTestComplete != nil {
 			ss.onTestComplete("copy_file", cropped, screenRect)
+			ss.closeOverlay()
+			return nil
 		}
+		host := ss.host
 		ss.closeOverlay()
+		go func(path string) {
+			defer safeRecover("snipOverlay.copyFileClipboard")
+			if err := screencap.WriteFileToClipboard(path, desktop.Clipboard.WriteFiles); err != nil && host != nil && host.deps.CopyText != nil {
+				host.deps.CopyText(path)
+			}
+			if host != nil && host.deps.NotifyFallback != nil {
+				host.deps.NotifyFallback(i18n.T("已复制截图为文件: ", "Copied screenshot as file: ") + path)
+			}
+		}(outPath)
 		return nil
 
 	case DestPin:
@@ -4068,42 +4125,250 @@ func (ss *snipOverlaySession) loupeFocusDIP() (float32, float32, snipHandle) {
 	}
 }
 
-func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *ui.Bitmap) {
-	loupeW := float32(clampInt(ss.magCfg.Size, 120, 240))
+func (ss *snipOverlaySession) buildLoupeBitmap(
+	baseImg *image.NRGBA,
+	ix, iy int,
+	cols, rows, cellPx int,
+	showGrid, showCrosshair bool,
+	hasSelCut bool,
+	selImg image.Rectangle,
+	accentCol color.NRGBA,
+) *ui.Bitmap {
+	key := fmt.Sprintf("%d,%d|%dx%d@%d|%v,%v|%v:%d,%d,%d,%d|%d,%d,%d",
+		ix, iy, cols, rows, cellPx, showGrid, showCrosshair, hasSelCut,
+		selImg.Min.X, selImg.Min.Y, selImg.Max.X, selImg.Max.Y,
+		accentCol.R, accentCol.G, accentCol.B,
+	)
+	if ss.loupeCacheKey == key && ss.loupeCacheBmp != nil {
+		return ss.loupeCacheBmp
+	}
+
+	gw := cols * cellPx
+	gh := rows * cellPx
+	buf := image.NewNRGBA(image.Rect(0, 0, gw, gh))
+	halfC := cols / 2
+	halfR := rows / 2
+
+	setPx := func(x, y int, c color.NRGBA) {
+		if x < 0 || y < 0 || x >= gw || y >= gh {
+			return
+		}
+		off := buf.PixOffset(x, y)
+		buf.Pix[off+0] = c.R
+		buf.Pix[off+1] = c.G
+		buf.Pix[off+2] = c.B
+		buf.Pix[off+3] = 255
+	}
+	blendPx := func(x, y int, c color.NRGBA) {
+		if x < 0 || y < 0 || x >= gw || y >= gh || c.A == 0 {
+			return
+		}
+		off := buf.PixOffset(x, y)
+		a := int(c.A)
+		inv := 255 - a
+		buf.Pix[off+0] = uint8((int(c.R)*a + int(buf.Pix[off+0])*inv) / 255)
+		buf.Pix[off+1] = uint8((int(c.G)*a + int(buf.Pix[off+1])*inv) / 255)
+		buf.Pix[off+2] = uint8((int(c.B)*a + int(buf.Pix[off+2])*inv) / 255)
+		buf.Pix[off+3] = 255
+	}
+
+	var b image.Rectangle
+	if baseImg != nil {
+		b = baseImg.Bounds()
+	}
+
+	// 1. Fill exact 1:1 square pixel blocks (zero fractional stretch, zero overlap artifacts).
+	for ry := 0; ry < rows; ry++ {
+		py := iy + (ry - halfR)
+		y0 := ry * cellPx
+		for rx := 0; rx < cols; rx++ {
+			px := ix + (rx - halfC)
+			x0 := rx * cellPx
+			col := color.NRGBA{R: 16, G: 18, B: 24, A: 255}
+			inBounds := baseImg != nil && px >= b.Min.X && px < b.Max.X && py >= b.Min.Y && py < b.Max.Y
+			if inBounds {
+				off := baseImg.PixOffset(px, py)
+				col = color.NRGBA{R: baseImg.Pix[off], G: baseImg.Pix[off+1], B: baseImg.Pix[off+2], A: 255}
+				// When aligning any of the 8 selection handles, subtly dim pixels outside the capture rect
+				// so the crop boundary stands out cleanly inside the pixel matrix.
+				if hasSelCut && (px < selImg.Min.X || px >= selImg.Max.X || py < selImg.Min.Y || py >= selImg.Max.Y) {
+					col.R = uint8(int(col.R) * 58 / 100)
+					col.G = uint8(int(col.G) * 58 / 100)
+					col.B = uint8(int(col.B) * 58 / 100)
+				}
+			} else if (rx+ry)%2 == 1 {
+				col = color.NRGBA{R: 22, G: 25, B: 33, A: 255}
+			}
+			for dy := 0; dy < cellPx; dy++ {
+				rowOff := buf.PixOffset(x0, y0+dy)
+				for dx := 0; dx < cellPx; dx++ {
+					o := rowOff + dx*4
+					buf.Pix[o+0] = col.R
+					buf.Pix[o+1] = col.G
+					buf.Pix[o+2] = col.B
+					buf.Pix[o+3] = 255
+				}
+			}
+		}
+	}
+
+	// 2. Crisp 1px integer grid hairlines on exact cell boundaries.
+	if showGrid && cellPx >= 6 {
+		gridCol := color.NRGBA{R: 255, G: 255, B: 255, A: 26}
+		for rx := 1; rx < cols; rx++ {
+			gx := rx * cellPx
+			for y := 0; y < gh; y++ {
+				blendPx(gx, y, gridCol)
+			}
+		}
+		for ry := 1; ry < rows; ry++ {
+			gy := ry * cellPx
+			for x := 0; x < gw; x++ {
+				blendPx(x, gy, gridCol)
+			}
+		}
+	}
+
+	// 3. Draw exact selection crop boundary line inside the pixel matrix when hovering/dragging 8 handles.
+	if hasSelCut {
+		cutCol := color.NRGBA{R: accentCol.R, G: accentCol.G, B: accentCol.B, A: 220}
+		drawCutV := func(imgX int) {
+			rx := imgX - (ix - halfC)
+			if rx <= 0 || rx >= cols {
+				return
+			}
+			gx := rx * cellPx
+			yStart := max(0, (selImg.Min.Y-(iy-halfR))*cellPx)
+			yEnd := min(gh, (selImg.Max.Y-(iy-halfR))*cellPx)
+			for y := yStart; y < yEnd; y++ {
+				setPx(gx, y, cutCol)
+			}
+		}
+		drawCutH := func(imgY int) {
+			ry := imgY - (iy - halfR)
+			if ry <= 0 || ry >= rows {
+				return
+			}
+			gy := ry * cellPx
+			xStart := max(0, (selImg.Min.X-(ix-halfC))*cellPx)
+			xEnd := min(gw, (selImg.Max.X-(ix-halfC))*cellPx)
+			for x := xStart; x < xEnd; x++ {
+				setPx(x, gy, cutCol)
+			}
+		}
+		drawCutV(selImg.Min.X)
+		drawCutV(selImg.Max.X)
+		drawCutH(selImg.Min.Y)
+		drawCutH(selImg.Max.Y)
+	}
+
+	// 4. Clean translucent center-row/column crosshair + crisp 1px center-pixel highlight box.
+	if showCrosshair {
+		cx0 := halfC * cellPx
+		cy0 := halfR * cellPx
+		cx1 := cx0 + cellPx - 1
+		cy1 := cy0 + cellPx - 1
+		beamCol := color.NRGBA{R: accentCol.R, G: accentCol.G, B: accentCol.B, A: 85}
+		for x := 0; x < gw; x++ {
+			if x >= cx0 && x <= cx1 {
+				continue
+			}
+			blendPx(x, cy0, beamCol)
+			blendPx(x, cy1, beamCol)
+		}
+		for y := 0; y < gh; y++ {
+			if y >= cy0 && y <= cy1 {
+				continue
+			}
+			blendPx(cx0, y, beamCol)
+			blendPx(cx1, y, beamCol)
+		}
+		// High-contrast 1px white inner + 1px accent outer frame on the exact center pixel.
+		white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+		for x := cx0; x <= cx1; x++ {
+			setPx(x, cy0, accentCol)
+			setPx(x, cy1, accentCol)
+		}
+		for y := cy0; y <= cy1; y++ {
+			setPx(cx0, y, accentCol)
+			setPx(cx1, y, accentCol)
+		}
+		if cellPx >= 6 {
+			for x := cx0 + 1; x <= cx1-1; x++ {
+				setPx(x, cy0+1, white)
+				setPx(x, cy1-1, white)
+			}
+			for y := cy0 + 1; y <= cy1-1; y++ {
+				setPx(cx0+1, y, white)
+				setPx(cx1-1, y, white)
+			}
+		}
+	}
+
+	bmp := ui.NewBitmap(buf)
+	ss.loupeCacheKey = key
+	ss.loupeCacheBmp = bmp
+	return bmp
+}
+
+func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, _ *ui.Bitmap) {
+	targetW := clampInt(ss.magCfg.Size, 120, 240)
 	style := ss.magCfg.Style
 	if style == "" {
 		style = "square"
 	}
 
-	loupeGridH := loupeW * 0.72
-	footerH := float32(58)
+	zoom := clampInt(ss.magCfg.Zoom, 4, 16)
+	cols := 15
+	rows := 11
+	switch {
+	case zoom >= 14:
+		cols, rows = 9, 7
+	case zoom >= 10:
+		cols, rows = 13, 9
+	case zoom <= 5:
+		cols, rows = 19, 13
+	}
+	footerH := float32(48)
 	if style == "compact" {
-		loupeGridH = loupeW * 0.62
-		footerH = 32
+		rows = max(7, rows-2)
+		footerH = 30
 	} else if style == "minimal" {
-		loupeGridH = 0
+		rows = 0
 		footerH = 34
 	} else if style == "circle" {
-		loupeGridH = loupeW
-		footerH = 44
+		rows = cols
+		footerH = 42
 	}
-	loupeTotalH := loupeGridH + footerH
+
+	cellPx := max(6, (targetW-4)/cols)
+	gridW := float32(cols * cellPx)
+	gridH := float32(rows * cellPx)
+	loupeW := gridW + 4
+	if style == "minimal" {
+		loupeW = float32(max(150, targetW))
+	}
+	loupeTotalH := gridH + footerH + 4
+	if rows == 0 {
+		loupeTotalH = footerH + 2
+	}
 
 	focusX, focusY, activeHdl := ss.loupeFocusDIP()
 
-	lx := r.X + focusX + 22
-	ly := r.Y + focusY + 22
+	// Offset cleanly away from cursor/handle and snap to whole integer DIPs to prevent subpixel blur.
+	lx := float32(math.Round(float64(r.X + ss.mouseX + 24)))
+	ly := float32(math.Round(float64(r.Y + ss.mouseY + 24)))
 	if lx+loupeW > r.X+r.W-8 {
-		lx = r.X + focusX - loupeW - 22
+		lx = float32(math.Round(float64(r.X + ss.mouseX - loupeW - 24)))
 	}
 	if ly+loupeTotalH > r.Y+r.H-8 {
-		ly = r.Y + focusY - loupeTotalH - 22
+		ly = float32(math.Round(float64(r.Y + ss.mouseY - loupeTotalH - 24)))
 	}
-	lx = max(r.X+6, lx)
-	ly = max(r.Y+6, ly)
+	lx = max(float32(math.Round(float64(r.X+6))), lx)
+	ly = max(float32(math.Round(float64(r.Y+6))), ly)
 
 	outer := ui.Rect{X: lx, Y: ly, W: loupeW, H: loupeTotalH}
-	p.Fill(outer, s.RGB(16, 18, 26), 0)
+	p.Fill(outer, s.RGB(18, 20, 28), 0)
 	p.Border(outer, s.Palette.BorderStrong, 1, 0)
 
 	imgPt := ss.dipToImage(focusX, focusY)
@@ -4117,101 +4382,61 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, bmp *
 		}
 	}
 
-	if loupeGridH > 0 {
-		zoom := clampInt(ss.magCfg.Zoom, 4, 16)
-		radiusPx := max(3, min(9, 44/zoom))
-		spanInt := radiusPx*2 + 1
-		span := float32(spanInt)
-		gridRect := ui.Rect{X: lx + 2, Y: ly + 2, W: loupeW - 4, H: loupeGridH - 2}
-		cellW := gridRect.W / span
-		cellH := gridRect.H / span
+	if rows > 0 && gridH > 0 {
+		gridRect := ui.Rect{X: lx + 2, Y: ly + 2, W: gridW, H: gridH}
+		hasSelCut := activeHdl != handleNone && ss.selLocked
+		var selImg image.Rectangle
+		if hasSelCut {
+			selImg = ss.dipRectToImageRect(ss.selRect)
+		}
+		accentCol := color.NRGBA{R: 56, G: 189, B: 248, A: 255}
+		loupeBmp := ss.buildLoupeBitmap(
+			baseImg, ix, iy, cols, rows, cellPx,
+			ss.magCfg.ShowGrid, ss.magCfg.ShowCrosshair,
+			hasSelCut, selImg, accentCol,
+		)
 		clipRad := float32(0)
 		if style == "circle" {
 			clipRad = min(gridRect.W, gridRect.H) * 0.5
 		}
-		p.Clip(gridRect, clipRad, func() {
-			p.Fill(gridRect, s.RGB(10, 12, 18), 0)
-			if baseImg != nil {
-				b := baseImg.Bounds()
-				// Render each sampled pixel as a razor-sharp nearest-neighbor cell (zero bilinear blur).
-				for dy := -radiusPx; dy <= radiusPx; dy++ {
-					py := iy + dy
-					if py < b.Min.Y || py >= b.Max.Y {
-						continue
-					}
-					cy := gridRect.Y + float32(dy+radiusPx)*cellH
-					for dx := -radiusPx; dx <= radiusPx; dx++ {
-						px := ix + dx
-						if px < b.Min.X || px >= b.Max.X {
-							continue
-						}
-						off := baseImg.PixOffset(px, py)
-						col := s.RGB(baseImg.Pix[off], baseImg.Pix[off+1], baseImg.Pix[off+2])
-						cx := gridRect.X + float32(dx+radiusPx)*cellW
-						p.Fill(ui.Rect{X: cx, Y: cy, W: cellW + 0.5, H: cellH + 0.5}, col, 0)
-					}
-				}
-			} else if bmp != nil {
-				srcRect := ui.Rect{
-					X: float32(max(0, ix-radiusPx)),
-					Y: float32(max(0, iy-radiusPx)),
-					W: span,
-					H: span,
-				}
-				p.ImageRegion(bmp, srcRect, gridRect)
+		if loupeBmp != nil {
+			if clipRad > 0 {
+				p.Clip(gridRect, clipRad, func() {
+					p.Image(loupeBmp, gridRect, ui.FillBox)
+				})
+				p.Border(gridRect, s.Palette.Accent, 1.5, clipRad)
+			} else {
+				p.Image(loupeBmp, gridRect, ui.FillBox)
+				p.Border(gridRect, s.RGB(44, 48, 62), 1, 0)
 			}
-			if ss.magCfg.ShowGrid {
-				gridCol := s.RGBA(255, 255, 255, 0.16)
-				for i := 1; i < spanInt; i++ {
-					gx := gridRect.X + float32(i)*cellW
-					gy := gridRect.Y + float32(i)*cellH
-					p.Line(gx, gridRect.Y, gx, gridRect.Y+gridRect.H, 0.5, gridCol)
-					p.Line(gridRect.X, gy, gridRect.X+gridRect.W, gy, 0.5, gridCol)
-				}
-			}
-			if ss.magCfg.ShowCrosshair {
-				centerCell := ui.Rect{
-					X: gridRect.X + float32(radiusPx)*cellW,
-					Y: gridRect.Y + float32(radiusPx)*cellH,
-					W: cellW,
-					H: cellH,
-				}
-				cx := centerCell.X + centerCell.W*0.5
-				cy := centerCell.Y + centerCell.H*0.5
-				p.Line(gridRect.X, cy, centerCell.X, cy, 1.0, s.Palette.Accent)
-				p.Line(centerCell.X+centerCell.W, cy, gridRect.X+gridRect.W, cy, 1.0, s.Palette.Accent)
-				p.Line(cx, gridRect.Y, cx, centerCell.Y, 1.0, s.Palette.Accent)
-				p.Line(cx, centerCell.Y+centerCell.H, cx, gridRect.Y+gridRect.H, 1.0, s.Palette.Accent)
-				p.Border(centerCell, s.RGB(255, 255, 255), 1.2, 0)
-				p.Border(ui.Rect{X: centerCell.X - 1, Y: centerCell.Y - 1, W: centerCell.W + 2, H: centerCell.H + 2}, s.Palette.Accent, 1.0, 0)
-			}
-		})
-		if style == "circle" {
-			p.Border(gridRect, s.Palette.Accent, 1.5, clipRad)
 		}
 	}
 
 	sample := screencap.SamplePixel(ss.doc.Base, ix, iy)
 	colStr := ss.formatSampleColor(sample)
-	swR := ui.Rect{X: lx + 8, Y: ly + loupeGridH + 8, W: 14, H: 14}
+	footY := ly + gridH + 6
+	if rows == 0 {
+		footY = ly + 6
+	}
+	swR := ui.Rect{X: lx + 8, Y: footY + 1, W: 13, H: 13}
 	p.Fill(swR, s.RGB(sample.RGBA.R, sample.RGBA.G, sample.RGBA.B), 0)
 	p.Border(swR, s.RGB(220, 224, 232), 1, 0)
 
-	line1 := p.ShapeText(fmt.Sprintf("%s (%d,%d)", colStr, sample.X, sample.Y), s.Of(s.FontSize(10.5), s.FontWeight(s.Semibold)), loupeW-30)
+	line1 := p.ShapeText(fmt.Sprintf("%s  (%d, %d)", colStr, sample.X, sample.Y), s.Of(s.FontSize(10.5), s.FontWeight(s.Semibold)), loupeW-30)
 	if line1 != nil {
-		p.Text(line1, lx+26, ly+loupeGridH+8, s.RGB(245, 247, 250))
+		p.Text(line1, lx+26, footY, s.RGB(245, 247, 250))
 	}
-	if footerH >= 44 {
+	if footerH >= 42 {
 		var hint string
 		if activeHdl != handleNone && ss.selLocked {
 			selImg := ss.dipRectToImageRect(ss.selRect)
-			hint = fmt.Sprintf("%s · %s", screencap.FormatDimension(selImg.Dx(), selImg.Dy(), ss.sizeUnit, ss.dispScale), i18n.T("拖动逐像素对齐", "Drag 1px align"))
+			hint = fmt.Sprintf("%s · %s", screencap.FormatDimension(selImg.Dx(), selImg.Dy(), ss.sizeUnit, ss.dispScale), i18n.T("精确像素边界", "1px edge align"))
 		} else {
-			hint = i18n.T("C 复制色值 · M 隐藏 · F2 贴图", "C Color · M Hide · F2 Pin")
+			hint = i18n.T("C 复制色值 · M 隐藏 · Enter 确认", "C Color · M Hide · Enter Copy")
 		}
 		line2 := p.ShapeText(hint, s.Of(s.FontSize(9.5)), loupeW-14)
 		if line2 != nil {
-			p.Text(line2, lx+8, ly+loupeGridH+28, s.RGB(168, 176, 194))
+			p.Text(line2, lx+8, footY+19, s.RGB(168, 176, 194))
 		}
 	}
 }

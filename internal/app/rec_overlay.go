@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image/color"
 	"log"
+	"math"
 	"runtime"
 	"sync"
 	"time"
@@ -18,7 +19,11 @@ import (
 	"github.com/scriptk1d/nothing/ui"
 )
 
-const recOverlayToolbarH = 36
+const (
+	recOverlayToolbarH      = 34
+	recOverlayToolbarTotalH = 74
+	recOverlayWindowTitle   = "Live Recording Annotations"
+)
 
 // safeRecover logs any unexpected Go panic in UI or worker callbacks without crashing the host process.
 func safeRecover(scope string) {
@@ -27,9 +32,23 @@ func safeRecover(scope string) {
 	}
 }
 
-// recOverlayHost manages an optional always-on-top frameless desktop annotation window
-// that lets users draw live arrows, boxes, freehand strokes, highlights, and step badges
-// directly over the desktop during GIF, MP4, or WebM screen recording.
+var recOverlayPalette = []color.NRGBA{
+	{R: 239, G: 68, B: 68, A: 255},   // Red
+	{R: 249, G: 115, B: 22, A: 255},  // Orange
+	{R: 250, G: 204, B: 21, A: 255},  // Yellow
+	{R: 34, G: 197, B: 94, A: 255},   // Green
+	{R: 20, G: 184, B: 166, A: 255},  // Teal
+	{R: 56, G: 189, B: 248, A: 255},  // Sky
+	{R: 59, G: 130, B: 246, A: 255},  // Blue
+	{R: 168, G: 85, B: 247, A: 255},  // Purple
+	{R: 248, G: 250, B: 252, A: 255}, // White
+	{R: 24, G: 24, B: 37, A: 255},    // Ink
+}
+
+// recOverlayHost manages an always-on-top frameless transparent desktop annotation window
+// (supporting both full-screen and movable windowed modes) that lets users draw live strokes,
+// lines, arrows, shapes, highlights, mosaic, step numbers, and erase directly over the desktop
+// during GIF, MP4, or WebM screen recording.
 type recOverlayHost struct {
 	layer *pkgrec.LiveAnnotationLayer
 
@@ -41,9 +60,23 @@ type recOverlayHost struct {
 	revSig          *ui.Signal[uint64]
 	toolSig         *ui.Signal[screencap.ToolKind]
 	colorSig        *ui.Signal[color.NRGBA]
+	opacityPctSig   *ui.Signal[int]
+	strokeWidthSig  *ui.Signal[float64]
+	numberDiamSig   *ui.Signal[float64]
+	mosaicSizeSig   *ui.Signal[int]
+	filledSig       *ui.Signal[bool]
+	patternSig      *ui.Signal[screencap.StrokePattern]
+	arrowStyleSig   *ui.Signal[screencap.ArrowStyle]
+	arrowDirSig     *ui.Signal[screencap.ArrowDirection]
+	markerShapeSig  *ui.Signal[screencap.BrushShape]
+	numberStyleSig  *ui.Signal[screencap.NumberStyle]
+	fullscreenSig   *ui.Signal[bool]
 	clickThroughSig *ui.Signal[bool]
 
 	dragging   bool
+	hasHover   bool
+	hoverX     float32
+	hoverY     float32
 	dragStart  screencap.PointF
 	dragCurr   screencap.PointF
 	dragPoints []screencap.PointF
@@ -55,9 +88,176 @@ func newRecOverlayHost(layer *pkgrec.LiveAnnotationLayer) *recOverlayHost {
 		layer:           layer,
 		revSig:          ui.NewSignal[uint64](1),
 		toolSig:         ui.NewSignal(screencap.ToolPencil),
-		colorSig:        ui.NewSignal(color.NRGBA{R: 239, G: 68, B: 68, A: 255}),
+		colorSig:        ui.NewSignal(recOverlayPalette[0]),
+		opacityPctSig:   ui.NewSignal(100),
+		strokeWidthSig:  ui.NewSignal(4.0),
+		numberDiamSig:   ui.NewSignal(24.0),
+		mosaicSizeSig:   ui.NewSignal(14),
+		filledSig:       ui.NewSignal(false),
+		patternSig:      ui.NewSignal(screencap.PatternSolid),
+		arrowStyleSig:   ui.NewSignal(screencap.ArrowClassic),
+		arrowDirSig:     ui.NewSignal(screencap.ArrowForward),
+		markerShapeSig:  ui.NewSignal(screencap.BrushFreehand),
+		numberStyleSig:  ui.NewSignal(screencap.NumberFilledCircle),
+		fullscreenSig:   ui.NewSignal(true),
 		clickThroughSig: ui.NewSignal(false),
 	}
+}
+
+func (h *recOverlayHost) effectiveColor() color.NRGBA {
+	c := h.colorSig.Peek()
+	pct := clampInt(h.opacityPctSig.Peek(), 20, 100)
+	c.A = uint8(clampInt(int(math.Round(255.0*float64(pct)/100.0)), 25, 255))
+	return c
+}
+
+// adjustActiveSize steplessly adjusts the active tool's stroke width, number diameter, or mosaic block size.
+func (h *recOverlayHost) adjustActiveSize(delta int) bool {
+	if h == nil || delta == 0 {
+		return false
+	}
+	step := float64(delta)
+	switch h.toolSig.Peek() {
+	case screencap.ToolNumber:
+		cur := h.numberDiamSig.Peek()
+		next := max(14.0, min(64.0, cur+step*2.0))
+		if next == cur {
+			return false
+		}
+		h.numberDiamSig.Set(next)
+		return true
+	case screencap.ToolMosaic:
+		cur := h.mosaicSizeSig.Peek()
+		next := clampInt(cur+delta*2, 6, 40)
+		if next == cur {
+			return false
+		}
+		h.mosaicSizeSig.Set(next)
+		return true
+	default:
+		cur := h.strokeWidthSig.Peek()
+		inc := 1.0
+		if cur >= 10 || (cur == 10 && delta > 0) {
+			inc = 2.0
+		}
+		next := max(1.0, min(48.0, cur+step*inc))
+		if next == cur {
+			return false
+		}
+		h.strokeWidthSig.Set(next)
+		return true
+	}
+}
+
+func (h *recOverlayHost) activeSizeLabel() string {
+	switch h.toolSig.Peek() {
+	case screencap.ToolNumber:
+		return fmt.Sprintf("Ø%.0f", h.numberDiamSig.Peek())
+	case screencap.ToolMosaic:
+		return fmt.Sprintf("%dpx", h.mosaicSizeSig.Peek())
+	default:
+		return fmt.Sprintf("%.0fpx", h.strokeWidthSig.Peek())
+	}
+}
+
+func (h *recOverlayHost) applySizePreset(px float64) {
+	switch h.toolSig.Peek() {
+	case screencap.ToolNumber:
+		h.numberDiamSig.Set(max(16.0, min(56.0, px*2.6+12)))
+	case screencap.ToolMosaic:
+		h.mosaicSizeSig.Set(clampInt(int(px*2.2+4), 6, 40))
+	default:
+		h.strokeWidthSig.Set(max(1.0, min(48.0, px)))
+	}
+}
+
+func (h *recOverlayHost) adjustOpacity(deltaPct int) {
+	cur := h.opacityPctSig.Peek()
+	next := clampInt(cur+deltaPct, 20, 100)
+	h.opacityPctSig.Set(next)
+}
+
+func (h *recOverlayHost) buildStyledAnnotation(tool screencap.ToolKind, start, curr screencap.PointF, pts []screencap.PointF) screencap.Annotation {
+	col := h.effectiveColor()
+	ann := screencap.Annotation{
+		Tool:           tool,
+		X:              start.X,
+		Y:              start.Y,
+		W:              curr.X - start.X,
+		H:              curr.Y - start.Y,
+		Color:          screencap.FromNRGBA(col),
+		StrokeWidth:    h.strokeWidthSig.Peek(),
+		CornerRadius:   12,
+		Pattern:        h.patternSig.Peek(),
+		ArrowStyle:     h.arrowStyleSig.Peek(),
+		ArrowDirection: h.arrowDirSig.Peek(),
+		BrushShape:     h.markerShapeSig.Peek(),
+		Filled:         h.filledSig.Peek(),
+		MosaicSize:     h.mosaicSizeSig.Peek(),
+		NumberStyle:    h.numberStyleSig.Peek(),
+	}
+	switch tool {
+	case screencap.ToolLine, screencap.ToolArrow:
+		ann.Points = []screencap.PointF{start, curr}
+	case screencap.ToolPencil:
+		ann.Points = append([]screencap.PointF(nil), pts...)
+	case screencap.ToolMarker:
+		if ann.BrushShape == screencap.BrushFreehand {
+			ann.Points = append([]screencap.PointF(nil), pts...)
+		}
+	case screencap.ToolNumber:
+		ann.StrokeWidth = h.numberDiamSig.Peek()
+		ann.FontScale = 2
+	}
+	return ann
+}
+
+func (h *recOverlayHost) applyFullscreenMain(w *desktop.Window, full bool) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	defer safeRecover("recOverlayHost.applyFullscreenMain")
+	disp := desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint())
+	if disp.Bounds.Width <= 0 || disp.Bounds.Height <= 0 {
+		disp = desktop.Screen.PrimaryDisplay()
+	}
+	if full {
+		if disp.Bounds.Width > 0 && disp.Bounds.Height > 0 {
+			w.SetPosition(disp.Bounds.X, disp.Bounds.Y)
+			w.SetSize(disp.Bounds.Width, disp.Bounds.Height)
+		}
+		w.SetFullScreen(true)
+		w.SetAlwaysOnTop(true)
+	} else {
+		w.SetFullScreen(false)
+		w.SetSize(960, 580)
+		if disp.Bounds.Width > 0 && disp.Bounds.Height > 0 {
+			cx := disp.Bounds.X + max(0, (disp.Bounds.Width-960)/2)
+			cy := disp.Bounds.Y + max(0, (disp.Bounds.Height-580)/2)
+			w.SetPosition(cx, cy)
+		}
+		w.SetAlwaysOnTop(true)
+	}
+	if h.clickThroughSig.Peek() {
+		h.applyClickThrough(w, true)
+	}
+}
+
+// ToggleFullscreen switches the live recording annotation overlay between full-screen and floating windowed mode.
+func (h *recOverlayHost) ToggleFullscreen() {
+	if h == nil {
+		return
+	}
+	desktop.RunOnMain(func() {
+		defer safeRecover("recOverlayHost.ToggleFullscreen")
+		next := !h.fullscreenSig.Peek()
+		h.fullscreenSig.Set(next)
+		h.mu.Lock()
+		w := h.win
+		h.mu.Unlock()
+		h.applyFullscreenMain(w, next)
+		h.revSig.Set(h.revSig.Peek() + 1)
+	})
 }
 
 // Repaint requests a non-blocking coalesced repaint of the live recording overlay window if open.
@@ -102,12 +302,12 @@ func (h *recOverlayHost) applyClickThrough(w *desktop.Window, enabled bool) {
 	}
 	defer safeRecover("recOverlayHost.applyClickThrough")
 	if enabled {
-		// Keep the top toolbar clickable while passing clicks on the drawing area through to desktop apps.
-		width := max(480, int(h.lastRect.W))
-		if width < 480 {
+		// Keep the top floating toolbar clickable while passing clicks on the drawing area through to desktop apps.
+		width := max(640, int(h.lastRect.W))
+		if width < 640 {
 			width = 960
 		}
-		w.SetInputRegion([]desktop.Rectangle{{X: 0, Y: 0, Width: width, Height: recOverlayToolbarH + 4}})
+		w.SetInputRegion([]desktop.Rectangle{{X: 0, Y: 0, Width: width, Height: recOverlayToolbarTotalH + 16}})
 		return
 	}
 	w.SetInputRegion(nil)
@@ -118,190 +318,571 @@ func (h *recOverlayHost) buildView() func() {
 		defer safeRecover("recOverlayHost.buildView")
 		uikit.ApplyRootSurface(ui.Current(), true)
 		var canvasEl ui.Element
-		ui.Column().
+
+		repaintNow := func() {
+			canvasEl.Repaint()
+		}
+
+		ui.Box().
 			Focusable().
 			OnKey(func(ev ui.KeyEvent) bool {
 				defer safeRecover("recOverlayHost.OnKey")
-				if (ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0) && ev.Key == ui.KeyZ {
-					if h.layer != nil && h.layer.Undo() {
-						canvasEl.Repaint()
+				modPrimary := ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0
+				if modPrimary && ev.Key == ui.KeyZ {
+					if ev.Mods&ui.Shift != 0 {
+						if h.layer != nil && h.layer.Redo() {
+							repaintNow()
+							h.revSig.Set(h.revSig.Peek() + 1)
+						}
+					} else if h.layer != nil && h.layer.Undo() {
+						repaintNow()
 						h.revSig.Set(h.revSig.Peek() + 1)
 					}
 					return true
 				}
-				if ev.Key == ui.KeyEscape {
+				if modPrimary && ev.Key == ui.KeyY {
+					if h.layer != nil && h.layer.Redo() {
+						repaintNow()
+						h.revSig.Set(h.revSig.Peek() + 1)
+					}
+					return true
+				}
+				switch ev.Key {
+				case ui.KeyBracketLeft, ui.KeyMinus:
+					if h.adjustActiveSize(-1) {
+						repaintNow()
+					}
+					return true
+				case ui.KeyBracketRight, ui.KeyEqual:
+					if h.adjustActiveSize(1) {
+						repaintNow()
+					}
+					return true
+				case ui.KeyF11:
+					go h.ToggleFullscreen()
+					return true
+				case ui.KeyEscape:
 					// Defer close to next main-loop tick so we never re-enter RunOnMain inside GTK key dispatch.
 					go h.Close()
 					return true
 				}
 				return false
 			}).
-			Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Transparent), s.BorderWidth(2), s.BorderColor(s.Palette.Accent), s.Radius(0)).
+			Style(s.Width(s.Fill), s.Height(s.Fill), s.Position(s.Relative), s.Background(s.Transparent), s.Radius(0)).
 			Children(func() {
-				// Floating solid opaque industrial annotation toolbar
-				ui.Dynamic(func() {
-					defer safeRecover("recOverlayHost.toolbar")
-					_ = i18n.LangSignal.Get()
-					_ = h.revSig.Get()
-					tool := h.toolSig.Get()
-					ct := h.clickThroughSig.Get()
-					_ = h.colorSig.Get()
-
-					ui.Row().DragWindow().Style(
-						s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(recOverlayToolbarH), s.Padding(4, 8), s.Gap(4), s.Align(s.Center),
-						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0),
-					).Children(func() {
-						ui.Text(i18n.T("录屏标注层", "Live Annotate")).Style(s.FontSize(11), s.FontWeight(s.Semibold))
-						tools := []struct {
-							k  screencap.ToolKind
-							zh string
-							en string
-						}{
-							{screencap.ToolPencil, "画笔", "Pen"},
-							{screencap.ToolArrow, "箭头", "Arr"},
-							{screencap.ToolRect, "矩形", "Rect"},
-							{screencap.ToolEllipse, "椭圆", "Oval"},
-							{screencap.ToolMarker, "荧光", "Mark"},
-							{screencap.ToolNumber, "序号", "123"},
-						}
-						for _, t := range tools {
-							tk := t.k
-							uikit.ChipButton(i18n.T(t.zh, t.en), "", tool == tk, func() { h.toolSig.Set(tk) })
-						}
-						for _, sw := range []color.NRGBA{
-							{R: 239, G: 68, B: 68, A: 255},
-							{R: 245, G: 158, B: 11, A: 255},
-							{R: 34, G: 197, B: 94, A: 255},
-							{R: 56, G: 189, B: 248, A: 255},
-						} {
-							sc := sw
-							ui.Box().Style(
-								s.Width(16), s.Height(16), s.Radius(0),
-								s.Background(s.RGB(sc.R, sc.G, sc.B)),
-								s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-							).OnClick(func() { h.colorSig.Set(sc) })
-						}
-						ui.Box().Style(s.Grow(1))
-						uikit.ChipButton(i18n.T("撤销", "Undo"), "", false, func() {
-							if h.layer != nil && h.layer.Undo() {
-								canvasEl.Repaint()
-								h.revSig.Set(h.revSig.Peek() + 1)
-							}
-						})
-						uikit.ChipButton(i18n.T("清空", "Clear"), "", false, func() {
-							if h.layer != nil {
-								h.layer.Clear()
-							}
-							canvasEl.Repaint()
-							h.revSig.Set(h.revSig.Peek() + 1)
-						})
-						uikit.ChipButton(i18n.T("穿透", "Ghost"), "", ct, func() {
-							next := !ct
-							h.clickThroughSig.Set(next)
-							h.mu.Lock()
-							w := h.win
-							h.mu.Unlock()
-							h.applyClickThrough(w, next)
-						})
-						uikit.ChipButton("×", "", false, func() { go h.Close() })
-					})
-				})
-
-				// Stable transparent live drawing canvas rendered with zero-allocation pure vector ui.Painter
+				// 1. Full-bleed transparent vector drawing canvas (underneath the floating top toolbar)
 				canvasEl = ui.Box().
 					Label("Live Recording Annotation Surface").
+					OnPointerMove(func(x, y float32) {
+						defer safeRecover("recOverlayHost.OnPointerMove")
+						h.hasHover = true
+						h.hoverX = x
+						h.hoverY = y
+						t := h.toolSig.Peek()
+						if t == screencap.ToolPencil || t == screencap.ToolEraser || (t == screencap.ToolMarker && h.markerShapeSig.Peek() == screencap.BrushFreehand) {
+							repaintNow()
+						}
+					}).
+					OnScroll(func(se ui.ScrollEvent) bool {
+						defer safeRecover("recOverlayHost.OnScroll")
+						if se.DY == 0 {
+							return false
+						}
+						step := 1
+						if se.DY > 0 {
+							step = -1
+						}
+						if h.adjustActiveSize(step) {
+							repaintNow()
+							return true
+						}
+						return false
+					}).
 					OnPointer(func(ev ui.PointerEvent) {
 						defer safeRecover("recOverlayHost.OnPointer")
 						if h.layer == nil || h.lastRect.W <= 0 || h.lastRect.H <= 0 {
 							return
 						}
 						tool := h.toolSig.Peek()
-						col := h.colorSig.Peek()
 						nx := float64(ev.X) / float64(h.lastRect.W)
 						ny := float64(ev.Y) / float64(h.lastRect.H)
 						pt := screencap.PointF{X: nx, Y: ny}
+						h.hasHover = true
+						h.hoverX = ev.X
+						h.hoverY = ev.Y
+
+						constrainPoint := func(start, cur screencap.PointF, shift bool) screencap.PointF {
+							if !shift {
+								return cur
+							}
+							switch tool {
+							case screencap.ToolLine, screencap.ToolArrow:
+								sx, sy := float32(start.X)*h.lastRect.W, float32(start.Y)*h.lastRect.H
+								cx, cy := float32(cur.X)*h.lastRect.W, float32(cur.Y)*h.lastRect.H
+								snx, sny := snapAngle45(sx, sy, cx, cy)
+								return screencap.PointF{X: float64(snx) / float64(h.lastRect.W), Y: float64(sny) / float64(h.lastRect.H)}
+							case screencap.ToolRect, screencap.ToolRoundRect, screencap.ToolEllipse:
+								dxPx := (cur.X - start.X) * float64(h.lastRect.W)
+								dyPx := (cur.Y - start.Y) * float64(h.lastRect.H)
+								side := math.Max(math.Abs(dxPx), math.Abs(dyPx))
+								sx := side
+								if dxPx < 0 {
+									sx = -side
+								}
+								sy := side
+								if dyPx < 0 {
+									sy = -side
+								}
+								return screencap.PointF{
+									X: start.X + sx/float64(h.lastRect.W),
+									Y: start.Y + sy/float64(h.lastRect.H),
+								}
+							}
+							return cur
+						}
+
 						switch ev.Kind {
 						case ui.PointerPress:
 							if ev.Button != 0 {
 								return
 							}
+							if tool == screencap.ToolEraser {
+								h.dragging = true
+								radNorm := max(0.014, (h.strokeWidthSig.Peek()*1.8)/float64(max(320, h.lastRect.W)))
+								if h.layer.EraseAtNormalized(nx, ny, radNorm) {
+									repaintNow()
+								}
+								return
+							}
 							if tool == screencap.ToolNumber {
-								h.layer.AddNormalized(screencap.Annotation{
-									Tool:        screencap.ToolNumber,
-									X:           nx,
-									Y:           ny,
-									Color:       screencap.FromNRGBA(col),
-									StrokeWidth: 22,
-									FontScale:   2,
-								})
-								canvasEl.Repaint()
+								h.layer.AddNormalized(h.buildStyledAnnotation(screencap.ToolNumber, pt, pt, nil))
+								repaintNow()
 								return
 							}
 							h.dragging = true
 							h.dragStart = pt
 							h.dragCurr = pt
 							h.dragPoints = []screencap.PointF{pt}
-							canvasEl.Repaint()
+							repaintNow()
 						case ui.PointerMove:
 							if !h.dragging {
 								return
 							}
-							h.dragCurr = pt
-							if tool == screencap.ToolPencil {
-								h.dragPoints = append(h.dragPoints, pt)
+							if tool == screencap.ToolEraser {
+								radNorm := max(0.014, (h.strokeWidthSig.Peek()*1.8)/float64(max(320, h.lastRect.W)))
+								if h.layer.EraseAtNormalized(nx, ny, radNorm) {
+									repaintNow()
+								}
+								return
 							}
-							canvasEl.Repaint()
+							h.dragCurr = constrainPoint(h.dragStart, pt, ev.Mods&ui.Shift != 0)
+							if tool == screencap.ToolPencil || (tool == screencap.ToolMarker && h.markerShapeSig.Peek() == screencap.BrushFreehand) {
+								h.dragPoints = append(h.dragPoints, h.dragCurr)
+							}
+							repaintNow()
 						case ui.PointerCancel:
 							h.dragging = false
 							h.dragPoints = nil
-							canvasEl.Repaint()
+							repaintNow()
 						case ui.PointerRelease:
 							if !h.dragging {
 								return
 							}
 							h.dragging = false
-							ann := screencap.Annotation{
-								Tool:           tool,
-								X:              h.dragStart.X,
-								Y:              h.dragStart.Y,
-								W:              h.dragCurr.X - h.dragStart.X,
-								H:              h.dragCurr.Y - h.dragStart.Y,
-								Color:          screencap.FromNRGBA(col),
-								StrokeWidth:    3.5,
-								ArrowStyle:     screencap.ArrowClassic,
-								ArrowDirection: screencap.ArrowForward,
-								BrushShape:     screencap.BrushRect,
+							if tool == screencap.ToolEraser {
+								h.dragPoints = nil
+								repaintNow()
+								return
 							}
-							if tool == screencap.ToolArrow {
-								ann.Points = []screencap.PointF{h.dragStart, h.dragCurr}
-							} else if tool == screencap.ToolPencil {
-								ann.Points = append([]screencap.PointF(nil), h.dragPoints...)
-							}
+							ann := h.buildStyledAnnotation(tool, h.dragStart, h.dragCurr, h.dragPoints)
 							h.dragPoints = nil
 							h.layer.AddNormalized(ann)
-							canvasEl.Repaint()
+							repaintNow()
 						}
 					}).
 					Draw(func(p *ui.Painter, r ui.Rect) {
 						defer safeRecover("recOverlayHost.Draw")
 						h.lastRect = r
+						if !h.fullscreenSig.Peek() {
+							p.Border(r, s.Palette.Accent, 2, 0)
+						}
 						var items []screencap.Annotation
 						vis := true
 						if h.layer != nil {
 							items, vis, _ = h.layer.Snapshot()
 						}
-						uikit.DrawNormalizedAnnotations(
-							p, r, items, vis,
-							h.dragging, h.toolSig.Peek(), h.colorSig.Peek(),
-							h.dragStart, h.dragCurr, h.dragPoints,
-						)
+						var preview *screencap.Annotation
+						tool := h.toolSig.Peek()
+						if h.dragging && tool != screencap.ToolEraser && tool != screencap.ToolNumber {
+							pa := h.buildStyledAnnotation(tool, h.dragStart, h.dragCurr, h.dragPoints)
+							preview = &pa
+						}
+						uikit.DrawNormalizedAnnotationsWithPreview(p, r, items, vis, preview)
+
+						// Crisp live brush/eraser cursor ring so the user immediately sees the exact stroke size.
+						if h.hasHover && (tool == screencap.ToolPencil || tool == screencap.ToolEraser || (tool == screencap.ToolMarker && h.markerShapeSig.Peek() == screencap.BrushFreehand)) {
+							rad := float32(h.strokeWidthSig.Peek() * 0.5)
+							if tool == screencap.ToolMarker {
+								rad = max(float32(5), float32(h.strokeWidthSig.Peek()*1.2))
+							} else if tool == screencap.ToolEraser {
+								rad = max(float32(8), float32(h.strokeWidthSig.Peek()*1.6))
+							}
+							if rad < 2.5 {
+								rad = 2.5
+							}
+							var outer ui.Path
+							outer.Circle(r.X+h.hoverX, r.Y+h.hoverY, rad)
+							p.StrokePath(&outer, 1.8, s.RGBA(255, 255, 255, 0.9))
+							var inner ui.Path
+							inner.Circle(r.X+h.hoverX, r.Y+h.hoverY, max(1.5, rad-1.0))
+							c := h.colorSig.Peek()
+							if tool == screencap.ToolEraser {
+								p.StrokePath(&inner, 1.2, s.RGBA(24, 28, 40, 0.9))
+							} else {
+								p.StrokePath(&inner, 1.2, s.RGBA(c.R, c.G, c.B, 0.95))
+							}
+						}
 					}).
-					Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Transparent), s.Radius(0))
+					Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Transparent), s.Cursor(s.CursorCrosshair), s.Radius(0))
 
 				h.mu.Lock()
 				h.canvasEl = canvasEl
 				h.canvasReady = true
 				h.mu.Unlock()
+
+				// 2. Compact 2-Row Floating Industrial Annotation Toolbar (centered at top edge in fullscreen, draggable in windowed mode)
+				ui.Dynamic(func() {
+					defer safeRecover("recOverlayHost.toolbar")
+					_ = i18n.LangSignal.Get()
+					_ = h.revSig.Get()
+					tool := h.toolSig.Get()
+					activeCol := h.colorSig.Get()
+					opPct := h.opacityPctSig.Get()
+					_ = h.strokeWidthSig.Get()
+					_ = h.numberDiamSig.Get()
+					_ = h.mosaicSizeSig.Get()
+					filled := h.filledSig.Get()
+					pat := h.patternSig.Get()
+					aStyle := h.arrowStyleSig.Get()
+					aDir := h.arrowDirSig.Get()
+					mShape := h.markerShapeSig.Get()
+					numStyle := h.numberStyleSig.Get()
+					isFull := h.fullscreenSig.Get()
+					ct := h.clickThroughSig.Get()
+
+					topPad := float32(6)
+					if isFull {
+						topPad = 62 // sit neatly below the top floating recording HUD bar in fullscreen mode!
+					}
+
+					ui.Row().Style(
+						s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(topPad),
+						s.Direction(s.Horizontal), s.Justify(s.Center),
+					).Children(func() {
+						ui.Column().Style(
+							s.Gap(3), s.Align(s.Center), s.Radius(0),
+						).Children(func() {
+							// Row 1: 10 Primary Annotation Tools + Undo/Redo/Clear + Ghost/Fullscreen/Close
+							row1 := ui.Row().Style(
+								s.Direction(s.Horizontal), s.Padding(2, 4), s.Gap(2), s.Align(s.Center),
+								s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(0),
+							)
+							if !isFull {
+								row1 = row1.DragWindow()
+							}
+							row1.Children(func() {
+								tools := []struct {
+									k    screencap.ToolKind
+									icon *ui.SVG
+									a11y string
+									zh   string
+									en   string
+								}{
+									{screencap.ToolPencil, snipIconPencil, "画笔", "画笔（滚轮调粗细）", "Pencil (Scroll size)"},
+									{screencap.ToolLine, snipIconLine, "直线", "直线（Shift 45°）", "Line (Shift 45°)"},
+									{screencap.ToolArrow, snipIconArrow, "箭头", "箭头（7种样式 / 双向 / 反向）", "Arrow (7 styles / Bi / Rev)"},
+									{screencap.ToolRect, snipIconRect, "矩形", "矩形（Shift 正方形）", "Rectangle (Shift square)"},
+									{screencap.ToolRoundRect, snipIconRoundRect, "圆矩", "圆角矩形", "Rounded Rect"},
+									{screencap.ToolEllipse, snipIconEllipse, "椭圆", "椭圆 / 正圆 (Shift)", "Ellipse / Circle (Shift)"},
+									{screencap.ToolMarker, snipIconMarker, "荧光", "荧光笔（自由涂抹 / 矩形 / 椭圆）", "Highlighter (Freehand / Rect / Oval)"},
+									{screencap.ToolMosaic, snipIconMosaic, "马赛克", "实时马赛克遮罩", "Live Mosaic Mask"},
+									{screencap.ToolNumber, snipIconNumber, "序号", "序号标注（6种样式）", "Step Number (6 styles)"},
+									{screencap.ToolEraser, snipIconEraser, "橡皮", "对象橡皮擦（滑动擦除标注）", "Eraser (Drag over strokes)"},
+								}
+								for _, t := range tools {
+									tk := t.k
+									snipIconBtn(t.icon, t.a11y, i18n.T(t.zh, t.en), tool == tk, false, func() {
+										h.toolSig.Set(tk)
+										repaintNow()
+									})
+								}
+
+								snipDivider()
+
+								snipIconBtn(snipIconUndo, "撤销", i18n.T("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"), false, false, func() {
+									if h.layer != nil && h.layer.Undo() {
+										repaintNow()
+										h.revSig.Set(h.revSig.Peek() + 1)
+									}
+								})
+								snipIconBtn(snipIconRedo, "重做", i18n.T("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"), false, false, func() {
+									if h.layer != nil && h.layer.Redo() {
+										repaintNow()
+										h.revSig.Set(h.revSig.Peek() + 1)
+									}
+								})
+								snipIconBtn(snipIconTrash, "清空", i18n.T("清空全部标注", "Clear All"), false, false, func() {
+									if h.layer != nil {
+										h.layer.Clear()
+									}
+									repaintNow()
+									h.revSig.Set(h.revSig.Peek() + 1)
+								})
+
+								snipDivider()
+
+								uikit.ChipButton(i18n.T("穿透", "Ghost"), i18n.T("开启后仅工具栏可点击，画布区域穿透到下方应用", "Pass canvas clicks through to desktop apps"), ct, func() {
+									next := !ct
+									h.clickThroughSig.Set(next)
+									h.mu.Lock()
+									w := h.win
+									h.mu.Unlock()
+									h.applyClickThrough(w, next)
+								})
+
+								fsIcon := snipIconFullscreen
+								fsTip := i18n.T("切换全屏标注 (F11)", "Enter Fullscreen Annotation (F11)")
+								if isFull {
+									fsIcon = snipIconExitFullscreen
+									fsTip = i18n.T("退出全屏为浮动窗口 (F11)", "Exit Fullscreen to Floating Window (F11)")
+								}
+								snipIconBtn(fsIcon, "全屏", fsTip, isFull, false, func() {
+									go h.ToggleFullscreen()
+								})
+								snipIconBtn(snipIconClose, "关闭", i18n.T("关闭标注层 (Esc)", "Close Live Overlay (Esc)"), false, false, func() {
+									go h.Close()
+								})
+							})
+
+							// Row 2: Contextual Size Stepper + Quick Presets + Tool-Specific Style Controls + 10-Color Palette & Opacity
+							ui.Row().Style(
+								s.Direction(s.Horizontal), s.Padding(2, 6), s.Gap(3), s.Align(s.Center),
+								s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+							).Children(func() {
+								// 4 Quick Size Dots (2 / 4 / 8 / 14px)
+								presets := []float64{2, 4, 8, 14}
+								for i, px := range presets {
+									pVal := px
+									dotSVG := snipDotIcons[min(i, len(snipDotIcons)-1)]
+									isCur := math.Abs(h.strokeWidthSig.Peek()-pVal) < 0.6 && tool != screencap.ToolNumber && tool != screencap.ToolMosaic
+									snipSubIconBtn(dotSVG, fmt.Sprintf("粗细%.0f", pVal), fmt.Sprintf("%s %.0fpx", i18n.T("快捷尺寸", "Size"), pVal), isCur, func() {
+										h.applySizePreset(pVal)
+										repaintNow()
+									})
+								}
+
+								// Stepless - [size] + Stepper (also supports scroll wheel!)
+								ui.Row().
+									OnScroll(func(se ui.ScrollEvent) bool {
+										if se.DY == 0 {
+											return false
+										}
+										delta := 1
+										if se.DY > 0 {
+											delta = -1
+										}
+										if h.adjustActiveSize(delta) {
+											repaintNow()
+											return true
+										}
+										return false
+									}).
+									Style(
+										s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(1),
+										s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong), s.Radius(0),
+									).
+									Children(func() {
+										ui.Box().
+											Label("减小").
+											Tooltip(i18n.T("减小尺寸（画布滚轮或 [ 键）", "Decrease size (scroll or [)")).
+											OnClick(func() {
+												if h.adjustActiveSize(-1) {
+													repaintNow()
+												}
+											}).
+											Style(s.Width(18), s.Height(22), s.Justify(s.Center), s.Align(s.Center), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer), s.Radius(0)).
+											Children(func() { ui.Text("−").Style(s.FontSize(12), s.FontWeight(s.Bold)) })
+										ui.Box().
+											Tooltip(i18n.T("画布任意位置滚轮可无极调节大小", "Scroll anywhere on canvas to adjust size")).
+											Style(s.Padding(0, 5), s.Height(22), s.Justify(s.Center), s.Align(s.Center), s.Radius(0)).
+											Children(func() {
+												ui.Text(h.activeSizeLabel()).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+											})
+										ui.Box().
+											Label("增大").
+											Tooltip(i18n.T("增大尺寸（画布滚轮或 ] 键）", "Increase size (scroll or ])")).
+											OnClick(func() {
+												if h.adjustActiveSize(1) {
+													repaintNow()
+												}
+											}).
+											Style(s.Width(18), s.Height(22), s.Justify(s.Center), s.Align(s.Center), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer), s.Radius(0)).
+											Children(func() { ui.Text("+").Style(s.FontSize(12), s.FontWeight(s.Bold)) })
+									})
+
+								// Tool-specific style controls
+								switch tool {
+								case screencap.ToolRect, screencap.ToolRoundRect, screencap.ToolEllipse:
+									snipDivider()
+									snipSubIconBtn(snipIconHatch, "填充", i18n.T("切换空心 / 半透明填充", "Toggle Hollow / Translucent Fill"), filled, func() {
+										h.filledSig.Set(!filled)
+									})
+								case screencap.ToolArrow:
+									snipDivider()
+									snipSubIconBtn(snipIconArrow, "箭头样式", fmt.Sprintf("%s: %s", i18n.T("切换箭头样式", "Arrow Style"), aStyle), aStyle != screencap.ArrowClassic, func() {
+										order := []screencap.ArrowStyle{
+											screencap.ArrowClassic, screencap.ArrowOpen, screencap.ArrowDiamond,
+											screencap.ArrowBlock, screencap.ArrowStealth, screencap.ArrowCircle, screencap.ArrowHollow,
+										}
+										for i, st := range order {
+											if st == aStyle {
+												h.arrowStyleSig.Set(order[(i+1)%len(order)])
+												break
+											}
+										}
+									})
+									dirIcon := snipIconArrowFwd
+									if aDir == screencap.ArrowBidirectional {
+										dirIcon = snipIconArrowBi
+									} else if aDir == screencap.ArrowReverse {
+										dirIcon = snipIconArrowRev
+									}
+									snipSubIconBtn(dirIcon, "箭头方向", i18n.T("切换正向 / 双向 / 反向", "Toggle Forward / Bi / Reverse"), aDir != screencap.ArrowForward, func() {
+										switch aDir {
+										case screencap.ArrowForward:
+											h.arrowDirSig.Set(screencap.ArrowBidirectional)
+										case screencap.ArrowBidirectional:
+											h.arrowDirSig.Set(screencap.ArrowReverse)
+										default:
+											h.arrowDirSig.Set(screencap.ArrowForward)
+										}
+									})
+								case screencap.ToolMarker:
+									snipDivider()
+									snipSubIconBtn(snipIconFreehand, "自由荧光", i18n.T("自由涂抹荧光笔", "Freehand Highlighter"), mShape == screencap.BrushFreehand, func() {
+										h.markerShapeSig.Set(screencap.BrushFreehand)
+									})
+									snipSubIconBtn(snipIconRect, "矩形高亮", i18n.T("矩形高亮区域", "Rectangle Highlight"), mShape == screencap.BrushRect, func() {
+										h.markerShapeSig.Set(screencap.BrushRect)
+									})
+									snipSubIconBtn(snipIconEllipse, "椭圆高亮", i18n.T("椭圆高亮区域", "Ellipse Highlight"), mShape == screencap.BrushEllipse, func() {
+										h.markerShapeSig.Set(screencap.BrushEllipse)
+									})
+								case screencap.ToolNumber:
+									snipDivider()
+									numOpts := []struct {
+										st   screencap.NumberStyle
+										icon *ui.SVG
+										zh   string
+										en   string
+									}{
+										{screencap.NumberFilledCircle, snipIconNumFilledCircle, "实心圆数字", "Filled Circle"},
+										{screencap.NumberHollowCircle, snipIconNumHollowCircle, "空心圆数字", "Hollow Circle"},
+										{screencap.NumberFilledSquare, snipIconNumFilledSquare, "实心方数字", "Filled Square"},
+										{screencap.NumberHollowSquare, snipIconNumHollowSquare, "空心方数字", "Hollow Square"},
+										{screencap.NumberPin, snipIconNumPin, "水滴图钉", "Pin Marker"},
+										{screencap.NumberPlain, snipIconNumPlain, "纯数字描边", "Plain Outlined"},
+									}
+									for _, opt := range numOpts {
+										sv := opt.st
+										snipSubIconBtn(opt.icon, opt.zh, i18n.T(opt.zh, opt.en), numStyle == sv, func() {
+											h.numberStyleSig.Set(sv)
+										})
+									}
+									uikit.ChipButton("#1", i18n.T("重置序号从 1 开始", "Reset counter to 1"), false, func() {
+										if h.layer != nil {
+											h.layer.ResetNumberCounter()
+										}
+									})
+								}
+
+								// Stroke pattern (Solid / Dashed / Dotted) for stroke-capable tools
+								switch tool {
+								case screencap.ToolPencil, screencap.ToolLine, screencap.ToolArrow, screencap.ToolRect, screencap.ToolRoundRect, screencap.ToolEllipse:
+									patIcon := snipIconSolid
+									if pat == screencap.PatternDashed {
+										patIcon = snipIconDashed
+									} else if pat == screencap.PatternDotted {
+										patIcon = snipIconDotted
+									}
+									snipSubIconBtn(patIcon, "线型", i18n.T("切换实线 / 虚线 / 点线", "Cycle Solid / Dashed / Dotted"), pat != screencap.PatternSolid, func() {
+										switch pat {
+										case screencap.PatternSolid:
+											h.patternSig.Set(screencap.PatternDashed)
+										case screencap.PatternDashed:
+											h.patternSig.Set(screencap.PatternDotted)
+										default:
+											h.patternSig.Set(screencap.PatternSolid)
+										}
+									})
+								}
+
+								snipDivider()
+
+								// 10-Color Rich Swatch Palette + Opacity control (scroll on palette to adjust opacity!)
+								ui.Row().
+									OnScroll(func(se ui.ScrollEvent) bool {
+										if se.DY == 0 {
+											return false
+										}
+										if se.DY < 0 {
+											h.adjustOpacity(10)
+										} else {
+											h.adjustOpacity(-10)
+										}
+										return true
+									}).
+									Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(3)).
+									Children(func() {
+										for _, sw := range recOverlayPalette {
+											sc := sw
+											selected := sc.R == activeCol.R && sc.G == activeCol.G && sc.B == activeCol.B
+											bw := float32(1)
+											bc := s.Palette.BorderStrong
+											if selected {
+												bw = 2
+												bc = s.Palette.Accent
+											}
+											ui.Box().
+												Tooltip(i18n.T("点击选色（滚轮可调不透明度）", "Click to pick color (scroll for opacity)")).
+												OnClick(func() {
+													h.colorSig.Set(sc)
+													repaintNow()
+												}).
+												Style(
+													s.Width(16), s.Height(16), s.Radius(0),
+													s.Background(s.RGB(sc.R, sc.G, sc.B)),
+													s.BorderWidth(bw), s.BorderColor(bc),
+													s.Cursor(s.CursorPointer),
+												)
+										}
+										uikit.ChipButton(fmt.Sprintf("%d%%", opPct), i18n.T("点击循环不透明度 (100/75/50/30%)", "Cycle opacity (100/75/50/30%)"), opPct < 100, func() {
+											switch {
+											case opPct > 85:
+												h.opacityPctSig.Set(75)
+											case opPct > 60:
+												h.opacityPctSig.Set(50)
+											case opPct > 35:
+												h.opacityPctSig.Set(30)
+											default:
+												h.opacityPctSig.Set(100)
+											}
+										})
+									})
+							})
+						})
+					})
+				})
 			})
 	}
 }
@@ -330,14 +911,28 @@ func (h *recOverlayHost) toggleMain() {
 		return
 	}
 	h.clickThroughSig.Set(false)
+	full := h.fullscreenSig.Peek()
+	wW, wH := 960, 580
+	var pos *desktop.Point
+	disp := desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint())
+	if disp.Bounds.Width <= 0 || disp.Bounds.Height <= 0 {
+		disp = desktop.Screen.PrimaryDisplay()
+	}
+	if full && disp.Bounds.Width > 0 && disp.Bounds.Height > 0 {
+		wW = disp.Bounds.Width
+		wH = disp.Bounds.Height
+		pos = &desktop.Point{X: disp.Bounds.X, Y: disp.Bounds.Y}
+	}
 	// On Wayland, keep SkipTaskbar=false so the live annotation window uses an XDG toplevel instead of
 	// creating a second conflicting wlr-layer-shell surface alongside the floating recording HUD bar.
 	skipTaskbar := !desktop.IsWaylandSession()
 	win := desktop.NewWindow(desktop.WindowOptions{
-		Title:         "Live Recording Annotations",
-		Width:         960,
-		Height:        580,
+		Title:         recOverlayWindowTitle,
+		Position:      pos,
+		Width:         wW,
+		Height:        wH,
 		Frameless:     true,
+		FullScreen:    full,
 		Transparent:   true,
 		DisableShadow: true,
 		AlwaysOnTop:   true,
@@ -363,6 +958,9 @@ func (h *recOverlayHost) toggleMain() {
 	h.mu.Lock()
 	h.win = win
 	h.mu.Unlock()
+	if full {
+		win.SetFullScreen(true)
+	}
 	win.Show()
 }
 

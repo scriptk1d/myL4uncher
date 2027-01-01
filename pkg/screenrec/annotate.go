@@ -135,6 +135,96 @@ func (l *LiveAnnotationLayer) Clear() {
 	}
 }
 
+// ResetNumberCounter resets the next ToolNumber sequence counter back to 1.
+func (l *LiveAnnotationLayer) ResetNumberCounter() {
+	l.mu.Lock()
+	l.nextNumber = 1
+	cb := l.notifyLocked()
+	l.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// EraseAtNormalized removes the topmost annotation intersecting (nx, ny) within radiusNorm (undoable).
+func (l *LiveAnnotationLayer) EraseAtNormalized(nx, ny, radiusNorm float64) bool {
+	if radiusNorm < 0.008 {
+		radiusNorm = 0.015
+	}
+	l.mu.Lock()
+	hitIdx := -1
+	for i := len(l.items) - 1; i >= 0; i-- {
+		if normalizedAnnotationHit(l.items[i], nx, ny, radiusNorm) {
+			hitIdx = i
+			break
+		}
+	}
+	if hitIdx < 0 {
+		l.mu.Unlock()
+		return false
+	}
+	l.pushUndoLocked()
+	l.items = append(l.items[:hitIdx], l.items[hitIdx+1:]...)
+	cb := l.notifyLocked()
+	l.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return true
+}
+
+func normalizedAnnotationHit(a screencap.Annotation, nx, ny, tol float64) bool {
+	if len(a.Points) >= 2 {
+		for i := 0; i < len(a.Points)-1; i++ {
+			if distPointToSegmentNorm(nx, ny, a.Points[i].X, a.Points[i].Y, a.Points[i+1].X, a.Points[i+1].Y) <= tol {
+				return true
+			}
+		}
+		return false
+	}
+	if len(a.Points) == 1 {
+		dx, dy := nx-a.Points[0].X, ny-a.Points[0].Y
+		return dx*dx+dy*dy <= tol*tol
+	}
+	if a.Tool == screencap.ToolNumber {
+		dx, dy := nx-a.X, ny-a.Y
+		r := max(tol*1.6, 0.025)
+		return dx*dx+dy*dy <= r*r
+	}
+	x0, x1 := min(a.X, a.X+a.W), max(a.X, a.X+a.W)
+	y0, y1 := min(a.Y, a.Y+a.H), max(a.Y, a.Y+a.H)
+	return nx >= x0-tol && nx <= x1+tol && ny >= y0-tol && ny <= y1+tol
+}
+
+func distPointToSegmentNorm(px, py, x0, y0, x1, y1 float64) float64 {
+	dx, dy := x1-x0, y1-y0
+	l2 := dx*dx + dy*dy
+	if l2 <= 1e-12 {
+		ex, ey := px-x0, py-y0
+		return sqrtNorm(ex*ex + ey*ey)
+	}
+	t := ((px-x0)*dx + (py-y0)*dy) / l2
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	cx, cy := x0+t*dx, y0+t*dy
+	ex, ey := px-cx, py-cy
+	return sqrtNorm(ex*ex + ey*ey)
+}
+
+func sqrtNorm(v float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	z := v
+	for i := 0; i < 8; i++ {
+		z = 0.5 * (z + v/z)
+	}
+	return z
+}
+
 // SetVisible toggles whether annotations are composited onto recorded frames and overlays.
 func (l *LiveAnnotationLayer) SetVisible(v bool) {
 	l.mu.Lock()

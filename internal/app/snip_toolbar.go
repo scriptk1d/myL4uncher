@@ -659,6 +659,7 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 		}
 		ss.requestRepaint()
 		ss.bumpToolbar()
+		ss.refocusCanvas()
 	}
 
 	isShapeGroup := ss.activeTool == screencap.ToolRect || ss.activeTool == screencap.ToolRoundRect || ss.activeTool == screencap.ToolEllipse
@@ -905,6 +906,35 @@ func (ss *snipOverlaySession) renderFloatingOverlays() {
 						ss.applyStyleToSelectedAnnotation()
 						ss.bumpToolbar()
 					})
+				case paramTool == screencap.ToolNumber:
+					numStyles := []struct {
+						st   screencap.NumberStyle
+						icon *ui.SVG
+						a11y string
+						zh   string
+						en   string
+					}{
+						{screencap.NumberFilledCircle, snipIconNumFilledCircle, "实心圆序号", "实心圆数字", "Filled Circle"},
+						{screencap.NumberHollowCircle, snipIconNumHollowCircle, "空心圆序号", "空心圆数字", "Hollow Circle"},
+						{screencap.NumberFilledSquare, snipIconNumFilledSquare, "实心方序号", "实心方框数字", "Filled Square"},
+						{screencap.NumberHollowSquare, snipIconNumHollowSquare, "空心方序号", "空心方框数字", "Hollow Square"},
+						{screencap.NumberPin, snipIconNumPin, "图钉序号", "水滴/图钉标号", "Pin Marker"},
+						{screencap.NumberPlain, snipIconNumPlain, "纯数字序号", "纯数字（带描边）", "Plain Outlined"},
+					}
+					curNumStyle := ss.numberStyle
+					if curNumStyle == "" {
+						curNumStyle = screencap.NumberFilledCircle
+					}
+					for _, ns := range numStyles {
+						styleVal := ns.st
+						snipSubIconBtn(ns.icon, ns.a11y, i18n.T(ns.zh, ns.en), curNumStyle == styleVal, func() {
+							ss.numberStyle = styleVal
+							ss.applyStyleToSelectedAnnotation()
+							ss.requestRepaint()
+							ss.bumpToolbar()
+							ss.refocusCanvas()
+						})
+					}
 				}
 
 				// Stroke Pattern icon (Solid / Dashed / Dotted)

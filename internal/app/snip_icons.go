@@ -56,5 +56,17 @@ var (
 	snipIconShare   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M11.8 2a2.2 2.2 0 1 1-1.7 3.6L6.3 7.5a2.3 2.3 0 0 1 0 1l3.8 1.9a2.2 2.2 0 1 1-.6 1.3l-3.8-1.9a2.2 2.2 0 1 1 0-3.6l3.8-1.9A2.2 2.2 0 0 1 11.8 2z"/></svg>`))
 	snipIconExtApp  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2.5 2.5H8V4H4v8h8V8h1.5v5.5h-11v-11zM9.2 2.5h4.3v4.3H12V5.1L8.1 9 7 7.9 10.9 4H9.2V2.5z"/></svg>`))
 	snipIconSaveAs  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 2h8.6L13 4.4V8h-1.4V5l-1.5-1.5H9v2.8H4.6V3.5H3.4v9H8V14H2V2zm9.4 7.5h1.4v2.2H15v1.4h-2.2v2.2h-1.4v-2.2H9.2v-1.4h2.2V9.5z"/></svg>`))
-	snipIconSelect  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.2 1.8 12.6 8l-4 .7 2.2 4.6-1.4.7-2.2-4.6-3 2.8-.9-10.4z"/></svg>`))
+	snipIconSelect         = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.2 1.8 12.6 8l-4 .7 2.2 4.6-1.4.7-2.2-4.6-3 2.8-.9-10.4z"/></svg>`))
+
+	// Step-number badge style icons (Filled Circle, Hollow Circle, Filled Square, Hollow Square, Pin, Plain)
+	snipIconNumFilledCircle = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13zm.7 3.3H7.4L5.8 6l.7 1.1 1-.6v4.7h1.4V4.8z"/></svg>`))
+	snipIconNumHollowCircle = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13zm0 1.5a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm-.6 2h1.4v6H7.4V6.6l-1 .6-.6-1.1 1.6-1.1z"/></svg>`))
+	snipIconNumFilledSquare = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M2 2h12v12H2V2zm6.7 2.8H7.4L5.8 6l.7 1.1 1-.6v4.7h1.4V4.8z"/></svg>`))
+	snipIconNumHollowSquare = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 2h12v12H2V2zm1.5 1.5v9h9v-9h-9zm3.9 1.5h1.4v6H7.4V6.6l-1 .6-.6-1.1 1.6-1.1z"/></svg>`))
+	snipIconNumPin          = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8 1.2a5.2 5.2 0 0 1 5.2 5.2c0 3.3-5.2 8.4-5.2 8.4S2.8 9.7 2.8 6.4A5.2 5.2 0 0 1 8 1.2zm.7 2.6H7.4L6 4.8l.6 1 .8-.5v3.8h1.3V3.8z"/></svg>`))
+	snipIconNumPlain        = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M7.2 2.4h2.1v11.2H7.2V5.3l-2 1.3-.9-1.5 2.9-2.7z"/></svg>`))
+
+	// Fullscreen / windowed toggle icons for the live recording annotation overlay
+	snipIconFullscreen     = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 2h4.5v1.5H3.5v3H2V2zm7.5 0H14v4.5h-1.5v-3h-3V2zM2 9.5h1.5v3h3V14H2V9.5zm10.5 0H14V14H9.5v-1.5h3v-3z"/></svg>`))
+	snipIconExitFullscreen = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M5 2h1.5v4.5H2V5h3V2zm4.5 0H11v3h3v1.5H9.5V2zM2 9.5h4.5V14H5v-3H2V9.5zm7.5 0H14V11h-3v3H9.5V9.5z"/></svg>`))
 )

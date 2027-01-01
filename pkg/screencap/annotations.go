@@ -69,6 +69,18 @@ const (
 	BrushFreehand BrushShape = "freehand"
 )
 
+// NumberStyle selects the frame and visual treatment for ToolNumber step badges.
+type NumberStyle string
+
+const (
+	NumberFilledCircle NumberStyle = "filled_circle" // solid circle + white digit (default)
+	NumberHollowCircle NumberStyle = "hollow_circle" // outlined ring + colored digit
+	NumberFilledSquare NumberStyle = "filled_square" // solid square badge + white digit
+	NumberHollowSquare NumberStyle = "hollow_square" // outlined square + colored digit
+	NumberPin          NumberStyle = "pin"           // teardrop/pin marker + white digit
+	NumberPlain        NumberStyle = "plain"         // bold outlined digit without border frame
+)
+
 // PointF is a floating-point coordinate in image space.
 type PointF struct {
 	X float64 `json:"x"`
@@ -120,6 +132,7 @@ type Annotation struct {
 	TextBold       bool           `json:"text_bold,omitempty"`
 	TextItalic     bool           `json:"text_italic,omitempty"`
 	StepNumber     int            `json:"step_number"`
+	NumberStyle    NumberStyle    `json:"number_style,omitempty"`
 	MosaicSize     int            `json:"mosaic_size"`
 	BlurRadius     int            `json:"blur_radius"`
 	MagnifyZoom    float64        `json:"magnify_zoom"`

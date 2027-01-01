@@ -647,13 +647,114 @@ func stepBadgeRadius(a Annotation) float64 {
 	return math.Max(8.5, float64(scale)*5.5)
 }
 
+func drawRing(img *image.NRGBA, cx, cy, outerR, innerR float64, c color.NRGBA) {
+	if innerR < 0 {
+		innerR = 0
+	}
+	x0 := int(math.Floor(cx - outerR - 1))
+	x1 := int(math.Ceil(cx + outerR + 1))
+	y0 := int(math.Floor(cy - outerR - 1))
+	y1 := int(math.Ceil(cy + outerR + 1))
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			d := math.Hypot(float64(x)-cx, float64(y)-cy)
+			if d > outerR+0.5 || d < innerR-0.5 {
+				continue
+			}
+			covOuter := clamp01(outerR + 0.5 - d)
+			covInner := clamp01(d - (innerR - 0.5))
+			cov := math.Min(covOuter, covInner)
+			if cov <= 0 {
+				continue
+			}
+			ac := c
+			ac.A = uint8(math.Round(float64(c.A) * cov))
+			blendPixel(img, x, y, ac)
+		}
+	}
+}
+
+func fillSquareBadge(img *image.NRGBA, cx, cy, half float64, c color.NRGBA) {
+	x0 := int(math.Floor(cx - half))
+	x1 := int(math.Ceil(cx + half))
+	y0 := int(math.Floor(cy - half))
+	y1 := int(math.Ceil(cy + half))
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			blendPixel(img, x, y, c)
+		}
+	}
+}
+
+func strokeSquareBadge(img *image.NRGBA, cx, cy, half, thick float64, c color.NRGBA) {
+	x0 := int(math.Floor(cx - half))
+	x1 := int(math.Ceil(cx + half))
+	y0 := int(math.Floor(cy - half))
+	y1 := int(math.Ceil(cy + half))
+	t := int(math.Max(1, math.Round(thick)))
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			if x-x0 < t || x1-x < t || y-y0 < t || y1-y < t {
+				blendPixel(img, x, y, c)
+			}
+		}
+	}
+}
+
 func drawStepBadge(dst *image.NRGBA, a Annotation, c color.NRGBA) {
 	r := stepBadgeRadius(a)
-	borderW := math.Max(1.2, math.Min(2.2, r*0.12))
-	drawDisc(dst, a.X, a.Y, r+borderW, color.NRGBA{R: 255, G: 255, B: 255, A: 245})
-	drawDisc(dst, a.X, a.Y, r, c)
+	borderW := math.Max(1.4, math.Min(2.4, r*0.14))
+	ringW := math.Max(2.0, math.Min(4.0, r*0.20))
 	label := fmt.Sprintf("%d", max(1, a.StepNumber))
-	if drawCenteredBadgeGlyph(dst, a.X, a.Y, r, label, color.NRGBA{R: 255, G: 255, B: 255, A: 255}) {
+	white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	whiteHalo := color.NRGBA{R: 255, G: 255, B: 255, A: 235}
+
+	textCX, textCY := a.X, a.Y
+	textFG := white
+	textOutline := color.NRGBA{}
+	textOutlinePx := 0
+	textBold := true
+
+	switch a.NumberStyle {
+	case NumberHollowCircle:
+		// Crisp hollow ring with subtle contrast halo + bold colored digit inside
+		drawRing(dst, a.X, a.Y, r+1.0, r-ringW-0.8, color.NRGBA{R: 255, G: 255, B: 255, A: 190})
+		drawRing(dst, a.X, a.Y, r, r-ringW, c)
+		textFG = c
+		textOutline = color.NRGBA{R: 255, G: 255, B: 255, A: 210}
+		textOutlinePx = 1
+	case NumberFilledSquare:
+		fillSquareBadge(dst, a.X, a.Y, r+borderW, whiteHalo)
+		fillSquareBadge(dst, a.X, a.Y, r, c)
+	case NumberHollowSquare:
+		strokeSquareBadge(dst, a.X, a.Y, r+1.0, ringW+1.6, color.NRGBA{R: 255, G: 255, B: 255, A: 190})
+		strokeSquareBadge(dst, a.X, a.Y, r, ringW, c)
+		textFG = c
+		textOutline = color.NRGBA{R: 255, G: 255, B: 255, A: 210}
+		textOutlinePx = 1
+	case NumberPin:
+		// Teardrop map-pin badge: circle head slightly raised + tapered downward pointer to (a.X, a.Y + r*1.35)
+		headCY := a.Y - r*0.25
+		tipY := a.Y + r*1.25
+		fillTriangle(dst, PointF{X: a.X - r*0.72, Y: headCY + r*0.42}, PointF{X: a.X + r*0.72, Y: headCY + r*0.42}, PointF{X: a.X, Y: tipY + borderW}, whiteHalo)
+		drawDisc(dst, a.X, headCY, r+borderW, whiteHalo)
+		fillTriangle(dst, PointF{X: a.X - r*0.66, Y: headCY + r*0.36}, PointF{X: a.X + r*0.66, Y: headCY + r*0.36}, PointF{X: a.X, Y: tipY}, c)
+		drawDisc(dst, a.X, headCY, r, c)
+		textCY = headCY
+	case NumberPlain:
+		textFG = c
+		textOutline = whiteHalo
+		textOutlinePx = max(2, int(math.Round(r*0.14)))
+	default: // NumberFilledCircle
+		drawDisc(dst, a.X, a.Y, r+borderW, whiteHalo)
+		drawDisc(dst, a.X, a.Y, r, c)
+	}
+
+	glyphR := r
+	if a.NumberStyle == NumberPlain {
+		glyphR = r * 1.28
+	}
+	if drawCenteredBadgeGlyphOutlined(dst, textCX, textCY, glyphR, label, textFG, textOutline, textOutlinePx, textBold) {
 		return
 	}
 	scale := max(1, int(math.Round(r/9.5)))
@@ -662,9 +763,9 @@ func drawStepBadge(dst *image.NRGBA, a Annotation, c color.NRGBA) {
 	}
 	tw := len(label)*6*scale - scale
 	th := 7 * scale
-	tx := int(math.Round(a.X)) - tw/2
-	ty := int(math.Round(a.Y)) - th/2
-	drawBitmapText(dst, tx, ty, label, scale, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, color.NRGBA{}, 0)
+	tx := int(math.Round(textCX)) - tw/2
+	ty := int(math.Round(textCY)) - th/2
+	drawBitmapText(dst, tx, ty, label, scale, textFG, textOutline, textOutlinePx)
 }
 
 func drawTextAnnotation(dst *image.NRGBA, a Annotation, c color.NRGBA) {

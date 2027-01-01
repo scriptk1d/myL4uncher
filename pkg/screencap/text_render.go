@@ -528,6 +528,10 @@ func (fc *faceChain) drawLine(dst *image.NRGBA, startX, baselineY int, line stri
 
 // drawCenteredBadgeGlyph draws a crisp anti-aliased OpenType number centered inside a step badge disc.
 func drawCenteredBadgeGlyph(dst *image.NRGBA, cx, cy, r float64, label string, fg color.NRGBA) bool {
+	return drawCenteredBadgeGlyphOutlined(dst, cx, cy, r, label, fg, color.NRGBA{}, 0, false)
+}
+
+func drawCenteredBadgeGlyphOutlined(dst *image.NRGBA, cx, cy, r float64, label string, fg, outline color.NRGBA, outlinePx int, bold bool) bool {
 	ot := loadSystemOpenTypeFont()
 	if ot == nil {
 		return false
@@ -554,8 +558,24 @@ func drawCenteredBadgeGlyph(dst *image.NRGBA, cx, cy, r float64, label string, f
 	}
 	x := int(math.Round(cx - float64(w)*0.5))
 	baselineY := int(math.Round(cy + float64(h)*0.5 - float64(bounds.Max.Y.Ceil())))
+	if outlinePx > 0 && outline.A > 0 {
+		od := &font.Drawer{Dst: dst, Src: image.NewUniform(outline), Face: face}
+		for dy := -outlinePx; dy <= outlinePx; dy++ {
+			for dx := -outlinePx; dx <= outlinePx; dx++ {
+				if dx*dx+dy*dy > outlinePx*outlinePx {
+					continue
+				}
+				od.Dot = fixed.P(x+dx, baselineY+dy)
+				od.DrawString(label)
+			}
+		}
+	}
 	d.Dot = fixed.P(x, baselineY)
 	d.DrawString(label)
+	if bold {
+		d.Dot = fixed.P(x+1, baselineY)
+		d.DrawString(label)
+	}
 	return true
 }
 
