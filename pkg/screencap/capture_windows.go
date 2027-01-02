@@ -218,11 +218,6 @@ func captureWin32Rect(r image.Rectangle, includeCursor bool) (*image.NRGBA, erro
 	}
 
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for i := 0; i < len(buf); i += 4 {
-		img.Pix[i+0] = buf[i+2] // R
-		img.Pix[i+1] = buf[i+1] // G
-		img.Pix[i+2] = buf[i+0] // B
-		img.Pix[i+3] = 255      // A
-	}
+	bgraToOpaqueNRGBARow(img.Pix, buf)
 	return img, nil
 }

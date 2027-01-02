@@ -87,10 +87,10 @@ func HitTestWindow(windows []DetectedWindow, x, y int, displayW, displayH int) (
 // --- Pure-Go Parsers for Linux Wayland / X11 Compositors (Unit-Testable on All OSes) ---
 
 var (
-	reKWinGeom      = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+([0-9]+(?:\.\d+)?)\s*x\s*([0-9]+(?:\.\d+)?)`)
-	reKWinGeom4     = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*([0-9]+(?:\.\d+)?)\s*,\s*([0-9]+(?:\.\d+)?)`)
-	reKWinPair      = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*[,xX]\s*(-?\d+(?:\.\d+)?)`)
-	reXWinLine      = regexp.MustCompile(`^\s*(0x[0-9a-fA-F]+)\s+(?:"([^"]*)"|\(has no name\)).*?:\s+\([^\)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)`)
+	reKWinGeom  = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+([0-9]+(?:\.\d+)?)\s*x\s*([0-9]+(?:\.\d+)?)`)
+	reKWinGeom4 = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*([0-9]+(?:\.\d+)?)\s*,\s*([0-9]+(?:\.\d+)?)`)
+	reKWinPair  = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*[,xX]\s*(-?\d+(?:\.\d+)?)`)
+	reXWinLine  = regexp.MustCompile(`^\s*(0x[0-9a-fA-F]+)\s+(?:"([^"]*)"|\(has no name\)).*?:\s+\([^\)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)`)
 )
 
 // ParseKWinSupportInfo parses visible normal windows from `org.kde.KWin.supportInformation` output

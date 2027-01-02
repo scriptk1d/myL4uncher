@@ -22,16 +22,16 @@ import (
 )
 
 type floatingPin struct {
-	id         string
-	winTitle   string
-	win        *desktop.Window
-	revSig     *ui.Signal[uint64]
-	hoverSig   *ui.Signal[bool]
-	bmpMu      sync.Mutex
-	bmp        *ui.Bitmap
-	lastPosX   int
-	lastPosY   int
-	lastW      int
+	id          string
+	winTitle    string
+	win         *desktop.Window
+	revSig      *ui.Signal[uint64]
+	hoverSig    *ui.Signal[bool]
+	bmpMu       sync.Mutex
+	bmp         *ui.Bitmap
+	lastPosX    int
+	lastPosY    int
+	lastW       int
 	lastH       int
 	hasLastPos  bool
 	bmpKey      string

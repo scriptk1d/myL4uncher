@@ -46,14 +46,14 @@ import (
 // Application coordinates stores, built-in providers, global shortcuts, system tray,
 // non-blocking clipboard observation, and native UI surfaces.
 type Application struct {
-	dataDir    string
-	cfgStore   *store.ConfigStore
-	frecency   *search.FrecencyTracker
-	clipStore  *store.ClipboardStore
-	noteStore  *store.NotesStore
-	registry   *core.Registry
-	appsProv   *apps.Provider
-	shotProv   *screenshot.Provider
+	dataDir         string
+	cfgStore        *store.ConfigStore
+	frecency        *search.FrecencyTracker
+	clipStore       *store.ClipboardStore
+	noteStore       *store.NotesStore
+	registry        *core.Registry
+	appsProv        *apps.Provider
+	shotProv        *screenshot.Provider
 	pinHost         *pinWindowHost
 	snipHost        *snipOverlayHost
 	screenRecClient *SupervisedScreenRecClient

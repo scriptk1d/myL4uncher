@@ -1254,6 +1254,9 @@ func buildFFmpegArgs(ffmpegBin string, opts RecordOptions, outPath string) ([]st
 	}
 
 	caps := probeFFmpegEncoders(ffmpegBin)
+	if hwArgs := ffmpegHWGlobalArgs(opts.Format, caps); len(hwArgs) > 0 {
+		args = append(hwArgs, args...)
+	}
 	args = appendFFmpegCodecArgs(args, opts.Format, opts.Quality, caps)
 	if audioAdded {
 		if opts.Format == FormatWebM {

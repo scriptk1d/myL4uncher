@@ -94,3 +94,66 @@ func TestLiveAnnotationLayer_RealTimeGIFCompositing(t *testing.T) {
 		t.Fatalf("expected Clear to empty layer")
 	}
 }
+
+func TestLiveAnnotationLayer_RealPixelMosaicBlurAndText(t *testing.T) {
+	// Bright yellow/red checkerboard frame so real mosaic averages to warm orange (never black!).
+	frame := image.NewNRGBA(image.Rect(0, 0, 200, 160))
+	for y := 0; y < 160; y++ {
+		for x := 0; x < 200; x++ {
+			if (x/2+y/2)%2 == 0 {
+				frame.SetNRGBA(x, y, color.NRGBA{R: 255, G: 220, B: 40, A: 255})
+			} else {
+				frame.SetNRGBA(x, y, color.NRGBA{R: 245, G: 120, B: 30, A: 255})
+			}
+		}
+	}
+
+	layer := NewLiveAnnotationLayer()
+	// Legacy box mosaic with BrushFreehand but empty Points must normalize to BrushRect and render real pixel mosaic.
+	layer.AddNormalized(screencap.Annotation{
+		Tool:       screencap.ToolMosaic,
+		X:          0.1,
+		Y:          0.1,
+		W:          0.35,
+		H:          0.4,
+		BrushShape: screencap.BrushFreehand,
+		MosaicSize: 12,
+	})
+	// Freehand mosaic brush stroke.
+	layer.AddNormalized(screencap.Annotation{
+		Tool:        screencap.ToolMosaic,
+		BrushShape:  screencap.BrushFreehand,
+		StrokeWidth: 20,
+		MosaicSize:  10,
+		Points:      []screencap.PointF{{X: 0.6, Y: 0.2}, {X: 0.85, Y: 0.2}},
+	})
+	// Text annotation that must also be erasable via EraseAtNormalized.
+	layer.AddNormalized(screencap.Annotation{
+		Tool:       screencap.ToolText,
+		X:          0.55,
+		Y:          0.65,
+		Text:       "DEMO",
+		FontSizePx: 20,
+		Color:      screencap.RGBAJSON{R: 20, G: 20, B: 20, A: 255},
+	})
+
+	comp := layer.CompositeOnto(frame)
+	// Inside box mosaic (x=50, y=45): averaged warm color, NOT black!
+	p1 := comp.NRGBAAt(50, 45)
+	if p1.R < 230 || p1.G < 140 || p1.G > 200 {
+		t.Fatalf("expected averaged warm real mosaic pixel (not black), got %+v", p1)
+	}
+	// Inside freehand mosaic stroke (x=145, y=32): averaged warm color, NOT black!
+	p2 := comp.NRGBAAt(145, 32)
+	if p2.R < 230 || p2.G < 140 || p2.G > 200 {
+		t.Fatalf("expected averaged warm freehand mosaic pixel, got %+v", p2)
+	}
+
+	// Verify EraseAtNormalized hits and removes the ToolText annotation.
+	if !layer.EraseAtNormalized(0.58, 0.67, 0.03) {
+		t.Fatal("expected EraseAtNormalized to hit ToolText annotation")
+	}
+	if layer.Count() != 2 {
+		t.Fatalf("expected 2 remaining annotations after erasing text, got %d", layer.Count())
+	}
+}

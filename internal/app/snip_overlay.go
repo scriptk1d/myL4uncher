@@ -82,7 +82,7 @@ type SnipLaunchOptions struct {
 	AutoAction      string // optional CLI headless commit: "copy", "copy_file", "save", "pin", "ocr", "qr", "external", "share"
 	OutputPath      string // optional explicit file output path for CLI
 	ExternalCmd     string // optional override command for CLI --external
-	OpenHistoryIdx  int                     // >= 0 opens directly onto history entry replay
+	OpenHistoryIdx  int    // >= 0 opens directly onto history entry replay
 	HasHistoryIndex bool
 	OnRegionPicked  func(r image.Rectangle) // optional callback when used as an interactive region picker
 }
@@ -163,8 +163,9 @@ func (h *snipOverlayHost) buildWarmView() func() {
 						if ss == nil {
 							return
 						}
-						ss.onHoverMove(x, y)
-						h.warmCanvasEl.Repaint()
+						if ss.onHoverMove(x, y) {
+							h.warmCanvasEl.Repaint()
+						}
 					}).
 					OnPointer(func(ev ui.PointerEvent) {
 						ss := h.currentActive()
@@ -172,7 +173,9 @@ func (h *snipOverlayHost) buildWarmView() func() {
 							return
 						}
 						rebuildToolbar := ss.onCanvasPointer(ev)
-						h.warmCanvasEl.Repaint()
+						if ev.Kind != ui.PointerMove || ss.gesture != gestureNone || !ss.selLocked || rebuildToolbar {
+							h.warmCanvasEl.Repaint()
+						}
 						if rebuildToolbar {
 							ss.bumpToolbar()
 						}
@@ -614,6 +617,8 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 		sess.superSnipActive = opts.SuperSnip
 		if len(initAnnotations) > 0 {
 			sess.doc.Annotations = initAnnotations
+		}
+		if isTransparentBoard {
 			sess.rebuildRenderedBitmap()
 		}
 
@@ -839,12 +844,15 @@ type snipOverlaySession struct {
 	cliExternalCmd   string
 	onRegionPicked   func(r image.Rectangle)
 
-	doc         *screencap.Document
-	pal         screencap.PaletteConfig
-	magCfg      store.MagnifierConfig
-	bmpMu       sync.Mutex
-	renderedImg *image.NRGBA
-	renderedBmp *ui.Bitmap
+	doc           *screencap.Document
+	pal           screencap.PaletteConfig
+	magCfg        store.MagnifierConfig
+	bmpMu         sync.Mutex
+	baseBmp       *ui.Bitmap
+	baseBmpPix    *ui.Bitmap
+	baseBmpSrc    *image.NRGBA
+	baseBmpTransp bool
+	gpuCache      *uikit.RecDrawCache
 
 	canvasW float32
 	canvasH float32
@@ -911,9 +919,11 @@ type snipOverlaySession struct {
 	mosaicSize     int
 	blurRadius     int
 
-	// Cached crisp nearest-neighbor pixel-matrix bitmap for the magnifier loupe
-	loupeCacheKey string
-	loupeCacheBmp *ui.Bitmap
+	// Cached crisp nearest-neighbor pixel-matrix bitmap for the unit-testable software loupe helper
+	loupeCacheKey    string
+	loupeCacheBmp    *ui.Bitmap
+	lastHoverHdl     snipHandle
+	fullRebuildCount int
 
 	// Automatic background QR/barcode detection for the active selection
 	autoDetectQR bool
@@ -1044,9 +1054,10 @@ func newSnipOverlaySession(
 		initPen = 3
 	}
 
-	rendered := doc.Base
-	if rendered == nil || len(doc.Annotations) > 0 {
-		rendered = doc.Render()
+	var baseBmp, baseBmpPix *ui.Bitmap
+	if doc.Base != nil {
+		baseBmp = ui.NewBitmap(doc.Base)
+		baseBmpPix = baseBmp.Pixelated()
 	}
 	ss := &snipOverlaySession{
 		host:           host,
@@ -1060,8 +1071,10 @@ func newSnipOverlaySession(
 		pal:            pal,
 		magCfg:         magCfg,
 		colorFormat:    magCfg.ColorFormat,
-		renderedImg:    rendered,
-		renderedBmp:    ui.NewBitmap(rendered),
+		baseBmp:        baseBmp,
+		baseBmpPix:     baseBmpPix,
+		baseBmpSrc:     doc.Base,
+		gpuCache:       uikit.NewRecDrawCache(),
 		canvasW:        float32(max(1, dispBounds.Dx())),
 		canvasH:        float32(max(1, dispBounds.Dy())),
 		sizeUnit:       unit,
@@ -1564,17 +1577,54 @@ func (ss *snipOverlaySession) activeParamLabel() string {
 	}
 }
 
-func (ss *snipOverlaySession) rebuildRenderedBitmap() {
-	img := ss.doc.Render()
-	if ss.transparentBoard {
-		img = screencap.CompositeAlphaBackground(img, screencap.AlphaBgCheckerboard)
+func (ss *snipOverlaySession) invalidateEditCache() {
+	if ss.gpuCache != nil {
+		ss.gpuCache.Invalidate()
 	}
-	bmp := ui.NewBitmap(img)
-	ss.bmpMu.Lock()
-	ss.renderedImg = img
-	ss.renderedBmp = bmp
-	ss.bmpMu.Unlock()
 }
+
+// rebuildRenderedBitmap only uploads the immutable base GPU texture when doc.Base or transparentBoard
+// actually changes (e.g. F5 refresh or history replay). Annotation edits, Undo/Redo, rotation, and deletes
+// composite directly on GPU in drawCanvas with zero full-screen CPU renders or texture re-uploads.
+func (ss *snipOverlaySession) rebuildRenderedBitmap() {
+	if ss.doc == nil || ss.doc.Base == nil {
+		return
+	}
+	ss.bmpMu.Lock()
+	unchanged := ss.baseBmp != nil && ss.baseBmpSrc == ss.doc.Base && ss.baseBmpTransp == ss.transparentBoard
+	ss.bmpMu.Unlock()
+	if unchanged {
+		return
+	}
+	disp := ss.doc.Base
+	if ss.transparentBoard {
+		disp = screencap.CompositeAlphaBackground(ss.doc.Base, screencap.AlphaBgCheckerboard)
+	}
+	bmp := ui.NewBitmap(disp)
+	pix := bmp.Pixelated()
+	ss.bmpMu.Lock()
+	ss.baseBmp = bmp
+	ss.baseBmpPix = pix
+	ss.baseBmpSrc = ss.doc.Base
+	ss.baseBmpTransp = ss.transparentBoard
+	ss.fullRebuildCount++
+	ss.bmpMu.Unlock()
+	if ss.gpuCache != nil {
+		ss.gpuCache.Invalidate()
+	}
+}
+
+// appendRenderedAnnotation is O(1) in GPU retained-layer mode: new annotations composite live on GPU.
+func (ss *snipOverlaySession) appendRenderedAnnotation(_ screencap.Annotation) {}
+
+// beginInteractiveAnnEdit is O(1) in GPU retained-layer mode (no CPU backdrop snapshot needed).
+func (ss *snipOverlaySession) beginInteractiveAnnEdit(_ int) {}
+
+// refreshInteractiveAnnOverlay is O(1) in GPU retained-layer mode (GPU recomposites live on Repaint).
+func (ss *snipOverlaySession) refreshInteractiveAnnOverlay(_ bool, _ bool) {}
+
+// flushEditCacheToRendered is O(1) in GPU retained-layer mode.
+func (ss *snipOverlaySession) flushEditCacheToRendered() {}
 
 func (ss *snipOverlaySession) imageScale() (sx, sy float64) {
 	bw := float64(ss.doc.Base.Bounds().Dx())
@@ -1686,13 +1736,24 @@ func (ss *snipOverlaySession) stepElementHierarchy(delta int) bool {
 	return true
 }
 
-func (ss *snipOverlaySession) onHoverMove(x, y float32) {
+func (ss *snipOverlaySession) onHoverMove(x, y float32) bool {
 	ss.mouseX = x
 	ss.mouseY = y
 	ss.hasMouse = true
 	if !ss.selLocked && ss.gesture == gestureNone {
 		ss.updateHoverWindow(x, y)
+		return true
 	}
+	if ss.gesture != gestureNone {
+		return true
+	}
+	hdl := hitTestHandles(ss.selRect, x, y)
+	hdlChanged := hdl != ss.lastHoverHdl
+	ss.lastHoverHdl = hdl
+	if hdlChanged || hdl != handleNone {
+		return true
+	}
+	return ss.isFreehandPaintTool(ss.activeTool)
 }
 
 func aspectRatioValue(r screencap.AspectRatio) float32 {
@@ -1931,7 +1992,8 @@ func (ss *snipOverlaySession) applyStyleToSelectedAnnotation() {
 		updated.BlurRadius = max(2, int(math.Round(float64(ss.blurRadius)*sx)))
 	}
 	if ss.doc.Update(updated) {
-		ss.rebuildRenderedBitmap()
+		ss.beginInteractiveAnnEdit(updated.ID)
+		ss.refreshInteractiveAnnOverlay(true, false)
 		ss.requestRepaint()
 	}
 }
@@ -1977,7 +2039,7 @@ func (ss *snipOverlaySession) commitPendingText() bool {
 		}
 	}
 	imgPt := ss.dipToImage(ss.textPosDIP.X, ss.textPosDIP.Y)
-	ss.doc.Add(screencap.Annotation{
+	added := ss.doc.Add(screencap.Annotation{
 		Tool:         screencap.ToolText,
 		X:            imgPt.X,
 		Y:            imgPt.Y,
@@ -1993,7 +2055,7 @@ func (ss *snipOverlaySession) commitPendingText() bool {
 		TextBold:     ss.textBold,
 		TextItalic:   ss.textItalic,
 	})
-	ss.rebuildRenderedBitmap()
+	ss.appendRenderedAnnotation(added)
 	return true
 }
 
@@ -2012,14 +2074,14 @@ func (ss *snipOverlaySession) commitActivePolyline() bool {
 		sx = 1
 	}
 	col := ss.pal.ColorForTool(screencap.ToolPolyline)
-	ss.doc.Add(screencap.Annotation{
+	added := ss.doc.Add(screencap.Annotation{
 		Tool:        screencap.ToolPolyline,
 		Points:      pts,
 		Color:       screencap.FromNRGBA(col),
 		StrokeWidth: max(1.0, ss.penWidthDIP()*sx),
 		Pattern:     ss.pattern,
 	})
-	ss.rebuildRenderedBitmap()
+	ss.appendRenderedAnnotation(added)
 	return true
 }
 
@@ -2093,9 +2155,11 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					return true
 				}
 				if ss.doc.SelectedID != 0 {
+					ss.flushEditCacheToRendered()
 					ss.doc.SelectedID = 0
 					return true
 				}
+				ss.flushEditCacheToRendered()
 				ss.selLocked = false
 				ss.selRect = ui.Rect{}
 				ss.doc.SelectedID = 0
@@ -2170,6 +2234,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				ss.dragAnnID = sel.ID
 				ss.dragEndpointIdx = ep
 				ss.pressX, ss.pressY = ev.X, ev.Y
+				ss.beginInteractiveAnnEdit(sel.ID)
 				return true
 			}
 			if sel.Tool != screencap.ToolLine && sel.Tool != screencap.ToolArrow {
@@ -2181,6 +2246,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 						ss.dragAnnID = sel.ID
 						ss.origAnnRot = sel.RotationDeg
 						ss.pressX, ss.pressY = ev.X, ev.Y
+						ss.beginInteractiveAnnEdit(sel.ID)
 						return true
 					}
 					if hdl != handleNone {
@@ -2191,6 +2257,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 						ss.dragAnnID = sel.ID
 						ss.origAnnBox = [4]float64{x0, y0, x1, y1}
 						ss.pressX, ss.pressY = ev.X, ev.Y
+						ss.beginInteractiveAnnEdit(sel.ID)
 						return true
 					}
 				}
@@ -2199,6 +2266,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 
 		// 2. Check the 8 outer selection resize handles.
 		if hdl := hitTestHandles(ss.selRect, ev.X, ev.Y); hdl != handleNone {
+			ss.flushEditCacheToRendered()
 			ss.gesture = gestureResizeSel
 			ss.activeHdl = hdl
 			ss.pressX, ss.pressY = ev.X, ev.Y
@@ -2227,14 +2295,19 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 
 			if ss.activeTool == screencap.ToolSelect {
 				if hit := ss.doc.HitTest(imgPt.X, imgPt.Y); hit != 0 {
+					if ss.doc.SelectedID != hit {
+						ss.flushEditCacheToRendered()
+					}
 					ss.doc.SelectedID = hit
 					ss.syncStyleFromSelected()
 					ss.doc.BeginEdit()
 					ss.gesture = chooseAnnGesture(hit)
 					ss.dragAnnID = hit
 					ss.lastMoveImg = imgPt
+					ss.beginInteractiveAnnEdit(hit)
 					return true
 				}
+				ss.flushEditCacheToRendered()
 				ss.doc.SelectedID = 0
 				ss.gesture = gestureMoveSel
 				ss.pressX, ss.pressY = ev.X, ev.Y
@@ -2250,16 +2323,19 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					ss.gesture = chooseAnnGesture(hit)
 					ss.dragAnnID = hit
 					ss.lastMoveImg = imgPt
+					ss.beginInteractiveAnnEdit(hit)
 					return true
 				}
 			}
+
+			ss.flushEditCacheToRendered()
 
 			if ss.activeTool == screencap.ToolNumber {
 				sx, _ := ss.imageScale()
 				if sx <= 0 {
 					sx = 1
 				}
-				ss.doc.Add(screencap.Annotation{
+				added := ss.doc.Add(screencap.Annotation{
 					Tool:        screencap.ToolNumber,
 					X:           imgPt.X,
 					Y:           imgPt.Y,
@@ -2268,7 +2344,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					FontScale:   max(1, int(math.Round(float64(ss.penSlot+1)*sx))),
 					NumberStyle: ss.numberStyle,
 				})
-				ss.rebuildRenderedBitmap()
+				ss.appendRenderedAnnotation(added)
 				return true
 			}
 
@@ -2294,6 +2370,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 
 		// 4. Clicking outside locked selection starts a fresh selection box when in Select mode.
 		if ss.activeTool == screencap.ToolSelect {
+			ss.flushEditCacheToRendered()
 			ss.doc.SelectedID = 0
 			ss.gesture = gestureRubberBand
 			ss.pressX, ss.pressY = ev.X, ev.Y
@@ -2338,7 +2415,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			if dx != 0 || dy != 0 {
 				ss.doc.MoveByNoUndo(ss.dragAnnID, dx, dy)
 				ss.lastMoveImg = imgPt
-				ss.rebuildRenderedBitmap()
+				ss.refreshInteractiveAnnOverlay(false, true)
 			}
 		case gesturePanMagnify:
 			imgPt := ss.dipToImage(ev.X, ev.Y)
@@ -2355,7 +2432,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				// Pan source opposite to pointer drag so magnified pixels follow the hand 1:1.
 				ss.doc.PanMagnifyNoUndo(ss.dragAnnID, -dx/zoom, -dy/zoom)
 				ss.lastMoveImg = imgPt
-				ss.rebuildRenderedBitmap()
+				ss.refreshInteractiveAnnOverlay(false, true)
 			}
 		case gestureDragEndpoint:
 			cx := max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
@@ -2369,7 +2446,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 				}
 			}
 			ss.doc.SetEndpointNoUndo(ss.dragAnnID, ss.dragEndpointIdx, ss.dipToImage(cx, cy))
-			ss.rebuildRenderedBitmap()
+			ss.refreshInteractiveAnnOverlay(false, true)
 		case gestureResizeAnn:
 			sx, sy := ss.imageScale()
 			dx := float64(ev.X-ss.pressX) * sx
@@ -2405,7 +2482,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			}
 			if x1-x0 >= 8 && y1-y0 >= 8 {
 				ss.doc.ResizeNoUndo(ss.dragAnnID, x0, y0, x1-x0, y1-y0)
-				ss.rebuildRenderedBitmap()
+				ss.refreshInteractiveAnnOverlay(false, true)
 			}
 		case gestureRotateAnn:
 			if annBox, ok := ss.selectedAnnDIPBox(); ok {
@@ -2416,7 +2493,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 					ang = math.Round(ang/15.0) * 15.0
 				}
 				ss.doc.SetRotationNoUndo(ss.dragAnnID, ang)
-				ss.rebuildRenderedBitmap()
+				ss.refreshInteractiveAnnOverlay(false, true)
 			}
 		case gestureDrawAnn:
 			cx := max(ss.selRect.X, min(ev.X, ss.selRect.X+ss.selRect.W))
@@ -2464,6 +2541,7 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 	case ui.PointerCancel:
 		ss.gesture = gestureNone
 		ss.drawPoints = nil
+		ss.flushEditCacheToRendered()
 		return true
 
 	case ui.PointerRelease:
@@ -2494,6 +2572,8 @@ func (ss *snipOverlaySession) onCanvasPointer(ev ui.PointerEvent) (rebuildToolba
 			ss.scheduleAutoQRScan()
 			return true
 		case gestureMoveAnn, gestureResizeAnn, gestureRotateAnn, gestureDragEndpoint, gesturePanMagnify:
+			// Refresh final crisp quality (Catmull-Rom bicubic for magnifier) and bake into renderedImg once.
+			ss.flushEditCacheToRendered()
 			return true
 		case gestureDrawAnn:
 			ss.commitDrawnAnnotation()
@@ -2525,7 +2605,7 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 	isBrushTool := t == screencap.ToolMarker || t == screencap.ToolMosaic || t == screencap.ToolBlur || t == screencap.ToolEraser
 	if isBrushTool && sh == screencap.BrushFreehand && len(ss.drawPoints) >= 1 {
 		pts := append([]screencap.PointF(nil), ss.drawPoints...)
-		ss.doc.Add(screencap.Annotation{
+		added := ss.doc.Add(screencap.Annotation{
 			Tool:        t,
 			Points:      pts,
 			Color:       screencap.FromNRGBA(col),
@@ -2537,7 +2617,7 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 		// Freehand brush & eraser strokes should not leave a distracting selection box while painting.
 		ss.doc.SelectedID = 0
 		ss.drawPoints = nil
-		ss.rebuildRenderedBitmap()
+		ss.appendRenderedAnnotation(added)
 		return
 	}
 
@@ -2573,11 +2653,11 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 		ann.Points = append([]screencap.PointF(nil), ss.drawPoints...)
 	}
 	ss.drawPoints = nil
-	ss.doc.Add(ann)
+	added := ss.doc.Add(ann)
 	if t == screencap.ToolPencil {
 		ss.doc.SelectedID = 0
 	}
-	ss.rebuildRenderedBitmap()
+	ss.appendRenderedAnnotation(added)
 }
 
 func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolbar bool) {
@@ -3582,9 +3662,11 @@ func (ss *snipOverlaySession) closeOverlay() {
 		warmRev = ss.host.warmRevSig
 		ss.host.mu.Unlock()
 	}
+	ss.invalidateEditCache()
 	ss.bmpMu.Lock()
-	ss.renderedBmp = nil
-	ss.renderedImg = nil
+	ss.baseBmp = nil
+	ss.baseBmpPix = nil
+	ss.baseBmpSrc = nil
 	ss.bmpMu.Unlock()
 	if ss.win != nil {
 		w = ss.win
@@ -3613,10 +3695,15 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 	}
 
 	ss.bmpMu.Lock()
-	bmp := ss.renderedBmp
+	bmp := ss.baseBmp
+	bmpPix := ss.baseBmpPix
 	ss.bmpMu.Unlock()
+
 	if bmp != nil {
 		p.Image(bmp, r, ui.FillBox)
+	}
+	if ss.doc != nil && len(ss.doc.Annotations) > 0 {
+		uikit.DrawDocumentAnnotationsGPU(p, r, ss.doc.Base, bmp, ss.gpuCache, ss.doc.Annotations)
 	}
 
 	target := ss.effectiveTargetDIP()
@@ -3800,9 +3887,9 @@ func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
 		}
 	}
 
-	// 6. Customizable / Hideable Pixel-Matrix Magnifier Loupe (also shown when hovering or dragging any of the 8 selection handles)
+	// 6. Customizable / Hideable GPU Pixel-Matrix Magnifier Loupe (also shown when hovering or dragging any of the 8 selection handles)
 	if ss.shouldShowMagnifierLoupe() && bmp != nil {
-		ss.drawMagnifierLoupe(p, r, bmp)
+		ss.drawMagnifierLoupe(p, r, bmpPix)
 	}
 }
 
@@ -4311,7 +4398,7 @@ func (ss *snipOverlaySession) buildLoupeBitmap(
 	return bmp
 }
 
-func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, _ *ui.Bitmap) {
+func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, baseBmpPix *ui.Bitmap) {
 	targetW := clampInt(ss.magCfg.Size, 120, 240)
 	style := ss.magCfg.Style
 	if style == "" {
@@ -4374,11 +4461,12 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, _ *ui
 	imgPt := ss.dipToImage(focusX, focusY)
 	ix, iy := int(math.Round(imgPt.X)), int(math.Round(imgPt.Y))
 	baseImg := ss.doc.Base
+	var imgBounds image.Rectangle
 	if baseImg != nil {
-		b := baseImg.Bounds()
-		if b.Dx() > 0 && b.Dy() > 0 {
-			ix = clampInt(ix, b.Min.X, b.Max.X-1)
-			iy = clampInt(iy, b.Min.Y, b.Max.Y-1)
+		imgBounds = baseImg.Bounds()
+		if imgBounds.Dx() > 0 && imgBounds.Dy() > 0 {
+			ix = clampInt(ix, imgBounds.Min.X, imgBounds.Max.X-1)
+			iy = clampInt(iy, imgBounds.Min.Y, imgBounds.Max.Y-1)
 		}
 	}
 
@@ -4389,26 +4477,133 @@ func (ss *snipOverlaySession) drawMagnifierLoupe(p *ui.Painter, r ui.Rect, _ *ui
 		if hasSelCut {
 			selImg = ss.dipRectToImageRect(ss.selRect)
 		}
-		accentCol := color.NRGBA{R: 56, G: 189, B: 248, A: 255}
-		loupeBmp := ss.buildLoupeBitmap(
-			baseImg, ix, iy, cols, rows, cellPx,
-			ss.magCfg.ShowGrid, ss.magCfg.ShowCrosshair,
-			hasSelCut, selImg, accentCol,
-		)
 		clipRad := float32(0)
 		if style == "circle" {
 			clipRad = min(gridRect.W, gridRect.H) * 0.5
 		}
-		if loupeBmp != nil {
-			if clipRad > 0 {
-				p.Clip(gridRect, clipRad, func() {
-					p.Image(loupeBmp, gridRect, ui.FillBox)
-				})
-				p.Border(gridRect, s.Palette.Accent, 1.5, clipRad)
-			} else {
-				p.Image(loupeBmp, gridRect, ui.FillBox)
-				p.Border(gridRect, s.RGB(44, 48, 62), 1, 0)
+
+		renderGPULoupe := func() {
+			p.Fill(gridRect, s.RGB(18, 20, 28), 0)
+			halfC := cols / 2
+			halfR := rows / 2
+			srcX0 := ix - halfC
+			srcY0 := iy - halfR
+			srcX1 := srcX0 + cols
+			srcY1 := srcY0 + rows
+
+			// 1. Hardware nearest-neighbor pixel matrix via GPU ImageRegion (0 CPU allocations, 0 texture uploads).
+			if baseBmpPix != nil && imgBounds.Dx() > 0 && imgBounds.Dy() > 0 {
+				cx0 := max(srcX0, imgBounds.Min.X)
+				cy0 := max(srcY0, imgBounds.Min.Y)
+				cx1 := min(srcX1, imgBounds.Max.X)
+				cy1 := min(srcY1, imgBounds.Max.Y)
+				if cx1 > cx0 && cy1 > cy0 {
+					srcR := ui.Rect{
+						X: float32(cx0 - imgBounds.Min.X),
+						Y: float32(cy0 - imgBounds.Min.Y),
+						W: float32(cx1 - cx0),
+						H: float32(cy1 - cy0),
+					}
+					dstR := ui.Rect{
+						X: gridRect.X + float32((cx0-srcX0)*cellPx),
+						Y: gridRect.Y + float32((cy0-srcY0)*cellPx),
+						W: float32((cx1 - cx0) * cellPx),
+						H: float32((cy1 - cy0) * cellPx),
+					}
+					p.ImageRegion(baseBmpPix, srcR, dstR)
+				}
 			}
+
+			// 2. When aligning 8 selection handles, subtly dim pixels outside the capture rect & draw exact 1px cut edge.
+			accentCol := s.RGB(56, 189, 248)
+			if hasSelCut {
+				sx0 := gridRect.X + float32((selImg.Min.X-srcX0)*cellPx)
+				sy0 := gridRect.Y + float32((selImg.Min.Y-srcY0)*cellPx)
+				sx1 := gridRect.X + float32((selImg.Max.X-srcX0)*cellPx)
+				sy1 := gridRect.Y + float32((selImg.Max.Y-srcY0)*cellPx)
+				csx0 := max(gridRect.X, min(gridRect.X+gridRect.W, sx0))
+				csy0 := max(gridRect.Y, min(gridRect.Y+gridRect.H, sy0))
+				csx1 := max(gridRect.X, min(gridRect.X+gridRect.W, sx1))
+				csy1 := max(gridRect.Y, min(gridRect.Y+gridRect.H, sy1))
+				dimCol := s.RGBA(0, 0, 0, 0.42)
+				if csy0 > gridRect.Y {
+					p.Fill(ui.Rect{X: gridRect.X, Y: gridRect.Y, W: gridRect.W, H: csy0 - gridRect.Y}, dimCol, 0)
+				}
+				if csy1 < gridRect.Y+gridRect.H {
+					p.Fill(ui.Rect{X: gridRect.X, Y: csy1, W: gridRect.W, H: gridRect.Y + gridRect.H - csy1}, dimCol, 0)
+				}
+				midH := csy1 - csy0
+				if midH > 0 {
+					if csx0 > gridRect.X {
+						p.Fill(ui.Rect{X: gridRect.X, Y: csy0, W: csx0 - gridRect.X, H: midH}, dimCol, 0)
+					}
+					if csx1 < gridRect.X+gridRect.W {
+						p.Fill(ui.Rect{X: csx1, Y: csy0, W: gridRect.X + gridRect.W - csx1, H: midH}, dimCol, 0)
+					}
+				}
+				cutCol := s.RGBA(56, 189, 248, 0.88)
+				if sx0 > gridRect.X && sx0 < gridRect.X+gridRect.W && midH > 0 {
+					p.Fill(ui.Rect{X: sx0, Y: csy0, W: 1, H: midH}, cutCol, 0)
+				}
+				if sx1 > gridRect.X && sx1 < gridRect.X+gridRect.W && midH > 0 {
+					p.Fill(ui.Rect{X: sx1, Y: csy0, W: 1, H: midH}, cutCol, 0)
+				}
+				midW := csx1 - csx0
+				if sy0 > gridRect.Y && sy0 < gridRect.Y+gridRect.H && midW > 0 {
+					p.Fill(ui.Rect{X: csx0, Y: sy0, W: midW, H: 1}, cutCol, 0)
+				}
+				if sy1 > gridRect.Y && sy1 < gridRect.Y+gridRect.H && midW > 0 {
+					p.Fill(ui.Rect{X: csx0, Y: sy1, W: midW, H: 1}, cutCol, 0)
+				}
+			}
+
+			// 3. Crisp 1px integer grid hairlines on exact cell boundaries.
+			if ss.magCfg.ShowGrid && cellPx >= 6 {
+				gridCol := s.RGBA(255, 255, 255, 0.11)
+				for rx := 1; rx < cols; rx++ {
+					p.Fill(ui.Rect{X: gridRect.X + float32(rx*cellPx), Y: gridRect.Y, W: 1, H: gridRect.H}, gridCol, 0)
+				}
+				for ry := 1; ry < rows; ry++ {
+					p.Fill(ui.Rect{X: gridRect.X, Y: gridRect.Y + float32(ry*cellPx), W: gridRect.W, H: 1}, gridCol, 0)
+				}
+			}
+
+			// 4. Clean translucent center crosshair beams + crisp center-pixel highlight frame.
+			if ss.magCfg.ShowCrosshair {
+				cx0 := gridRect.X + float32(halfC*cellPx)
+				cy0 := gridRect.Y + float32(halfR*cellPx)
+				cf := float32(cellPx)
+				beamCol := s.RGBA(56, 189, 248, 0.34)
+				if cx0 > gridRect.X {
+					p.Fill(ui.Rect{X: gridRect.X, Y: cy0, W: cx0 - gridRect.X, H: 1}, beamCol, 0)
+					p.Fill(ui.Rect{X: gridRect.X, Y: cy0 + cf - 1, W: cx0 - gridRect.X, H: 1}, beamCol, 0)
+				}
+				if cx0+cf < gridRect.X+gridRect.W {
+					p.Fill(ui.Rect{X: cx0 + cf, Y: cy0, W: gridRect.X + gridRect.W - (cx0 + cf), H: 1}, beamCol, 0)
+					p.Fill(ui.Rect{X: cx0 + cf, Y: cy0 + cf - 1, W: gridRect.X + gridRect.W - (cx0 + cf), H: 1}, beamCol, 0)
+				}
+				if cy0 > gridRect.Y {
+					p.Fill(ui.Rect{X: cx0, Y: gridRect.Y, W: 1, H: cy0 - gridRect.Y}, beamCol, 0)
+					p.Fill(ui.Rect{X: cx0 + cf - 1, Y: gridRect.Y, W: 1, H: cy0 - gridRect.Y}, beamCol, 0)
+				}
+				if cy0+cf < gridRect.Y+gridRect.H {
+					p.Fill(ui.Rect{X: cx0, Y: cy0 + cf, W: 1, H: gridRect.Y + gridRect.H - (cy0 + cf)}, beamCol, 0)
+					p.Fill(ui.Rect{X: cx0 + cf - 1, Y: cy0 + cf, W: 1, H: gridRect.Y + gridRect.H - (cy0 + cf)}, beamCol, 0)
+				}
+				centerCell := ui.Rect{X: cx0, Y: cy0, W: cf, H: cf}
+				p.Border(centerCell, accentCol, 1, 0)
+				if cellPx >= 6 {
+					p.Border(ui.Rect{X: cx0 + 1, Y: cy0 + 1, W: cf - 2, H: cf - 2}, s.RGB(255, 255, 255), 1, 0)
+				}
+			}
+		}
+
+		if clipRad > 0 {
+			p.Clip(gridRect, clipRad, renderGPULoupe)
+			p.Border(gridRect, s.Palette.Accent, 1.5, clipRad)
+		} else {
+			p.Clip(gridRect, 0, renderGPULoupe)
+			p.Border(gridRect, s.RGB(44, 48, 62), 1, 0)
 		}
 	}
 

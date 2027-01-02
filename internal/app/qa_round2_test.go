@@ -273,4 +273,3 @@ func TestRecOverlayHost_RichToolsSizingEraserAndReactivity(t *testing.T) {
 		t.Fatalf("upgraded live recording overlay has untracked signal reads: %v", unt)
 	}
 }
-

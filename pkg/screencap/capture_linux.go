@@ -327,20 +327,21 @@ func decodeQImageRaw(raw []byte, width, height, stride, format int) (*image.NRGB
 		for y := 0; y < height; y++ {
 			srcRow := raw[y*stride : y*stride+width*4]
 			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
-			for i := 0; i < width*4; i += 4 {
-				dstRow[i+0] = srcRow[i+2]
-				dstRow[i+1] = srcRow[i+1]
-				dstRow[i+2] = srcRow[i+0]
-				dstRow[i+3] = 255
-			}
+			bgraToOpaqueNRGBARow(dstRow, srcRow)
 		}
-	case 5, 6: // QImage::Format_ARGB32 / Format_ARGB32_Premultiplied (little-endian BGRA)
+	case 5: // QImage::Format_ARGB32 (little-endian BGRA)
+		for y := 0; y < height; y++ {
+			srcRow := raw[y*stride : y*stride+width*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
+			bgraToNRGBARow(dstRow, srcRow)
+		}
+	case 6: // QImage::Format_ARGB32_Premultiplied (little-endian BGRA)
 		for y := 0; y < height; y++ {
 			srcRow := raw[y*stride : y*stride+width*4]
 			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
 			for i := 0; i < width*4; i += 4 {
 				b, g, r, a := srcRow[i+0], srcRow[i+1], srcRow[i+2], srcRow[i+3]
-				if format == 6 && a > 0 && a < 255 {
+				if a > 0 && a < 255 {
 					r = uint8(min(255, int(r)*255/int(a)))
 					g = uint8(min(255, int(g)*255/int(a)))
 					b = uint8(min(255, int(b)*255/int(a)))
@@ -355,12 +356,7 @@ func decodeQImageRaw(raw []byte, width, height, stride, format int) (*image.NRGB
 		for y := 0; y < height; y++ {
 			srcRow := raw[y*stride : y*stride+width*4]
 			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*4]
-			for i := 0; i < width*4; i += 4 {
-				dstRow[i+0] = srcRow[i+0]
-				dstRow[i+1] = srcRow[i+1]
-				dstRow[i+2] = srcRow[i+2]
-				dstRow[i+3] = 255
-			}
+			rgbxToOpaqueNRGBARow(dstRow, srcRow)
 		}
 	case 17, 18: // QImage::Format_RGBA8888 / Format_RGBA8888_Premultiplied
 		for y := 0; y < height; y++ {

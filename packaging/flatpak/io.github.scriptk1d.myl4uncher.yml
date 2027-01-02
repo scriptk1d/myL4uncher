@@ -33,7 +33,7 @@ modules:
     build-commands:
       - |
         APP_VER="$(sed -n 's/^var AppVersion = "\(.*\)"/\1/p' internal/app/version.go | head -n1)"
-        go build -trimpath -tags mygo_noinspector \
+        go build -trimpath -tags mygo_noinspector,nofakecgo \
           -ldflags="-s -w -X github.com/scriptk1d/myL4uncher/internal/app.AppVersion=${APP_VER}" \
           -o myl4uncher ./cmd/myl4uncher
       - install -Dm755 myl4uncher /app/bin/myl4uncher

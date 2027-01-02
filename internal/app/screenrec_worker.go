@@ -39,18 +39,18 @@ func IsScreenRecWorkerArgs(args []string) bool {
 
 // workerRecordOptions is the JSON-serializable subset of pkgrec.RecordOptions sent over IPC.
 type workerRecordOptions struct {
-	Mode          screencap.CaptureMode `json:"mode"`
-	Region        image.Rectangle       `json:"region"`
-	DisplayBounds image.Rectangle       `json:"display_bounds"`
-	MultiDisplay  bool                  `json:"multi_display"`
-	ScaleFactor   float64               `json:"scale_factor"`
-	AspectRatio   screencap.AspectRatio `json:"aspect_ratio"`
-	Format        pkgrec.OutputFormat   `json:"format"`
-	FPS           int                   `json:"fps"`
-	Quality       pkgrec.QualityPreset  `json:"quality"`
-	DelaySec      int                   `json:"delay_sec"`
-	IncludeCursor bool                  `json:"include_cursor"`
-	RecordAudio   bool                  `json:"record_audio"`
+	Mode              screencap.CaptureMode `json:"mode"`
+	Region            image.Rectangle       `json:"region"`
+	DisplayBounds     image.Rectangle       `json:"display_bounds"`
+	MultiDisplay      bool                  `json:"multi_display"`
+	ScaleFactor       float64               `json:"scale_factor"`
+	AspectRatio       screencap.AspectRatio `json:"aspect_ratio"`
+	Format            pkgrec.OutputFormat   `json:"format"`
+	FPS               int                   `json:"fps"`
+	Quality           pkgrec.QualityPreset  `json:"quality"`
+	DelaySec          int                   `json:"delay_sec"`
+	IncludeCursor     bool                  `json:"include_cursor"`
+	RecordAudio       bool                  `json:"record_audio"`
 	OutputDir         string                `json:"output_dir"`
 	NameTemplate      string                `json:"name_template"`
 	BackendPreference string                `json:"backend_preference,omitempty"`
@@ -263,18 +263,18 @@ func RunScreenRecWorker(args []string) int {
 						hud.SetEnabled(*cmd.ShowHUD)
 					}
 					opts := pkgrec.RecordOptions{
-						Mode:          cmd.Start.Mode,
-						Region:        cmd.Start.Region,
-						DisplayBounds: cmd.Start.DisplayBounds,
-						MultiDisplay:  cmd.Start.MultiDisplay,
-						ScaleFactor:   cmd.Start.ScaleFactor,
-						AspectRatio:   cmd.Start.AspectRatio,
-						Format:        cmd.Start.Format,
-						FPS:           cmd.Start.FPS,
-						Quality:       cmd.Start.Quality,
-						DelaySec:      cmd.Start.DelaySec,
-						IncludeCursor: cmd.Start.IncludeCursor,
-						RecordAudio:   cmd.Start.RecordAudio,
+						Mode:              cmd.Start.Mode,
+						Region:            cmd.Start.Region,
+						DisplayBounds:     cmd.Start.DisplayBounds,
+						MultiDisplay:      cmd.Start.MultiDisplay,
+						ScaleFactor:       cmd.Start.ScaleFactor,
+						AspectRatio:       cmd.Start.AspectRatio,
+						Format:            cmd.Start.Format,
+						FPS:               cmd.Start.FPS,
+						Quality:           cmd.Start.Quality,
+						DelaySec:          cmd.Start.DelaySec,
+						IncludeCursor:     cmd.Start.IncludeCursor,
+						RecordAudio:       cmd.Start.RecordAudio,
 						OutputDir:         cmd.Start.OutputDir,
 						NameTemplate:      cmd.Start.NameTemplate,
 						BackendPreference: cmd.Start.BackendPreference,
@@ -332,13 +332,13 @@ type SupervisedScreenRecClient struct {
 	cfgStore   *store.ConfigStore
 	cmdBuilder func() (*exec.Cmd, error)
 
-	mu            sync.Mutex
-	worker        *activeRecWorker
-	shuttingDown  bool
-	snap          pkgrec.StatusSnapshot
-	onState       func(pkgrec.StatusSnapshot)
-	onFinished    func(pkgrec.RecordingEntry, error)
-	onAnnChange   func()
+	mu           sync.Mutex
+	worker       *activeRecWorker
+	shuttingDown bool
+	snap         pkgrec.StatusSnapshot
+	onState      func(pkgrec.StatusSnapshot)
+	onFinished   func(pkgrec.RecordingEntry, error)
+	onAnnChange  func()
 }
 
 func newSupervisedScreenRecClient(
@@ -600,18 +600,18 @@ func (c *SupervisedScreenRecClient) monitorWorker(w *activeRecWorker) {
 
 func (c *SupervisedScreenRecClient) Start(opts pkgrec.RecordOptions) error {
 	wOpts := &workerRecordOptions{
-		Mode:          opts.Mode,
-		Region:        opts.Region,
-		DisplayBounds: opts.DisplayBounds,
-		MultiDisplay:  opts.MultiDisplay,
-		ScaleFactor:   opts.ScaleFactor,
-		AspectRatio:   opts.AspectRatio,
-		Format:        opts.Format,
-		FPS:           opts.FPS,
-		Quality:       opts.Quality,
-		DelaySec:      opts.DelaySec,
-		IncludeCursor: opts.IncludeCursor,
-		RecordAudio:   opts.RecordAudio,
+		Mode:              opts.Mode,
+		Region:            opts.Region,
+		DisplayBounds:     opts.DisplayBounds,
+		MultiDisplay:      opts.MultiDisplay,
+		ScaleFactor:       opts.ScaleFactor,
+		AspectRatio:       opts.AspectRatio,
+		Format:            opts.Format,
+		FPS:               opts.FPS,
+		Quality:           opts.Quality,
+		DelaySec:          opts.DelaySec,
+		IncludeCursor:     opts.IncludeCursor,
+		RecordAudio:       opts.RecordAudio,
 		OutputDir:         opts.OutputDir,
 		NameTemplate:      opts.NameTemplate,
 		BackendPreference: opts.BackendPreference,

@@ -1217,12 +1217,15 @@ func (ss *snipOverlaySession) buildView() func() {
 					Focusable().
 					AutoFocus().
 					OnPointerMove(func(x, y float32) {
-						ss.onHoverMove(x, y)
-						canvasEl.Repaint()
+						if ss.onHoverMove(x, y) {
+							canvasEl.Repaint()
+						}
 					}).
 					OnPointer(func(ev ui.PointerEvent) {
 						rebuildToolbar := ss.onCanvasPointer(ev)
-						canvasEl.Repaint()
+						if ev.Kind != ui.PointerMove || ss.gesture != gestureNone || !ss.selLocked || rebuildToolbar {
+							canvasEl.Repaint()
+						}
 						if rebuildToolbar {
 							ss.bumpToolbar()
 						}

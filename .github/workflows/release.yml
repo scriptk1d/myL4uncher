@@ -61,11 +61,14 @@ jobs:
       - name: Run core data & KDBX cryptography race detector suite (-race)
         env:
           CGO_ENABLED: "1"
-        run: go test -race -count=1 -timeout 300s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/...
+          GOEXPERIMENT: simd
+        run: go test -race -tags=goffi_cgo_dl -count=1 -timeout 300s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/...
 
       - name: Run zero-CGO vet, unit tests & UI compile/test gate
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+          GOFLAGS: -tags=nofakecgo
         run: |
           GOOS=linux GOARCH=amd64 go vet ./...
           GOOS=windows GOARCH=amd64 go vet ./...
@@ -98,6 +101,8 @@ jobs:
       - name: Build Linux packages via MyGo packager (linux/${{ matrix.arch }})
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+          GOFLAGS: -tags=nofakecgo
           PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
           MATRIX_ARCH: ${{ matrix.arch }}
@@ -218,6 +223,7 @@ jobs:
       - name: Cross-compile portable archives (linux/amd64, linux/arm64, linux/loong64, macos/arm64, macos/amd64)
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
           PREP_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
@@ -238,7 +244,7 @@ jobs:
             LD_FLAGS="-s -w -X github.com/scriptk1d/myL4uncher/internal/app.AppVersion=${PREP_VERSION}"
             GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build \
               -trimpath \
-              -tags mygo_noinspector \
+              -tags mygo_noinspector,nofakecgo \
               -ldflags="${LD_FLAGS}" \
               -o "${STAGE}/myl4uncher" \
               ./cmd/myl4uncher
@@ -272,6 +278,8 @@ jobs:
         shell: pwsh
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+          GOFLAGS: -tags=nofakecgo
           PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -327,6 +335,8 @@ jobs:
       - name: Build macOS .app bundles & .dmg disk images (arm64 / amd64 / universal)
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+          GOFLAGS: -tags=nofakecgo
           PREP_TAG: ${{ needs.prepare.outputs.tag }}
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
         run: |

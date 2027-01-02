@@ -489,14 +489,6 @@ func argon2Compress(dst, prev, ref *argon2Block, xorOut bool, z *argon2Block) {
 	}
 
 	// Note carefully: dst may alias prev or ref (e.g. `argon2Compress(&addresses, &addresses, ...)`),
-	// so compute `prev[i] ^ ref[i] ^ z[i]` cleanly per word before writing `dst[i]`.
-	if xorOut {
-		for i := 0; i < 128; i++ {
-			dst[i] ^= prev[i] ^ ref[i] ^ z[i]
-		}
-	} else {
-		for i := 0; i < 128; i++ {
-			dst[i] = prev[i] ^ ref[i] ^ z[i]
-		}
-	}
+	// so compute `prev[i] ^ ref[i] ^ z[i]` cleanly before writing `dst[i]`.
+	argon2XorFinish(dst, prev, ref, z, xorOut)
 }

@@ -33,7 +33,8 @@ func StitchVertical(base, nextFrame *image.NRGBA) (*image.NRGBA, int) {
 	// Skip static scrollbars on right edge (last 18px) and thin header/border margins.
 	sampleX0 := min(12, w/8)
 	sampleX1 := max(sampleX0+1, w-min(22, w/6))
-	stepX := max(1, (sampleX1-sampleX0)/48)
+	spanW := sampleX1 - sampleX0
+	spanBytes := spanW * 4
 
 	// Compare a strip near the top of nextFrame against the bottom portion of base.
 	// Allow up to 15% static sticky header at the top of nextFrame.
@@ -52,29 +53,23 @@ func StitchVertical(base, nextFrame *image.NRGBA) (*image.NRGBA, int) {
 		baseStartY := bh - overlap
 		nextStartY := stickyTop
 		var sad int64
-		var count int64
 		for dy := 0; dy < matchStripH; dy += 2 {
 			by := base.Bounds().Min.Y + baseStartY + dy
 			ny := nextFrame.Bounds().Min.Y + nextStartY + dy
-			for x := sampleX0; x < sampleX1; x += stepX {
-				bo := base.PixOffset(base.Bounds().Min.X+x, by)
-				no := nextFrame.PixOffset(nextFrame.Bounds().Min.X+x, ny)
-				sad += int64(absInt(int(base.Pix[bo+0]) - int(nextFrame.Pix[no+0])))
-				sad += int64(absInt(int(base.Pix[bo+1]) - int(nextFrame.Pix[no+1])))
-				sad += int64(absInt(int(base.Pix[bo+2]) - int(nextFrame.Pix[no+2])))
-				count += 3
-			}
+			bo := base.PixOffset(base.Bounds().Min.X+sampleX0, by)
+			no := nextFrame.PixOffset(nextFrame.Bounds().Min.X+sampleX0, ny)
+			sad += rowSADRGB(base.Pix[bo:bo+spanBytes], nextFrame.Pix[no:no+spanBytes])
 			if sad > bestScore {
 				break
 			}
 		}
-		if count > 0 && sad < bestScore {
+		if sad < bestScore {
 			bestScore = sad
 			bestOverlap = overlap
 		}
 	}
 
-	samplesPerStrip := int64(((matchStripH + 1) / 2) * (((sampleX1 - sampleX0) + stepX - 1) / stepX) * 3)
+	samplesPerStrip := int64(((matchStripH + 1) / 2) * spanW * 3)
 	avgDiff := float64(bestScore) / float64(max(1, samplesPerStrip))
 	if avgDiff > 16.0 {
 		// No reliable overlap detected; append cleanly with zero overlap.

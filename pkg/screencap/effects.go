@@ -179,8 +179,7 @@ func ApplyBorderAndShadow(src *image.NRGBA, style ExportStyle) *image.NRGBA {
 		sx0 := pad + style.ShadowOffset.X
 		sy0 := pad + style.ShadowOffset.Y
 		draw.Draw(shadowMask, image.Rect(sx0, sy0, sx0+w+2*bw, sy0+h+2*bw), shadowShape, image.Point{}, draw.Src)
-		blurred := boxBlurNRGBA(shadowMask, max(1, style.ShadowRadius/2))
-		blurred = boxBlurNRGBA(blurred, max(1, style.ShadowRadius/2))
+		blurred := boxBlurMultiPassNRGBA(shadowMask, max(1, style.ShadowRadius/2), 2)
 		// Punch out interior behind base so transparent whiteboards keep clean RGBA interior while preserving outer shadow.
 		draw.Draw(out, out.Bounds(), blurred, image.Point{}, draw.Over)
 		if style.Background.A == 0 {
@@ -247,11 +246,8 @@ func ToGrayscale(src *image.NRGBA) *image.NRGBA {
 		return nil
 	}
 	dst := CloneNRGBA(src)
-	for i := 0; i < len(dst.Pix); i += 4 {
-		y := uint8(math.Round(0.299*float64(dst.Pix[i]) + 0.587*float64(dst.Pix[i+1]) + 0.114*float64(dst.Pix[i+2])))
-		dst.Pix[i] = y
-		dst.Pix[i+1] = y
-		dst.Pix[i+2] = y
+	if !gpuGrayscaleNRGBAPix(dst.Pix) {
+		grayscaleNRGBAPix(dst.Pix)
 	}
 	return dst
 }
@@ -262,10 +258,8 @@ func InvertColors(src *image.NRGBA) *image.NRGBA {
 		return nil
 	}
 	dst := CloneNRGBA(src)
-	for i := 0; i < len(dst.Pix); i += 4 {
-		dst.Pix[i] = 255 - dst.Pix[i]
-		dst.Pix[i+1] = 255 - dst.Pix[i+1]
-		dst.Pix[i+2] = 255 - dst.Pix[i+2]
+	if !gpuInvertNRGBAPix(dst.Pix) {
+		invertNRGBAPix(dst.Pix)
 	}
 	return dst
 }
@@ -714,12 +708,7 @@ func hslToRGB(h, s, l float64) (uint8, uint8, uint8) {
 }
 
 func fillSolid(img *image.NRGBA, c color.NRGBA) {
-	for i := 0; i < len(img.Pix); i += 4 {
-		img.Pix[i+0] = c.R
-		img.Pix[i+1] = c.G
-		img.Pix[i+2] = c.B
-		img.Pix[i+3] = c.A
-	}
+	fillSolidPix(img.Pix, c)
 }
 
 func bilerpU8(c00, c10, c01, c11 uint8, fx, fy float64) uint8 {

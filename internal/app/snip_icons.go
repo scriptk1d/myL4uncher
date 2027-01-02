@@ -17,14 +17,14 @@ var (
 	snipIconEraser   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M9.6 2.1a1.5 1.5 0 0 1 2.1 0l2.2 2.2a1.5 1.5 0 0 1 0 2.1l-6.3 6.3H14v1.4H5.2l-3.1-3.1a1.5 1.5 0 0 1 0-2.1l7.5-6.8zm-1 3L3.2 10l2.6 2.6h1.2l3.8-3.8-2.2-3.7z"/></svg>`))
 
 	// History & commit icons
-	snipIconUndo   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M6.6 3.2 2.2 7.2l4.4 4V8.5h3.1c1.7 0 2.9.9 2.9 2.4 0 .8-.3 1.5-.9 2l1.2 1c1-.9 1.5-2.1 1.5-3.4 0-2.5-1.9-4.1-4.7-4.1H6.6V3.2z"/></svg>`))
-	snipIconRedo   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M9.4 3.2v3.2H6.3c-2.8 0-4.7 1.6-4.7 4.1 0 1.3.5 2.5 1.5 3.4l1.2-1c-.6-.5-.9-1.2-.9-2 0-1.5 1.2-2.4 2.9-2.4h3.1v2.7l4.4-4-4.4-4z"/></svg>`))
-	snipIconPin    = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M9.8 1.8 14.2 6.2l-1.1 1.1-.8-.8-2.7 2.7.5 2.5-1.1 1.1-2.5-2.5-3.5 3.5-1.1-1.1 3.5-3.5-2.5-2.5 1.1-1.1 2.5.5 2.7-2.7-.8-.8 1.4-1z"/></svg>`))
-	snipIconSave   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 2h9.8L14 4.2V14H2V2zm1.5 1.5v9h9V4.8L11.2 3.5H10v3.3H5V3.5H3.5zm3 0v2h2v-2h-2zm-1.5 5h6v3.5H5V8.5z"/></svg>`))
-	snipIconCopy   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M5 2h8.5v9.5H5V2zm1.4 1.4v6.7h5.7V3.4H6.4zM2.5 5.2h1.4v7.4h6.4V14H2.5V5.2z"/></svg>`))
-	snipIconMore   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.2 6.6a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm4.8 0a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm4.8 0a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg>`))
-	snipIconClose  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.3 2.2 8 6.9l4.7-4.7 1.1 1.1L9.1 8l4.7 4.7-1.1 1.1L8 9.1l-4.7 4.7-1.1-1.1L6.9 8 2.2 3.3l1.1-1.1z"/></svg>`))
-	snipIconCheck  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M13.6 3.6 6.4 11.2 2.4 7.5 1.3 8.7l5.1 4.7 8.3-8.7-1.1-1.1z"/></svg>`))
+	snipIconUndo  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M6.6 3.2 2.2 7.2l4.4 4V8.5h3.1c1.7 0 2.9.9 2.9 2.4 0 .8-.3 1.5-.9 2l1.2 1c1-.9 1.5-2.1 1.5-3.4 0-2.5-1.9-4.1-4.7-4.1H6.6V3.2z"/></svg>`))
+	snipIconRedo  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M9.4 3.2v3.2H6.3c-2.8 0-4.7 1.6-4.7 4.1 0 1.3.5 2.5 1.5 3.4l1.2-1c-.6-.5-.9-1.2-.9-2 0-1.5 1.2-2.4 2.9-2.4h3.1v2.7l4.4-4-4.4-4z"/></svg>`))
+	snipIconPin   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M9.8 1.8 14.2 6.2l-1.1 1.1-.8-.8-2.7 2.7.5 2.5-1.1 1.1-2.5-2.5-3.5 3.5-1.1-1.1 3.5-3.5-2.5-2.5 1.1-1.1 2.5.5 2.7-2.7-.8-.8 1.4-1z"/></svg>`))
+	snipIconSave  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 2h9.8L14 4.2V14H2V2zm1.5 1.5v9h9V4.8L11.2 3.5H10v3.3H5V3.5H3.5zm3 0v2h2v-2h-2zm-1.5 5h6v3.5H5V8.5z"/></svg>`))
+	snipIconCopy  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M5 2h8.5v9.5H5V2zm1.4 1.4v6.7h5.7V3.4H6.4zM2.5 5.2h1.4v7.4h6.4V14H2.5V5.2z"/></svg>`))
+	snipIconMore  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.2 6.6a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm4.8 0a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm4.8 0a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg>`))
+	snipIconClose = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.3 2.2 8 6.9l4.7-4.7 1.1 1.1L9.1 8l4.7 4.7-1.1 1.1L8 9.1l-4.7 4.7-1.1-1.1L6.9 8 2.2 3.3l1.1-1.1z"/></svg>`))
+	snipIconCheck = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M13.6 3.6 6.4 11.2 2.4 7.5 1.3 8.7l5.1 4.7 8.3-8.7-1.1-1.1z"/></svg>`))
 
 	// Row 2 contextual sub-tool & style icons
 	snipIconHatch     = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 5.4 5.4 2h1.8L2 7.2V5.4zm0 4.2L9.6 2h1.8L2 11.4V9.6zm0 4.2L13.8 2H14v1.6L3.6 14H2v-.2zm4.2.2L14 6.2V8l-6 6H6.2zm4.2 0L14 10.4v1.8L12.2 14h-1.8z"/></svg>`))
@@ -56,7 +56,7 @@ var (
 	snipIconShare   = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M11.8 2a2.2 2.2 0 1 1-1.7 3.6L6.3 7.5a2.3 2.3 0 0 1 0 1l3.8 1.9a2.2 2.2 0 1 1-.6 1.3l-3.8-1.9a2.2 2.2 0 1 1 0-3.6l3.8-1.9A2.2 2.2 0 0 1 11.8 2z"/></svg>`))
 	snipIconExtApp  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2.5 2.5H8V4H4v8h8V8h1.5v5.5h-11v-11zM9.2 2.5h4.3v4.3H12V5.1L8.1 9 7 7.9 10.9 4H9.2V2.5z"/></svg>`))
 	snipIconSaveAs  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M2 2h8.6L13 4.4V8h-1.4V5l-1.5-1.5H9v2.8H4.6V3.5H3.4v9H8V14H2V2zm9.4 7.5h1.4v2.2H15v1.4h-2.2v2.2h-1.4v-2.2H9.2v-1.4h2.2V9.5z"/></svg>`))
-	snipIconSelect         = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.2 1.8 12.6 8l-4 .7 2.2 4.6-1.4.7-2.2-4.6-3 2.8-.9-10.4z"/></svg>`))
+	snipIconSelect  = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M3.2 1.8 12.6 8l-4 .7 2.2 4.6-1.4.7-2.2-4.6-3 2.8-.9-10.4z"/></svg>`))
 
 	// Step-number badge style icons (Filled Circle, Hollow Circle, Filled Square, Hollow Square, Pin, Plain)
 	snipIconNumFilledCircle = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13zm.7 3.3H7.4L5.8 6l.7 1.1 1-.6v4.7h1.4V4.8z"/></svg>`))

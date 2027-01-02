@@ -14,12 +14,153 @@ func (d *Document) Render() *image.NRGBA {
 	}
 	out := CloneNRGBA(d.Base)
 	for _, a := range d.Annotations {
-		renderAnnotation(out, d.Base, a)
+		renderAnnotation(out, d.Base, a, 0, 0, false)
 	}
 	return out
 }
 
-func renderAnnotation(dst, orig *image.NRGBA, a Annotation) {
+// RenderWithout composites the base image and all annotations except skipID onto a fresh *image.NRGBA.
+// Used to cache an immutable static backdrop once when interactively moving, resizing, rotating, or panning a single annotation.
+func (d *Document) RenderWithout(skipID int) *image.NRGBA {
+	if d == nil || d.Base == nil {
+		return NewWhiteboard(960, 540, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	}
+	out := CloneNRGBA(d.Base)
+	for _, a := range d.Annotations {
+		if skipID != 0 && a.ID == skipID {
+			continue
+		}
+		renderAnnotation(out, d.Base, a, 0, 0, false)
+	}
+	return out
+}
+
+// RenderAnnotationOnto renders a single annotation directly onto an existing canvas dst
+// (using orig as the unannotated source for magnifier and eraser tools).
+func RenderAnnotationOnto(dst, orig *image.NRGBA, a Annotation) {
+	if dst == nil {
+		return
+	}
+	if orig == nil {
+		orig = dst
+	}
+	renderAnnotation(dst, orig, a, 0, 0, false)
+}
+
+func translateAnnotation(a Annotation, dx, dy float64) Annotation {
+	out := a
+	out.X += dx
+	out.Y += dy
+	if len(a.Points) > 0 {
+		pts := make([]PointF, len(a.Points))
+		for i, pt := range a.Points {
+			pts[i] = PointF{X: pt.X + dx, Y: pt.Y + dy}
+		}
+		out.Points = pts
+	}
+	return out
+}
+
+func annotationPatchBounds(a Annotation, bounds image.Rectangle) image.Rectangle {
+	var x0, y0, x1, y1 float64
+	switch a.Tool {
+	case ToolMosaic, ToolBlur, ToolMagnify, ToolEraser:
+		x0, y0, x1, y1 = maskBounds(a)
+	default:
+		x0, y0, x1, y1 = AnnotationBounds(a)
+		if a.RotationDeg != 0 {
+			cx, cy := (x0+x1)*0.5, (y0+y1)*0.5
+			diag := math.Hypot((x1-x0)*0.5, (y1-y0)*0.5) + 4
+			x0, y0, x1, y1 = cx-diag, cy-diag, cx+diag, cy+diag
+		}
+	}
+	pad := math.Max(12, a.StrokeWidth+6)
+	switch a.Tool {
+	case ToolMosaic:
+		pad = math.Max(pad, float64(clampInt(a.MosaicSize, 4, 48))+4)
+	case ToolBlur:
+		pad = math.Max(pad, float64(clampInt(a.BlurRadius, 2, 24))*2+4)
+	case ToolText:
+		pad = math.Max(pad, a.OutlineWidth+24)
+	case ToolArrow:
+		pad = math.Max(pad, math.Max(16, a.StrokeWidth*5.5))
+	case ToolNumber:
+		pad = math.Max(pad, stepBadgeRadius(a)*0.8+8)
+	}
+	r := image.Rect(
+		int(math.Floor(x0-pad)),
+		int(math.Floor(y0-pad)),
+		int(math.Ceil(x1+pad)),
+		int(math.Ceil(y1+pad)),
+	).Intersect(bounds)
+	return r
+}
+
+// RenderAnnotationPatch renders only the tight dirty bounding rectangle of annotation a onto a
+// cropped sub-image of base, returning the patch image and its rectangle in base coordinates.
+// When fastPreview is true, magnifier sampling uses fast bilinear interpolation for 60fps interactive drags.
+func RenderAnnotationPatch(base, orig *image.NRGBA, a Annotation, fastPreview bool) (*image.NRGBA, image.Rectangle) {
+	if base == nil {
+		return nil, image.Rectangle{}
+	}
+	if orig == nil {
+		orig = base
+	}
+	r := annotationPatchBounds(a, base.Bounds())
+	if r.Empty() {
+		return nil, image.Rectangle{}
+	}
+	patch := Crop(base, r)
+	local := translateAnnotation(a, -float64(r.Min.X), -float64(r.Min.Y))
+	renderAnnotation(patch, orig, local, r.Min.X, r.Min.Y, fastPreview)
+	return patch, r
+}
+
+// RenderEffectPatchTransparent renders a pixel-sampling annotation (ToolMosaic, ToolBlur, ToolMagnify, or ToolText)
+// from desktop snapshot bg into a tight transparent patch where pixels outside the annotation mask stay alpha=0.
+// This allows live transparent overlays (such as screen recording) to share the exact screenshot effect renderer.
+func RenderEffectPatchTransparent(bg *image.NRGBA, a Annotation, fastPreview bool) (*image.NRGBA, image.Rectangle) {
+	if bg == nil {
+		return nil, image.Rectangle{}
+	}
+	r := annotationPatchBounds(a, bg.Bounds())
+	if r.Empty() {
+		return nil, image.Rectangle{}
+	}
+	local := translateAnnotation(a, -float64(r.Min.X), -float64(r.Min.Y))
+	w, h := r.Dx(), r.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+
+	switch a.Tool {
+	case ToolText:
+		c := a.Color.ToNRGBA()
+		if c.A == 0 {
+			c = color.NRGBA{R: 239, G: 68, B: 68, A: 255}
+		}
+		drawRichTextAnnotation(out, local, c)
+		return out, r
+	case ToolMosaic:
+		srcPatch := Crop(bg, r)
+		applyMosaicRegionMask(out, srcPatch, local, r.Min.X, r.Min.Y)
+		return out, r
+	case ToolBlur:
+		srcPatch := Crop(bg, r)
+		applyBlurRegionMask(out, srcPatch, local)
+		return out, r
+	case ToolMagnify:
+		applyMagnifyRegionOpts(out, bg, local, r.Min.X, r.Min.Y, fastPreview)
+		return out, r
+	case ToolEraser:
+		applyEraserRegionOpts(out, bg, local, r.Min.X, r.Min.Y)
+		return out, r
+	default:
+		srcPatch := Crop(bg, r)
+		renderAnnotation(srcPatch, bg, local, r.Min.X, r.Min.Y, fastPreview)
+		return srcPatch, r
+	}
+}
+
+func renderAnnotation(dst, orig *image.NRGBA, a Annotation, origOffX, origOffY int, fastPreview bool) {
 	c := a.Color.ToNRGBA()
 	if c.A == 0 {
 		c = color.NRGBA{R: 239, G: 68, B: 68, A: 255}
@@ -79,22 +220,26 @@ func renderAnnotation(dst, orig *image.NRGBA, a Annotation) {
 			fillShapeRect(dst, a, mc)
 		}
 	case ToolMosaic:
-		applyMosaicRegion(dst, a)
+		applyMosaicRegionMask(dst, dst, a, origOffX, origOffY)
 	case ToolBlur:
-		applyBlurRegion(dst, a)
+		applyBlurRegionMask(dst, dst, a)
 	case ToolMagnify:
-		applyMagnifyRegion(dst, orig, a)
+		applyMagnifyRegionOpts(dst, orig, a, origOffX, origOffY, fastPreview)
 	case ToolNumber:
 		drawStepBadge(dst, a, c)
 	case ToolText:
 		drawTextAnnotation(dst, a, c)
 	case ToolEraser:
-		applyEraserRegion(dst, orig, a)
+		applyEraserRegionOpts(dst, orig, a, origOffX, origOffY)
 	}
 }
 
 func blendPixel(img *image.NRGBA, x, y int, c color.NRGBA) {
-	if c.A == 0 || !image.Pt(x, y).In(img.Bounds()) {
+	if c.A == 0 {
+		return
+	}
+	b := img.Bounds()
+	if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
 		return
 	}
 	off := img.PixOffset(x, y)
@@ -105,8 +250,17 @@ func blendPixel(img *image.NRGBA, x, y int, c color.NRGBA) {
 		img.Pix[off+3] = 255
 		return
 	}
+	daByte := img.Pix[off+3]
+	if daByte == 255 {
+		sa := uint32(c.A)
+		inv := 255 - sa
+		img.Pix[off+0] = uint8((uint32(c.R)*sa + uint32(img.Pix[off+0])*inv + 127) / 255)
+		img.Pix[off+1] = uint8((uint32(c.G)*sa + uint32(img.Pix[off+1])*inv + 127) / 255)
+		img.Pix[off+2] = uint8((uint32(c.B)*sa + uint32(img.Pix[off+2])*inv + 127) / 255)
+		return
+	}
 	sa := float64(c.A) / 255.0
-	da := float64(img.Pix[off+3]) / 255.0
+	da := float64(daByte) / 255.0
 	outA := sa + da*(1-sa)
 	if outA <= 0 {
 		return
@@ -118,17 +272,34 @@ func blendPixel(img *image.NRGBA, x, y int, c color.NRGBA) {
 }
 
 func drawDisc(img *image.NRGBA, cx, cy, r float64, c color.NRGBA) {
-	x0 := int(math.Floor(cx - r - 1))
-	x1 := int(math.Ceil(cx + r + 1))
-	y0 := int(math.Floor(cy - r - 1))
-	y1 := int(math.Ceil(cy + r + 1))
+	if c.A == 0 {
+		return
+	}
+	b := img.Bounds()
+	x0 := max(b.Min.X, int(math.Floor(cx-r-1)))
+	x1 := min(b.Max.X-1, int(math.Ceil(cx+r+1)))
+	y0 := max(b.Min.Y, int(math.Floor(cy-r-1)))
+	y1 := min(b.Max.Y-1, int(math.Ceil(cy+r+1)))
+	if x0 > x1 || y0 > y1 {
+		return
+	}
+	rIn := math.Max(0, r-0.5)
+	rOut := r + 0.5
+	rIn2 := rIn * rIn
+	rOut2 := rOut * rOut
 	for y := y0; y <= y1; y++ {
+		dy := float64(y) - cy
+		dy2 := dy * dy
 		for x := x0; x <= x1; x++ {
-			d := math.Hypot(float64(x)-cx, float64(y)-cy)
-			if d <= r-0.5 {
+			dx := float64(x) - cx
+			d2 := dx*dx + dy2
+			if d2 >= rOut2 {
+				continue
+			}
+			if d2 <= rIn2 {
 				blendPixel(img, x, y, c)
-			} else if d < r+0.5 {
-				cov := clamp01(r + 0.5 - d)
+			} else {
+				cov := clamp01(rOut - math.Sqrt(d2))
 				ac := c
 				ac.A = uint8(math.Round(float64(c.A) * cov))
 				blendPixel(img, x, y, ac)
@@ -383,36 +554,125 @@ func fillShapeEllipse(img *image.NRGBA, a Annotation, c color.NRGBA) {
 	}
 }
 
-func pointInAnnotationMask(a Annotation, x, y int) bool {
+type preparedSeg struct {
+	x0, y0, x1, y1         float64
+	minX, minY, maxX, maxY float64
+	dx, dy, len2           float64
+}
+
+type preparedMask struct {
+	valid        bool
+	isFreehand   bool
+	isEllipse    bool
+	rotated      bool
+	rad          float64
+	rad2         float64
+	pts          []PointF
+	segs         []preparedSeg
+	cx, cy       float64
+	hw, hh       float64
+	invHW, invHH float64
+	cos, sin     float64
+	minX, maxX   float64
+	minY, maxY   float64
+}
+
+func newPreparedMask(a Annotation) preparedMask {
+	var m preparedMask
 	if a.BrushShape == BrushFreehand && len(a.Points) >= 1 {
-		rad := math.Max(5, a.StrokeWidth*0.5)
-		fx, fy := float64(x), float64(y)
-		if len(a.Points) == 1 {
-			return math.Hypot(fx-a.Points[0].X, fy-a.Points[0].Y) <= rad
+		m.valid = true
+		m.isFreehand = true
+		m.rad = math.Max(5, a.StrokeWidth*0.5)
+		m.rad2 = m.rad * m.rad
+		m.pts = a.Points
+		if len(a.Points) >= 2 {
+			m.segs = make([]preparedSeg, len(a.Points)-1)
+			for i := 0; i < len(a.Points)-1; i++ {
+				p0, p1 := a.Points[i], a.Points[i+1]
+				dx, dy := p1.X-p0.X, p1.Y-p0.Y
+				m.segs[i] = preparedSeg{
+					x0: p0.X, y0: p0.Y, x1: p1.X, y1: p1.Y,
+					minX: math.Min(p0.X, p1.X) - m.rad,
+					maxX: math.Max(p0.X, p1.X) + m.rad,
+					minY: math.Min(p0.Y, p1.Y) - m.rad,
+					maxY: math.Max(p0.Y, p1.Y) + m.rad,
+					dx:   dx, dy: dy, len2: dx*dx + dy*dy,
+				}
+			}
 		}
-		for i := 0; i < len(a.Points)-1; i++ {
-			if distPointToSegment(fx, fy, a.Points[i].X, a.Points[i].Y, a.Points[i+1].X, a.Points[i+1].Y) <= rad {
+		return m
+	}
+	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
+	hw, hh := (x1-x0)*0.5, (y1-y0)*0.5
+	if hw < 1 || hh < 1 {
+		return m
+	}
+	m.valid = true
+	m.isEllipse = a.BrushShape == BrushEllipse
+	m.cx, m.cy = (x0+x1)*0.5, (y0+y1)*0.5
+	m.hw, m.hh = hw, hh
+	m.invHW, m.invHH = 1.0/hw, 1.0/hh
+	m.minX, m.maxX = x0, x1
+	m.minY, m.maxY = y0, y1
+	if a.RotationDeg != 0 {
+		m.rotated = true
+		rad := -a.RotationDeg * math.Pi / 180.0
+		m.cos, m.sin = math.Cos(rad), math.Sin(rad)
+	}
+	return m
+}
+
+func (m *preparedMask) contains(x, y int) bool {
+	if !m.valid {
+		return false
+	}
+	fx, fy := float64(x), float64(y)
+	if m.isFreehand {
+		if len(m.pts) == 1 {
+			dx, dy := fx-m.pts[0].X, fy-m.pts[0].Y
+			return dx*dx+dy*dy <= m.rad2
+		}
+		for i := range m.segs {
+			sg := &m.segs[i]
+			if fx < sg.minX || fx > sg.maxX || fy < sg.minY || fy > sg.maxY {
+				continue
+			}
+			var cx, cy float64
+			if sg.len2 <= 1e-9 {
+				cx, cy = sg.x0, sg.y0
+			} else {
+				t := ((fx-sg.x0)*sg.dx + (fy-sg.y0)*sg.dy) / sg.len2
+				if t <= 0 {
+					cx, cy = sg.x0, sg.y0
+				} else if t >= 1 {
+					cx, cy = sg.x1, sg.y1
+				} else {
+					cx, cy = sg.x0+t*sg.dx, sg.y0+t*sg.dy
+				}
+			}
+			ex, ey := fx-cx, fy-cy
+			if ex*ex+ey*ey <= m.rad2 {
 				return true
 			}
 		}
 		return false
 	}
-	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
-	cx, cy := (x0+x1)*0.5, (y0+y1)*0.5
-	hw, hh := (x1-x0)*0.5, (y1-y0)*0.5
-	if hw < 1 || hh < 1 {
-		return false
-	}
-	rad := -a.RotationDeg * math.Pi / 180.0
-	cos, sin := math.Cos(rad), math.Sin(rad)
-	dx, dy := float64(x)-cx, float64(y)-cy
-	lx := dx*cos - dy*sin
-	ly := dx*sin + dy*cos
-	if a.BrushShape == BrushEllipse {
-		nx, ny := lx/hw, ly/hh
+	if !m.rotated {
+		if !m.isEllipse {
+			return fx >= m.minX && fx <= m.maxX && fy >= m.minY && fy <= m.maxY
+		}
+		nx := (fx - m.cx) * m.invHW
+		ny := (fy - m.cy) * m.invHH
 		return nx*nx+ny*ny <= 1.0
 	}
-	return math.Abs(lx) <= hw && math.Abs(ly) <= hh
+	dx, dy := fx-m.cx, fy-m.cy
+	lx := dx*m.cos - dy*m.sin
+	ly := dx*m.sin + dy*m.cos
+	if m.isEllipse {
+		nx, ny := lx*m.invHW, ly*m.invHH
+		return nx*nx+ny*ny <= 1.0
+	}
+	return math.Abs(lx) <= m.hw && math.Abs(ly) <= m.hh
 }
 
 func maskBounds(a Annotation) (float64, float64, float64, float64) {
@@ -430,41 +690,136 @@ func maskBounds(a Annotation) (float64, float64, float64, float64) {
 	return x0, y0, x1, y1
 }
 
-func applyMosaicRegion(dst *image.NRGBA, a Annotation) {
+func floorAlign(v, step int) int {
+	if v >= 0 {
+		return (v / step) * step
+	}
+	return -(((-v + step - 1) / step) * step)
+}
+
+func applyMosaicRegionMask(dst, src *image.NRGBA, a Annotation, gridOffX, gridOffY int) {
+	if dst == nil || src == nil {
+		return
+	}
+	mask := newPreparedMask(a)
+	if !mask.valid {
+		return
+	}
 	x0, y0, x1, y1 := maskBounds(a)
 	block := clampInt(a.MosaicSize, 4, 48)
-	b := dst.Bounds()
-	minX := clampInt(int(math.Floor(x0))-block, b.Min.X, b.Max.X)
-	maxX := clampInt(int(math.Ceil(x1))+block, b.Min.X, b.Max.X)
-	minY := clampInt(int(math.Floor(y0))-block, b.Min.Y, b.Max.Y)
-	maxY := clampInt(int(math.Ceil(y1))+block, b.Min.Y, b.Max.Y)
+	b := dst.Bounds().Intersect(src.Bounds())
+	if b.Empty() {
+		return
+	}
+	minX := clampInt(int(math.Floor(x0)), b.Min.X, b.Max.X)
+	maxX := clampInt(int(math.Ceil(x1)), b.Min.X, b.Max.X)
+	minY := clampInt(int(math.Floor(y0)), b.Min.Y, b.Max.Y)
+	maxY := clampInt(int(math.Ceil(y1)), b.Min.Y, b.Max.Y)
+	if minX >= maxX || minY >= maxY {
+		return
+	}
 
-	for by := minY; by < maxY; by += block {
-		for bx := minX; bx < maxX; bx += block {
-			var sr, sg, sb, sa, cnt int
-			for py := by; py < min(by+block, maxY); py++ {
-				for px := bx; px < min(bx+block, maxX); px++ {
-					c := dst.NRGBAAt(px, py)
-					sr += int(c.R)
-					sg += int(c.G)
-					sb += int(c.B)
-					sa += int(c.A)
-					cnt++
+	// Align mosaic grid to global document coordinates so patch rendering matches full Document.Render pixel-for-pixel.
+	startY := floorAlign(minY+gridOffY, block) - gridOffY
+	startX := floorAlign(minX+gridOffX, block) - gridOffX
+	axisAlignedRect := !mask.isFreehand && !mask.isEllipse && !mask.rotated
+
+	// Hardware GPU compute fast path for large mosaic regions (falls back to SIMD CPU when unavailable).
+	if (maxX-minX)*(maxY-minY) >= 65536 {
+		endX := floorAlign(maxX+gridOffX+block-1, block) - gridOffX
+		endY := floorAlign(maxY+gridOffY+block-1, block) - gridOffY
+		subR := image.Rect(max(b.Min.X, startX), max(b.Min.Y, startY), min(b.Max.X, endX), min(b.Max.Y, endY))
+		if !subR.Empty() {
+			sub := Crop(src, subR)
+			if gpuOut, ok := gpuMosaicNRGBA(sub, block, startX-subR.Min.X, startY-subR.Min.Y); ok && gpuOut != nil {
+				if axisAlignedRect {
+					spanBytes := (maxX - minX) * 4
+					for py := minY; py < maxY; py++ {
+						dOff := dst.PixOffset(minX, py)
+						gOff := gpuOut.PixOffset(minX-subR.Min.X, py-subR.Min.Y)
+						copy(dst.Pix[dOff:dOff+spanBytes], gpuOut.Pix[gOff:gOff+spanBytes])
+					}
+				} else {
+					for py := minY; py < maxY; py++ {
+						dOff := dst.PixOffset(minX, py)
+						gOff := gpuOut.PixOffset(minX-subR.Min.X, py-subR.Min.Y)
+						for px := minX; px < maxX; px++ {
+							if mask.contains(px, py) {
+								dst.Pix[dOff+0] = gpuOut.Pix[gOff+0]
+								dst.Pix[dOff+1] = gpuOut.Pix[gOff+1]
+								dst.Pix[dOff+2] = gpuOut.Pix[gOff+2]
+								dst.Pix[dOff+3] = gpuOut.Pix[gOff+3]
+							}
+							dOff += 4
+							gOff += 4
+						}
+					}
 				}
+				return
 			}
-			if cnt == 0 {
+		}
+	}
+
+	for gy := startY; gy < maxY; gy += block {
+		by0 := max(gy, b.Min.Y)
+		by1 := min(gy+block, b.Max.Y)
+		wy0 := max(gy, minY)
+		wy1 := min(gy+block, maxY)
+		if wy0 >= wy1 || by0 >= by1 {
+			continue
+		}
+		for gx := startX; gx < maxX; gx += block {
+			bx0 := max(gx, b.Min.X)
+			bx1 := min(gx+block, b.Max.X)
+			wx0 := max(gx, minX)
+			wx1 := min(gx+block, maxX)
+			if wx0 >= wx1 || bx0 >= bx1 {
 				continue
 			}
-			avg := color.NRGBA{
-				R: uint8(sr / cnt),
-				G: uint8(sg / cnt),
-				B: uint8(sb / cnt),
-				A: uint8(sa / cnt),
+
+			// Quick skip for freehand/ellipse cells that do not intersect the mask at all.
+			if !axisAlignedRect {
+				anyHit := false
+				if mask.contains(wx0, wy0) || mask.contains(wx1-1, wy0) || mask.contains(wx0, wy1-1) || mask.contains(wx1-1, wy1-1) || mask.contains((wx0+wx1)>>1, (wy0+wy1)>>1) {
+					anyHit = true
+				} else {
+					for py := wy0; py < wy1 && !anyHit; py++ {
+						for px := wx0; px < wx1; px++ {
+							if mask.contains(px, py) {
+								anyHit = true
+								break
+							}
+						}
+					}
+				}
+				if !anyHit {
+					continue
+				}
 			}
-			for py := by; py < min(by+block, maxY); py++ {
-				for px := bx; px < min(bx+block, maxX); px++ {
-					if pointInAnnotationMask(a, px, py) {
-						dst.SetNRGBA(px, py, avg)
+
+			ar, ag, ab, aa, ok := mosaicAverageBlock(src, bx0, by0, bx1, by1)
+			if !ok {
+				continue
+			}
+
+			if axisAlignedRect {
+				avgCol := color.NRGBA{R: ar, G: ag, B: ab, A: aa}
+				spanBytes := (wx1 - wx0) * 4
+				for py := wy0; py < wy1; py++ {
+					rowOff := dst.PixOffset(wx0, py)
+					fillSolidPix(dst.Pix[rowOff:rowOff+spanBytes], avgCol)
+				}
+			} else {
+				for py := wy0; py < wy1; py++ {
+					rowOff := dst.PixOffset(wx0, py)
+					for px := wx0; px < wx1; px++ {
+						if mask.contains(px, py) {
+							dst.Pix[rowOff+0] = ar
+							dst.Pix[rowOff+1] = ag
+							dst.Pix[rowOff+2] = ab
+							dst.Pix[rowOff+3] = aa
+						}
+						rowOff += 4
 					}
 				}
 			}
@@ -472,20 +827,49 @@ func applyMosaicRegion(dst *image.NRGBA, a Annotation) {
 	}
 }
 
-func applyBlurRegion(dst *image.NRGBA, a Annotation) {
+func applyBlurRegionMask(dst, src *image.NRGBA, a Annotation) {
+	if dst == nil || src == nil {
+		return
+	}
+	mask := newPreparedMask(a)
+	if !mask.valid {
+		return
+	}
 	x0, y0, x1, y1 := maskBounds(a)
 	rad := clampInt(a.BlurRadius, 2, 24)
-	r := image.Rect(int(math.Floor(x0))-rad, int(math.Floor(y0))-rad, int(math.Ceil(x1))+rad, int(math.Ceil(y1))+rad).Intersect(dst.Bounds())
+	r := image.Rect(int(math.Floor(x0))-rad, int(math.Floor(y0))-rad, int(math.Ceil(x1))+rad, int(math.Ceil(y1))+rad).Intersect(src.Bounds()).Intersect(dst.Bounds())
 	if r.Empty() {
 		return
 	}
-	sub := Crop(dst, r)
-	blurred := boxBlurNRGBA(boxBlurNRGBA(sub, rad), rad)
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		for x := r.Min.X; x < r.Max.X; x++ {
-			if pointInAnnotationMask(a, x, y) {
-				dst.SetNRGBA(x, y, blurred.NRGBAAt(x-r.Min.X, y-r.Min.Y))
+	sub := Crop(src, r)
+	blurred := boxBlurMultiPassNRGBA(sub, rad, 2)
+	axisAlignedRect := !mask.isFreehand && !mask.isEllipse && !mask.rotated
+
+	wy0 := max(r.Min.Y, int(math.Floor(y0)))
+	wy1 := min(r.Max.Y, int(math.Ceil(y1)))
+	wx0 := max(r.Min.X, int(math.Floor(x0)))
+	wx1 := min(r.Max.X, int(math.Ceil(x1)))
+
+	if axisAlignedRect {
+		for y := wy0; y < wy1; y++ {
+			dOff := dst.PixOffset(wx0, y)
+			bOff := blurred.PixOffset(wx0-r.Min.X, y-r.Min.Y)
+			copy(dst.Pix[dOff:dOff+(wx1-wx0)*4], blurred.Pix[bOff:bOff+(wx1-wx0)*4])
+		}
+		return
+	}
+	for y := wy0; y < wy1; y++ {
+		dOff := dst.PixOffset(wx0, y)
+		bOff := blurred.PixOffset(wx0-r.Min.X, y-r.Min.Y)
+		for x := wx0; x < wx1; x++ {
+			if mask.contains(x, y) {
+				dst.Pix[dOff+0] = blurred.Pix[bOff+0]
+				dst.Pix[dOff+1] = blurred.Pix[bOff+1]
+				dst.Pix[dOff+2] = blurred.Pix[bOff+2]
+				dst.Pix[dOff+3] = blurred.Pix[bOff+3]
 			}
+			dOff += 4
+			bOff += 4
 		}
 	}
 }
@@ -499,6 +883,36 @@ func cubicWeight(t float64) float64 {
 		return ((-0.5*t+2.5)*t-4.0)*t + 2.0
 	}
 	return 0
+}
+
+// sampleBilinearNRGBA performs fast 4-tap bilinear resampling for 60fps interactive magnifier preview.
+func sampleBilinearNRGBA(img *image.NRGBA, fx, fy float64) (r, g, b, a uint8) {
+	bd := img.Bounds()
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	dx := fx - float64(x0)
+	dy := fy - float64(y0)
+	x1 := clampInt(x0+1, bd.Min.X, bd.Max.X-1)
+	y1 := clampInt(y0+1, bd.Min.Y, bd.Max.Y-1)
+	x0 = clampInt(x0, bd.Min.X, bd.Max.X-1)
+	y0 = clampInt(y0, bd.Min.Y, bd.Max.Y-1)
+
+	w00 := (1 - dx) * (1 - dy)
+	w10 := dx * (1 - dy)
+	w01 := (1 - dx) * dy
+	w11 := dx * dy
+
+	o00 := img.PixOffset(x0, y0)
+	o10 := img.PixOffset(x1, y0)
+	o01 := img.PixOffset(x0, y1)
+	o11 := img.PixOffset(x1, y1)
+	px := img.Pix
+
+	r = uint8(float64(px[o00+0])*w00 + float64(px[o10+0])*w10 + float64(px[o01+0])*w01 + float64(px[o11+0])*w11 + 0.5)
+	g = uint8(float64(px[o00+1])*w00 + float64(px[o10+1])*w10 + float64(px[o01+1])*w01 + float64(px[o11+1])*w11 + 0.5)
+	b = uint8(float64(px[o00+2])*w00 + float64(px[o10+2])*w10 + float64(px[o01+2])*w01 + float64(px[o11+2])*w11 + 0.5)
+	a = uint8(float64(px[o00+3])*w00 + float64(px[o10+3])*w10 + float64(px[o01+3])*w01 + float64(px[o11+3])*w11 + 0.5)
+	return r, g, b, a
 }
 
 // sampleBicubicNRGBA performs Catmull-Rom bicubic resampling for smooth, anti-aliased magnification.
@@ -540,8 +954,12 @@ func sampleBicubicNRGBA(img *image.NRGBA, fx, fy float64) color.NRGBA {
 	}
 }
 
-func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
-	if orig == nil {
+func applyMagnifyRegionOpts(dst, orig *image.NRGBA, a Annotation, origOffX, origOffY int, fastPreview bool) {
+	if dst == nil || orig == nil {
+		return
+	}
+	mask := newPreparedMask(a)
+	if !mask.valid {
 		return
 	}
 	x0, y0, x1, y1 := normBox(a.X, a.Y, a.W, a.H)
@@ -557,22 +975,37 @@ func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
 	if zoom > 10.0 {
 		zoom = 10.0
 	}
+	invZoom := 1.0 / zoom
 	mx0, my0, mx1, my1 := maskBounds(a)
 	b := dst.Bounds()
 	minX := clampInt(int(math.Floor(mx0)), b.Min.X, b.Max.X-1)
 	maxX := clampInt(int(math.Ceil(mx1)), b.Min.X, b.Max.X-1)
 	minY := clampInt(int(math.Floor(my0)), b.Min.Y, b.Max.Y-1)
 	maxY := clampInt(int(math.Ceil(my1)), b.Min.Y, b.Max.Y-1)
-	srcCX := cx + a.MagnifyOffsetX
-	srcCY := cy + a.MagnifyOffsetY
+	srcCX := cx + float64(origOffX) + a.MagnifyOffsetX
+	srcCY := cy + float64(origOffY) + a.MagnifyOffsetY
+
 	for y := minY; y <= maxY; y++ {
-		sy := srcCY + (float64(y)-cy)/zoom
+		sy := srcCY + (float64(y)-cy)*invZoom
+		dOff := dst.PixOffset(minX, y)
 		for x := minX; x <= maxX; x++ {
-			if !pointInAnnotationMask(a, x, y) {
-				continue
+			if mask.contains(x, y) {
+				sx := srcCX + (float64(x)-cx)*invZoom
+				if fastPreview {
+					r, g, bl, al := sampleBilinearNRGBA(orig, sx, sy)
+					dst.Pix[dOff+0] = r
+					dst.Pix[dOff+1] = g
+					dst.Pix[dOff+2] = bl
+					dst.Pix[dOff+3] = al
+				} else {
+					c := sampleBicubicNRGBA(orig, sx, sy)
+					dst.Pix[dOff+0] = c.R
+					dst.Pix[dOff+1] = c.G
+					dst.Pix[dOff+2] = c.B
+					dst.Pix[dOff+3] = c.A
+				}
 			}
-			sx := srcCX + (float64(x)-cx)/zoom
-			dst.SetNRGBA(x, y, sampleBicubicNRGBA(orig, sx, sy))
+			dOff += 4
 		}
 	}
 	// Draw crisp loupe rim.
@@ -586,28 +1019,40 @@ func applyMagnifyRegion(dst, orig *image.NRGBA, a Annotation) {
 	}
 }
 
-func applyEraserRegion(dst, orig *image.NRGBA, a Annotation) {
-	if orig == nil {
+func applyEraserRegionOpts(dst, orig *image.NRGBA, a Annotation, origOffX, origOffY int) {
+	if dst == nil || orig == nil {
 		return
 	}
-	b := dst.Bounds().Intersect(orig.Bounds())
-	if b.Empty() {
-		return
+	db := dst.Bounds()
+	ob := orig.Bounds()
+	copyPix := func(dx, dy int) {
+		ox, oy := dx+origOffX, dy+origOffY
+		if ox < ob.Min.X || ox >= ob.Max.X || oy < ob.Min.Y || oy >= ob.Max.Y {
+			return
+		}
+		dOff := dst.PixOffset(dx, dy)
+		oOff := orig.PixOffset(ox, oy)
+		dst.Pix[dOff+0] = orig.Pix[oOff+0]
+		dst.Pix[dOff+1] = orig.Pix[oOff+1]
+		dst.Pix[dOff+2] = orig.Pix[oOff+2]
+		dst.Pix[dOff+3] = orig.Pix[oOff+3]
 	}
+
 	if a.BrushShape == BrushFreehand && len(a.Points) >= 1 {
 		rad := math.Max(5, a.StrokeWidth*0.5)
 		r2 := rad * rad
 		stampDisc := func(cx, cy float64) {
-			minX := clampInt(int(math.Floor(cx-rad)), b.Min.X, b.Max.X-1)
-			maxX := clampInt(int(math.Ceil(cx+rad)), b.Min.X, b.Max.X-1)
-			minY := clampInt(int(math.Floor(cy-rad)), b.Min.Y, b.Max.Y-1)
-			maxY := clampInt(int(math.Ceil(cy+rad)), b.Min.Y, b.Max.Y-1)
+			minX := clampInt(int(math.Floor(cx-rad)), db.Min.X, db.Max.X-1)
+			maxX := clampInt(int(math.Ceil(cx+rad)), db.Min.X, db.Max.X-1)
+			minY := clampInt(int(math.Floor(cy-rad)), db.Min.Y, db.Max.Y-1)
+			maxY := clampInt(int(math.Ceil(cy+rad)), db.Min.Y, db.Max.Y-1)
 			for y := minY; y <= maxY; y++ {
 				dy := float64(y) - cy
+				dy2 := dy * dy
 				for x := minX; x <= maxX; x++ {
 					dx := float64(x) - cx
-					if dx*dx+dy*dy <= r2 {
-						dst.SetNRGBA(x, y, orig.NRGBAAt(x, y))
+					if dx*dx+dy2 <= r2 {
+						copyPix(x, y)
 					}
 				}
 			}
@@ -625,15 +1070,19 @@ func applyEraserRegion(dst, orig *image.NRGBA, a Annotation) {
 		}
 		return
 	}
+	mask := newPreparedMask(a)
+	if !mask.valid {
+		return
+	}
 	x0, y0, x1, y1 := maskBounds(a)
-	minX := clampInt(int(math.Floor(x0)), b.Min.X, b.Max.X-1)
-	maxX := clampInt(int(math.Ceil(x1)), b.Min.X, b.Max.X-1)
-	minY := clampInt(int(math.Floor(y0)), b.Min.Y, b.Max.Y-1)
-	maxY := clampInt(int(math.Ceil(y1)), b.Min.Y, b.Max.Y-1)
+	minX := clampInt(int(math.Floor(x0)), db.Min.X, db.Max.X-1)
+	maxX := clampInt(int(math.Ceil(x1)), db.Min.X, db.Max.X-1)
+	minY := clampInt(int(math.Floor(y0)), db.Min.Y, db.Max.Y-1)
+	maxY := clampInt(int(math.Ceil(y1)), db.Min.Y, db.Max.Y-1)
 	for y := minY; y <= maxY; y++ {
 		for x := minX; x <= maxX; x++ {
-			if pointInAnnotationMask(a, x, y) {
-				dst.SetNRGBA(x, y, orig.NRGBAAt(x, y))
+			if mask.contains(x, y) {
+				copyPix(x, y)
 			}
 		}
 	}
@@ -772,55 +1221,164 @@ func drawTextAnnotation(dst *image.NRGBA, a Annotation, c color.NRGBA) {
 	drawRichTextAnnotation(dst, a, c)
 }
 
+func boxBlurMultiPassNRGBA(src *image.NRGBA, radius, passes int) *image.NRGBA {
+	if src == nil || radius <= 0 || passes <= 0 {
+		return CloneNRGBA(src)
+	}
+	if gpuOut, ok := gpuBoxBlurNRGBA(src, radius, passes); ok && gpuOut != nil {
+		return gpuOut
+	}
+	cur := src
+	for i := 0; i < passes; i++ {
+		cur = boxBlurNRGBACPU(cur, radius)
+	}
+	return cur
+}
+
 func boxBlurNRGBA(src *image.NRGBA, radius int) *image.NRGBA {
 	if src == nil || radius <= 0 {
 		return CloneNRGBA(src)
 	}
-	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	if gpuOut, ok := gpuBoxBlurNRGBA(src, radius, 1); ok && gpuOut != nil {
+		return gpuOut
+	}
+	return boxBlurNRGBACPU(src, radius)
+}
+
+func boxBlurNRGBACPU(src *image.NRGBA, radius int) *image.NRGBA {
+	if src == nil || radius <= 0 {
+		return CloneNRGBA(src)
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return CloneNRGBA(src)
+	}
 	tmp := image.NewNRGBA(image.Rect(0, 0, w, h))
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	win := 2*radius + 1
 
-	// Horizontal pass.
+	// Horizontal O(1)-per-pixel sliding-window pass (exact fixed-point reciprocal multiply for radius <= 31).
+	useRecip := radius <= 31
+	mul := ((1 << 20) + win - 1) / win
 	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var sr, sg, sb, sa, cnt int
-			for dx := -radius; dx <= radius; dx++ {
-				sx := clampInt(x+dx, 0, w-1)
-				off := src.PixOffset(src.Bounds().Min.X+sx, src.Bounds().Min.Y+y)
-				sr += int(src.Pix[off+0])
-				sg += int(src.Pix[off+1])
-				sb += int(src.Pix[off+2])
-				sa += int(src.Pix[off+3])
-				cnt++
+		srcRow := src.PixOffset(b.Min.X, b.Min.Y+y)
+		tmpRow := tmp.PixOffset(0, y)
+		firstOff := srcRow
+		sr := int(src.Pix[firstOff+0]) * (radius + 1)
+		sg := int(src.Pix[firstOff+1]) * (radius + 1)
+		sb := int(src.Pix[firstOff+2]) * (radius + 1)
+		sa := int(src.Pix[firstOff+3]) * (radius + 1)
+		for dx := 1; dx <= radius; dx++ {
+			sx := dx
+			if sx >= w {
+				sx = w - 1
 			}
-			off := tmp.PixOffset(x, y)
-			tmp.Pix[off+0] = uint8(sr / cnt)
-			tmp.Pix[off+1] = uint8(sg / cnt)
-			tmp.Pix[off+2] = uint8(sb / cnt)
-			tmp.Pix[off+3] = uint8(sa / cnt)
+			off := srcRow + sx*4
+			sr += int(src.Pix[off+0])
+			sg += int(src.Pix[off+1])
+			sb += int(src.Pix[off+2])
+			sa += int(src.Pix[off+3])
+		}
+		if useRecip {
+			for x := 0; x < w; x++ {
+				tOff := tmpRow + x*4
+				tmp.Pix[tOff+0] = uint8((sr * mul) >> 20)
+				tmp.Pix[tOff+1] = uint8((sg * mul) >> 20)
+				tmp.Pix[tOff+2] = uint8((sb * mul) >> 20)
+				tmp.Pix[tOff+3] = uint8((sa * mul) >> 20)
+
+				addX := x + radius + 1
+				if addX >= w {
+					addX = w - 1
+				}
+				remX := x - radius
+				if remX < 0 {
+					remX = 0
+				}
+				addOff := srcRow + addX*4
+				remOff := srcRow + remX*4
+				sr += int(src.Pix[addOff+0]) - int(src.Pix[remOff+0])
+				sg += int(src.Pix[addOff+1]) - int(src.Pix[remOff+1])
+				sb += int(src.Pix[addOff+2]) - int(src.Pix[remOff+2])
+				sa += int(src.Pix[addOff+3]) - int(src.Pix[remOff+3])
+			}
+		} else {
+			for x := 0; x < w; x++ {
+				tOff := tmpRow + x*4
+				tmp.Pix[tOff+0] = uint8(sr / win)
+				tmp.Pix[tOff+1] = uint8(sg / win)
+				tmp.Pix[tOff+2] = uint8(sb / win)
+				tmp.Pix[tOff+3] = uint8(sa / win)
+
+				addX := x + radius + 1
+				if addX >= w {
+					addX = w - 1
+				}
+				remX := x - radius
+				if remX < 0 {
+					remX = 0
+				}
+				addOff := srcRow + addX*4
+				remOff := srcRow + remX*4
+				sr += int(src.Pix[addOff+0]) - int(src.Pix[remOff+0])
+				sg += int(src.Pix[addOff+1]) - int(src.Pix[remOff+1])
+				sb += int(src.Pix[addOff+2]) - int(src.Pix[remOff+2])
+				sa += int(src.Pix[addOff+3]) - int(src.Pix[remOff+3])
+			}
 		}
 	}
-	// Vertical pass.
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var sr, sg, sb, sa, cnt int
-			for dy := -radius; dy <= radius; dy++ {
-				sy := clampInt(y+dy, 0, h-1)
-				off := tmp.PixOffset(x, sy)
-				sr += int(tmp.Pix[off+0])
-				sg += int(tmp.Pix[off+1])
-				sb += int(tmp.Pix[off+2])
-				sa += int(tmp.Pix[off+3])
-				cnt++
-			}
-			off := dst.PixOffset(x, y)
-			dst.Pix[off+0] = uint8(sr / cnt)
-			dst.Pix[off+1] = uint8(sg / cnt)
-			dst.Pix[off+2] = uint8(sb / cnt)
-			dst.Pix[off+3] = uint8(sa / cnt)
-		}
-	}
+
+	// Vertical pass (row-major SoA SIMD when built with GOEXPERIMENT=simd, sliding-window scalar fallback otherwise).
+	boxBlurVerticalPass(tmp, dst, radius)
 	return dst
+}
+
+func boxBlurVerticalScalar(tmp, dst *image.NRGBA, radius int) {
+	w, h := tmp.Bounds().Dx(), tmp.Bounds().Dy()
+	win := 2*radius + 1
+	tStride := tmp.Stride
+	dStride := dst.Stride
+	for x := 0; x < w; x++ {
+		colOff := x * 4
+		sr := int(tmp.Pix[colOff+0]) * (radius + 1)
+		sg := int(tmp.Pix[colOff+1]) * (radius + 1)
+		sb := int(tmp.Pix[colOff+2]) * (radius + 1)
+		sa := int(tmp.Pix[colOff+3]) * (radius + 1)
+		for dy := 1; dy <= radius; dy++ {
+			sy := dy
+			if sy >= h {
+				sy = h - 1
+			}
+			off := sy*tStride + colOff
+			sr += int(tmp.Pix[off+0])
+			sg += int(tmp.Pix[off+1])
+			sb += int(tmp.Pix[off+2])
+			sa += int(tmp.Pix[off+3])
+		}
+		for y := 0; y < h; y++ {
+			dOff := y*dStride + colOff
+			dst.Pix[dOff+0] = uint8(sr / win)
+			dst.Pix[dOff+1] = uint8(sg / win)
+			dst.Pix[dOff+2] = uint8(sb / win)
+			dst.Pix[dOff+3] = uint8(sa / win)
+
+			addY := y + radius + 1
+			if addY >= h {
+				addY = h - 1
+			}
+			remY := y - radius
+			if remY < 0 {
+				remY = 0
+			}
+			addOff := addY*tStride + colOff
+			remOff := remY*tStride + colOff
+			sr += int(tmp.Pix[addOff+0]) - int(tmp.Pix[remOff+0])
+			sg += int(tmp.Pix[addOff+1]) - int(tmp.Pix[remOff+1])
+			sb += int(tmp.Pix[addOff+2]) - int(tmp.Pix[remOff+2])
+			sa += int(tmp.Pix[addOff+3]) - int(tmp.Pix[remOff+3])
+		}
+	}
 }
 
 // Compact 5x7 ASCII bitmap font for crisp zero-dependency text, step badges, and color cards.

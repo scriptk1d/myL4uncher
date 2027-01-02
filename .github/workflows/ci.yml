@@ -195,6 +195,9 @@ jobs:
           cache: true
 
       - name: Verify go mod purity, 3-OS vet, -race contracts & 3-OS cross-compile
+        env:
+          GOEXPERIMENT: simd
+          GOFLAGS: -tags=nofakecgo
         run: |
           go mod verify
           if grep -rn '"github.com/egoist/mygo' . --include='*.go'; then
@@ -204,7 +207,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
-          CGO_ENABLED=1 go test -race -count=1 -timeout 240s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/...
+          CGO_ENABLED=1 go test -race -tags=goffi_cgo_dl -count=1 -timeout 240s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/...
           for TARGET in "linux amd64" "windows amd64" "darwin arm64"; do
             read -r GOOS_T GOARCH_T <<< "$TARGET"
             CGO_ENABLED=0 GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build -trimpath -o /dev/null ./cmd/myl4uncher
@@ -351,13 +354,18 @@ jobs:
           cache: true
 
       - name: Execute 3-OS vet, core -race suite, headless UI tests & 7-target cross-build
+        env:
+          GOEXPERIMENT: simd
+          GOFLAGS: -tags=nofakecgo
         run: |
           mkdir -p qa-artifacts
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
-          CGO_ENABLED=1 go test -race -count=1 -timeout 300s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/... | tee qa-artifacts/race-tests.log
+          CGO_ENABLED=1 go test -race -tags=goffi_cgo_dl -count=1 -timeout 300s ./pkg/... ./internal/core/... ./internal/search/... ./internal/store/... | tee qa-artifacts/race-tests.log
           CGO_ENABLED=0 go test -count=1 -timeout 300s -coverprofile=qa-artifacts/coverage.out ./... | tee qa-artifacts/unit-ui-tests.log
+          # Also verify non-SIMD scalar fallback compilation & bit-exact parity.
+          GOEXPERIMENT= CGO_ENABLED=0 go test -count=1 -timeout 120s ./pkg/screencap/... ./pkg/keepass/...
           go tool cover -func=qa-artifacts/coverage.out | tail -n 25 | tee qa-artifacts/coverage-summary.txt
           for TARGET in \
             "linux amd64" \
@@ -368,8 +376,8 @@ jobs:
             "darwin arm64" \
             "darwin amd64"; do
             read -r GOOS_T GOARCH_T <<< "$TARGET"
-            echo "=== Cross-compiling ${GOOS_T}/${GOARCH_T} ==="
-            CGO_ENABLED=0 GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build -trimpath -tags mygo_noinspector -o /dev/null ./cmd/myl4uncher
+            echo "=== Cross-compiling ${GOOS_T}/${GOARCH_T} (GOEXPERIMENT=simd) ==="
+            CGO_ENABLED=0 GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build -trimpath -tags mygo_noinspector,nofakecgo -o /dev/null ./cmd/myl4uncher
           done
           CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo build -platform linux/amd64 -o dist-ci
           ls -lh dist-ci/linux-amd64/ | tee qa-artifacts/linux-package-manifest.txt

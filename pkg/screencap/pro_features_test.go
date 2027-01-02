@@ -140,8 +140,8 @@ func TestAnnotationsProFeaturesAndRichText(t *testing.T) {
 
 	// Test Unicode CJK + Latin text with fill, custom stroke outline, and rotation
 	txtAnn := doc.Add(Annotation{
-		Tool:         ToolText,
-		X:            60, Y: 220,
+		Tool: ToolText,
+		X:    60, Y: 220,
 		Text:         "标注测试 Hello",
 		Color:        RGBAJSON{R: 255, G: 255, B: 255, A: 255},
 		Filled:       true,

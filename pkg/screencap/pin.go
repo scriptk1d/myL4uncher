@@ -1275,4 +1275,3 @@ func (m *PinManager) ReorderGroup(from, to int) bool {
 	m.notify()
 	return true
 }
-

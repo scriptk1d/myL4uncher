@@ -170,6 +170,60 @@ func TestAppendFFmpegCodecArgsPadsOddDimensions(t *testing.T) {
 	}
 }
 
+func TestAppendFFmpegCodecArgsHardwareEncoders(t *testing.T) {
+	containsPair := func(args []string, k, v string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == k && args[i+1] == v {
+				return true
+			}
+		}
+		return false
+	}
+
+	cases := []struct {
+		name      string
+		format    OutputFormat
+		caps      ffmpegEncoderCaps
+		wantCodec string
+		wantVF    string
+	}{
+		{"nvenc", FormatMP4, ffmpegEncoderCaps{mp4Codec: "h264_nvenc", mp4HWAccel: true}, "h264_nvenc", "pad=ceil(iw/2)*2:ceil(ih/2)*2"},
+		{"vaapi_mp4", FormatMP4, ffmpegEncoderCaps{mp4Codec: "h264_vaapi", vaapiDevice: "/dev/dri/renderD128", mp4HWAccel: true}, "h264_vaapi", "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12,hwupload"},
+		{"amf", FormatMP4, ffmpegEncoderCaps{mp4Codec: "h264_amf", mp4HWAccel: true}, "h264_amf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"},
+		{"qsv_mp4", FormatMP4, ffmpegEncoderCaps{mp4Codec: "h264_qsv", mp4HWAccel: true}, "h264_qsv", "pad=ceil(iw/2)*2:ceil(ih/2)*2"},
+		{"videotoolbox", FormatMP4, ffmpegEncoderCaps{mp4Codec: "h264_videotoolbox", mp4HWAccel: true}, "h264_videotoolbox", "pad=ceil(iw/2)*2:ceil(ih/2)*2"},
+		{"mf", FormatMP4, ffmpegEncoderCaps{mp4Codec: "h264_mf", mp4HWAccel: true}, "h264_mf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"},
+		{"vaapi_webm", FormatWebM, ffmpegEncoderCaps{webmCodec: "vp9_vaapi", vaapiDevice: "/dev/dri/renderD128", webmHWAccel: true}, "vp9_vaapi", "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12,hwupload"},
+		{"qsv_webm", FormatWebM, ffmpegEncoderCaps{webmCodec: "vp9_qsv", webmHWAccel: true}, "vp9_qsv", "pad=ceil(iw/2)*2:ceil(ih/2)*2"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := buildFFmpegPipeArgs(RecordOptions{Format: tc.format, Quality: QualityHigh}, 1280, 720, 30, tc.caps, "out.mp4")
+			if !containsPair(args, "-c:v", tc.wantCodec) {
+				t.Fatalf("expected -c:v %s in %v", tc.wantCodec, args)
+			}
+			if !containsPair(args, "-vf", tc.wantVF) {
+				t.Fatalf("expected -vf %s in %v", tc.wantVF, args)
+			}
+			if tc.caps.vaapiDevice != "" {
+				devIdx, inIdx := -1, -1
+				for i, a := range args {
+					if a == "-vaapi_device" {
+						devIdx = i
+					}
+					if a == "-i" {
+						inIdx = i
+					}
+				}
+				if devIdx < 0 || inIdx < 0 || devIdx > inIdx {
+					t.Fatalf("expected -vaapi_device before -i in %v", args)
+				}
+			}
+		})
+	}
+}
+
 func TestFFmpegPipeRecorderIfFFmpegInstalled(t *testing.T) {
 	if _, ok := lookupBin("ffmpeg"); !ok {
 		t.Skip("ffmpeg not installed in test environment")
