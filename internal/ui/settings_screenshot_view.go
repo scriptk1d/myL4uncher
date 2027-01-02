@@ -15,64 +15,64 @@ import (
 )
 
 type screenshotSettingsState struct {
-	autoSave          *ui.Signal[bool]
-	autoSaveDir       *ui.Signal[string]
-	autoSaveTpl       *ui.Signal[string]
-	autoSaveFmt       *ui.Signal[string]
-	quickSaveDir      *ui.Signal[string]
-	quickSaveTpl      *ui.Signal[string]
-	quickSaveFmt      *ui.Signal[string]
-	defaultUnit       *ui.Signal[string]
-	defaultDelay      *ui.Signal[string]
-	includeCursor     *ui.Signal[bool]
-	hideManualSave    *ui.Signal[bool]
-	shadowEnabled     *ui.Signal[bool]
-	shadowRadius      *ui.Signal[string]
-	shadowBorderW     *ui.Signal[string]
-	cornerRadius      *ui.Signal[string]
-	exportQuality     *ui.Signal[string]
-	textFontFamily    *ui.Signal[string]
-	fontFilter        *ui.Signal[string]
-	fontPickerOpen    *ui.Signal[bool]
-	defaultTextSize   *ui.Signal[string]
-	defaultStrokeW    *ui.Signal[string]
-	defaultOutlineW   *ui.Signal[string]
-	historyMaxItems   *ui.Signal[string]
-	autoDetectQR      *ui.Signal[bool]
-	autoDetectWin     *ui.Signal[bool]
-	thumbW            *ui.Signal[string]
-	thumbH            *ui.Signal[string]
-	pinAllWS          *ui.Signal[bool]
-	extCmd            *ui.Signal[string]
-	magEnabled        *ui.Signal[bool]
-	magStyle          *ui.Signal[string]
-	magZoom           *ui.Signal[string]
-	magSize           *ui.Signal[string]
-	magGrid           *ui.Signal[bool]
-	magCrosshair      *ui.Signal[bool]
-	magColorFmt       *ui.Signal[string]
-	hcEnabled         *ui.Signal[bool]
-	hcDwellMs         *ui.Signal[string]
-	hcTopLeft         *ui.Signal[string]
-	hcTopRight        *ui.Signal[string]
-	hcBottomLeft      *ui.Signal[string]
-	hcBottomRight     *ui.Signal[string]
-	recSaveDir        *ui.Signal[string]
-	recFormat         *ui.Signal[string]
-	recFPS            *ui.Signal[string]
-	recQuality        *ui.Signal[string]
-	recDelay          *ui.Signal[string]
-	recCursor         *ui.Signal[bool]
-	recAudio          *ui.Signal[bool]
-	recBackend        *ui.Signal[string]
-	recShowHUD        *ui.Signal[bool]
-	palPenCount       *ui.Signal[int]
-	palAddHex         *ui.Signal[string]
-	palShareJSON      *ui.Signal[string]
-	palRev            *ui.Signal[uint64]
-	ignoreScope       *ui.Signal[string]
-	ignoreAppsInput   *ui.Signal[string]
-	ignoreRev         *ui.Signal[uint64]
+	autoSave        *ui.Signal[bool]
+	autoSaveDir     *ui.Signal[string]
+	autoSaveTpl     *ui.Signal[string]
+	autoSaveFmt     *ui.Signal[string]
+	quickSaveDir    *ui.Signal[string]
+	quickSaveTpl    *ui.Signal[string]
+	quickSaveFmt    *ui.Signal[string]
+	defaultUnit     *ui.Signal[string]
+	defaultDelay    *ui.Signal[string]
+	includeCursor   *ui.Signal[bool]
+	hideManualSave  *ui.Signal[bool]
+	shadowEnabled   *ui.Signal[bool]
+	shadowRadius    *ui.Signal[string]
+	shadowBorderW   *ui.Signal[string]
+	cornerRadius    *ui.Signal[string]
+	exportQuality   *ui.Signal[string]
+	textFontFamily  *ui.Signal[string]
+	fontFilter      *ui.Signal[string]
+	fontPickerOpen  *ui.Signal[bool]
+	defaultTextSize *ui.Signal[string]
+	defaultStrokeW  *ui.Signal[string]
+	defaultOutlineW *ui.Signal[string]
+	historyMaxItems *ui.Signal[string]
+	autoDetectQR    *ui.Signal[bool]
+	autoDetectWin   *ui.Signal[bool]
+	thumbW          *ui.Signal[string]
+	thumbH          *ui.Signal[string]
+	pinAllWS        *ui.Signal[bool]
+	extCmd          *ui.Signal[string]
+	magEnabled      *ui.Signal[bool]
+	magStyle        *ui.Signal[string]
+	magZoom         *ui.Signal[string]
+	magSize         *ui.Signal[string]
+	magGrid         *ui.Signal[bool]
+	magCrosshair    *ui.Signal[bool]
+	magColorFmt     *ui.Signal[string]
+	hcEnabled       *ui.Signal[bool]
+	hcDwellMs       *ui.Signal[string]
+	hcTopLeft       *ui.Signal[string]
+	hcTopRight      *ui.Signal[string]
+	hcBottomLeft    *ui.Signal[string]
+	hcBottomRight   *ui.Signal[string]
+	recSaveDir      *ui.Signal[string]
+	recFormat       *ui.Signal[string]
+	recFPS          *ui.Signal[string]
+	recQuality      *ui.Signal[string]
+	recDelay        *ui.Signal[string]
+	recCursor       *ui.Signal[bool]
+	recAudio        *ui.Signal[bool]
+	recBackend      *ui.Signal[string]
+	recShowHUD      *ui.Signal[bool]
+	palPenCount     *ui.Signal[int]
+	palAddHex       *ui.Signal[string]
+	palShareJSON    *ui.Signal[string]
+	palRev          *ui.Signal[uint64]
+	ignoreScope     *ui.Signal[string]
+	ignoreAppsInput *ui.Signal[string]
+	ignoreRev       *ui.Signal[uint64]
 }
 
 func newScreenshotSettingsState(cfg store.Config) screenshotSettingsState {
@@ -97,64 +97,64 @@ func newScreenshotSettingsState(cfg store.Config) screenshotSettingsState {
 		qualStr = "95"
 	}
 	return screenshotSettingsState{
-		autoSave:          ui.NewSignal(sc.AutoSave),
-		autoSaveDir:       ui.NewSignal(sc.AutoSaveDir),
-		autoSaveTpl:       ui.NewSignal(sc.AutoSaveTemplate),
-		autoSaveFmt:       ui.NewSignal(sc.AutoSaveFormat),
-		quickSaveDir:      ui.NewSignal(cfg.ScreenshotSaveDir),
-		quickSaveTpl:      ui.NewSignal(sc.QuickSaveTemplate),
-		quickSaveFmt:      ui.NewSignal(sc.QuickSaveFormat),
-		defaultUnit:       ui.NewSignal(sc.DefaultUnit),
-		defaultDelay:      ui.NewSignal(strconv.Itoa(sc.DefaultDelaySec)),
-		includeCursor:     ui.NewSignal(sc.IncludeCursor),
-		hideManualSave:    ui.NewSignal(sc.HideOnManualSave),
-		shadowEnabled:     ui.NewSignal(sc.ShadowEnabled),
-		shadowRadius:      ui.NewSignal(strconv.Itoa(sc.ShadowRadius)),
-		shadowBorderW:     ui.NewSignal(strconv.Itoa(sc.ShadowBorderWidth)),
-		cornerRadius:      ui.NewSignal(strconv.Itoa(sc.CornerRadius)),
-		exportQuality:     ui.NewSignal(qualStr),
-		textFontFamily:    ui.NewSignal(fontFam),
-		fontFilter:        ui.NewSignal(""),
-		fontPickerOpen:    ui.NewSignal(false),
-		defaultTextSize:   ui.NewSignal(strconv.Itoa(sc.DefaultTextSize)),
-		defaultStrokeW:    ui.NewSignal(strconv.Itoa(sc.DefaultStrokeWidth)),
-		defaultOutlineW:   ui.NewSignal(strconv.Itoa(sc.DefaultOutlineWidth)),
-		historyMaxItems:   ui.NewSignal(strconv.Itoa(sc.HistoryMaxItems)),
-		autoDetectQR:      ui.NewSignal(sc.AutoDetectQR),
-		autoDetectWin:     ui.NewSignal(sc.AutoDetectWindows),
-		thumbW:            ui.NewSignal(strconv.Itoa(sc.DefaultThumbW)),
-		thumbH:            ui.NewSignal(strconv.Itoa(sc.DefaultThumbH)),
-		pinAllWS:          ui.NewSignal(sc.PinAllWorkspaces),
-		extCmd:            ui.NewSignal(cfg.ScreenshotExtCmd),
-		magEnabled:        ui.NewSignal(sc.Magnifier.Enabled),
-		magStyle:          ui.NewSignal(sc.Magnifier.Style),
-		magZoom:           ui.NewSignal(strconv.Itoa(sc.Magnifier.Zoom)),
-		magSize:           ui.NewSignal(strconv.Itoa(sc.Magnifier.Size)),
-		magGrid:           ui.NewSignal(sc.Magnifier.ShowGrid),
-		magCrosshair:      ui.NewSignal(sc.Magnifier.ShowCrosshair),
-		magColorFmt:       ui.NewSignal(sc.Magnifier.ColorFormat),
-		hcEnabled:         ui.NewSignal(hc.Enabled),
-		hcDwellMs:         ui.NewSignal(strconv.Itoa(hc.DwellMs)),
-		hcTopLeft:         ui.NewSignal(hc.TopLeft),
-		hcTopRight:        ui.NewSignal(hc.TopRight),
-		hcBottomLeft:      ui.NewSignal(hc.BottomLeft),
-		hcBottomRight:     ui.NewSignal(hc.BottomRight),
-		recSaveDir:        ui.NewSignal(cfg.ScreenRecSaveDir),
-		recFormat:         ui.NewSignal(rc.DefaultFormat),
-		recFPS:            ui.NewSignal(strconv.Itoa(rc.DefaultFPS)),
-		recQuality:        ui.NewSignal(rc.DefaultQuality),
-		recDelay:          ui.NewSignal(strconv.Itoa(rc.DefaultDelaySec)),
-		recCursor:         ui.NewSignal(rc.IncludeCursor),
-		recAudio:          ui.NewSignal(rc.RecordAudio),
-		recBackend:        ui.NewSignal(rc.BackendPreference),
-		recShowHUD:        ui.NewSignal(rc.ShowFloatingHUD),
-		palPenCount:       ui.NewSignal(penCount),
-		palAddHex:         ui.NewSignal("#38BDF8"),
-		palShareJSON:      ui.NewSignal(""),
-		palRev:            ui.NewSignal[uint64](1),
-		ignoreScope:       ui.NewSignal("*"),
-		ignoreAppsInput:   ui.NewSignal(strings.Join(cfg.ShortcutIgnoreApps["*"], ", ")),
-		ignoreRev:         ui.NewSignal[uint64](1),
+		autoSave:        ui.NewSignal(sc.AutoSave),
+		autoSaveDir:     ui.NewSignal(sc.AutoSaveDir),
+		autoSaveTpl:     ui.NewSignal(sc.AutoSaveTemplate),
+		autoSaveFmt:     ui.NewSignal(sc.AutoSaveFormat),
+		quickSaveDir:    ui.NewSignal(cfg.ScreenshotSaveDir),
+		quickSaveTpl:    ui.NewSignal(sc.QuickSaveTemplate),
+		quickSaveFmt:    ui.NewSignal(sc.QuickSaveFormat),
+		defaultUnit:     ui.NewSignal(sc.DefaultUnit),
+		defaultDelay:    ui.NewSignal(strconv.Itoa(sc.DefaultDelaySec)),
+		includeCursor:   ui.NewSignal(sc.IncludeCursor),
+		hideManualSave:  ui.NewSignal(sc.HideOnManualSave),
+		shadowEnabled:   ui.NewSignal(sc.ShadowEnabled),
+		shadowRadius:    ui.NewSignal(strconv.Itoa(sc.ShadowRadius)),
+		shadowBorderW:   ui.NewSignal(strconv.Itoa(sc.ShadowBorderWidth)),
+		cornerRadius:    ui.NewSignal(strconv.Itoa(sc.CornerRadius)),
+		exportQuality:   ui.NewSignal(qualStr),
+		textFontFamily:  ui.NewSignal(fontFam),
+		fontFilter:      ui.NewSignal(""),
+		fontPickerOpen:  ui.NewSignal(false),
+		defaultTextSize: ui.NewSignal(strconv.Itoa(sc.DefaultTextSize)),
+		defaultStrokeW:  ui.NewSignal(strconv.Itoa(sc.DefaultStrokeWidth)),
+		defaultOutlineW: ui.NewSignal(strconv.Itoa(sc.DefaultOutlineWidth)),
+		historyMaxItems: ui.NewSignal(strconv.Itoa(sc.HistoryMaxItems)),
+		autoDetectQR:    ui.NewSignal(sc.AutoDetectQR),
+		autoDetectWin:   ui.NewSignal(sc.AutoDetectWindows),
+		thumbW:          ui.NewSignal(strconv.Itoa(sc.DefaultThumbW)),
+		thumbH:          ui.NewSignal(strconv.Itoa(sc.DefaultThumbH)),
+		pinAllWS:        ui.NewSignal(sc.PinAllWorkspaces),
+		extCmd:          ui.NewSignal(cfg.ScreenshotExtCmd),
+		magEnabled:      ui.NewSignal(sc.Magnifier.Enabled),
+		magStyle:        ui.NewSignal(sc.Magnifier.Style),
+		magZoom:         ui.NewSignal(strconv.Itoa(sc.Magnifier.Zoom)),
+		magSize:         ui.NewSignal(strconv.Itoa(sc.Magnifier.Size)),
+		magGrid:         ui.NewSignal(sc.Magnifier.ShowGrid),
+		magCrosshair:    ui.NewSignal(sc.Magnifier.ShowCrosshair),
+		magColorFmt:     ui.NewSignal(sc.Magnifier.ColorFormat),
+		hcEnabled:       ui.NewSignal(hc.Enabled),
+		hcDwellMs:       ui.NewSignal(strconv.Itoa(hc.DwellMs)),
+		hcTopLeft:       ui.NewSignal(hc.TopLeft),
+		hcTopRight:      ui.NewSignal(hc.TopRight),
+		hcBottomLeft:    ui.NewSignal(hc.BottomLeft),
+		hcBottomRight:   ui.NewSignal(hc.BottomRight),
+		recSaveDir:      ui.NewSignal(cfg.ScreenRecSaveDir),
+		recFormat:       ui.NewSignal(rc.DefaultFormat),
+		recFPS:          ui.NewSignal(strconv.Itoa(rc.DefaultFPS)),
+		recQuality:      ui.NewSignal(rc.DefaultQuality),
+		recDelay:        ui.NewSignal(strconv.Itoa(rc.DefaultDelaySec)),
+		recCursor:       ui.NewSignal(rc.IncludeCursor),
+		recAudio:        ui.NewSignal(rc.RecordAudio),
+		recBackend:      ui.NewSignal(rc.BackendPreference),
+		recShowHUD:      ui.NewSignal(rc.ShowFloatingHUD),
+		palPenCount:     ui.NewSignal(penCount),
+		palAddHex:       ui.NewSignal("#38BDF8"),
+		palShareJSON:    ui.NewSignal(""),
+		palRev:          ui.NewSignal[uint64](1),
+		ignoreScope:     ui.NewSignal("*"),
+		ignoreAppsInput: ui.NewSignal(strings.Join(cfg.ShortcutIgnoreApps["*"], ", ")),
+		ignoreRev:       ui.NewSignal[uint64](1),
 	}
 }
 
@@ -284,7 +284,10 @@ func (sc *SettingsController) installScreenshotWatchers() {
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.IncludeCursor = v })
 	})
 	watchChange(st.recAudio.Get, func(v, _ bool) {
-		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.RecordAudio = v })
+		_ = sc.cfgStore.Update(func(c *store.Config) {
+			c.ScreenRec.RecordAudio = v
+			c.ScreenRec.RecordSystemAudio = v
+		})
 	})
 	watchChange(st.recBackend.Get, func(v, _ string) {
 		_ = sc.cfgStore.Update(func(c *store.Config) { c.ScreenRec.BackendPreference = v })
@@ -654,9 +657,9 @@ func (sc *SettingsController) renderScreenshotPage(c *ui.Context) {
 		})
 		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Text(i18n.TFunc("默认格式", "Format")).Style(s.FontSize(12))
-			ui.Select(st.recFormat, []string{"mp4", "gif", "webm"}).Label("Rec Format").Style(s.Width(82), uikit.SquareControl)
+			ui.Select(st.recFormat, []string{"mkv", "mp4", "mov", "webm", "gif"}).Label("Rec Format").Style(s.Width(82), uikit.SquareControl)
 			ui.Text(i18n.TFunc("帧率(FPS)", "FPS")).Style(s.FontSize(12))
-			ui.Select(st.recFPS, []string{"10", "15", "24", "30", "60"}).Label("Rec FPS").Style(s.Width(72), uikit.SquareControl)
+			ui.Select(st.recFPS, []string{"15", "24", "30", "60", "120"}).Label("Rec FPS").Style(s.Width(72), uikit.SquareControl)
 			ui.Text(i18n.TFunc("画质", "Quality")).Style(s.FontSize(12))
 			ui.SelectNamed(st.recQuality, []string{"low", "medium", "high"}, func(v string) string {
 				switch v {

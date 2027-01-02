@@ -142,6 +142,8 @@ func (h *recOverlayHost) SetBackdrop(img *image.NRGBA) {
 	var bmp *ui.Bitmap
 	if img != nil {
 		bmp = ui.NewBitmap(img)
+		srcRef := img
+		bmp.ReleasePixelsWith(func() (image.Image, error) { return srcRef, nil })
 	}
 	h.bgSnapMu.Lock()
 	h.bgSnap = img
@@ -1249,9 +1251,11 @@ func (h *recOverlayHost) closeMain() {
 	h.canvasReady = false
 	h.repaintPending = false
 	h.mu.Unlock()
+	h.SetBackdrop(nil)
 	if w != nil && !w.IsDestroyed() {
 		w.Close()
 	}
+	reclaimMemorySoon(350 * time.Millisecond)
 }
 
 func (h *recOverlayHost) toggleMain() {
@@ -1308,6 +1312,8 @@ func (h *recOverlayHost) toggleMain() {
 			h.repaintPending = false
 		}
 		h.mu.Unlock()
+		h.SetBackdrop(nil)
+		reclaimMemorySoon(350 * time.Millisecond)
 	})
 	h.mu.Lock()
 	h.win = win
@@ -1450,8 +1456,8 @@ func (h *recHudHost) ensureOpenMain() {
 
 	win := desktop.NewWindow(desktop.WindowOptions{
 		Title:         "myL4uncher Recording HUD",
-		Width:         470,
-		Height:        42,
+		Width:         580,
+		Height:        44,
 		Frameless:     true,
 		DisableShadow: true,
 		AlwaysOnTop:   true,
@@ -1466,7 +1472,7 @@ func (h *recHudHost) ensureOpenMain() {
 		win.SetVisibleOnAllWorkspaces(true)
 	}
 	if disp := desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint()); disp.Bounds.Width > 0 {
-		x := disp.Bounds.X + max(0, (disp.Bounds.Width-470)/2)
+		x := disp.Bounds.X + max(0, (disp.Bounds.Width-580)/2)
 		y := disp.Bounds.Y + 14
 		win.SetPosition(x, y)
 	}
@@ -1509,6 +1515,15 @@ func (h *recHudHost) Close() {
 	})
 }
 
+func (h *recHudHost) cleanupOverlayAndAnnotations() {
+	if h.overlay != nil {
+		if h.overlay.layer != nil {
+			h.overlay.layer.Clear()
+		}
+		go h.overlay.Close()
+	}
+}
+
 func (h *recHudHost) buildView() func() {
 	return func() {
 		defer safeRecover("recHudHost.buildView")
@@ -1540,11 +1555,29 @@ func (h *recHudHost) buildView() func() {
 					label = i18n.T("正在停止并保存…", "Stopping & saving…")
 					tone = components.ToneAccent
 				default:
-					label = fmt.Sprintf("● %s · %df", formatHudDuration(snap.Elapsed), snap.FrameCount)
-					tone = components.ToneDanger
+					if snap.ReplayActive {
+						label = fmt.Sprintf("↺ %s %s", i18n.T("回放缓存", "REPLAY"), formatHudDuration(snap.Elapsed))
+						tone = components.ToneAccent
+					} else {
+						label = fmt.Sprintf("● %s · %df", formatHudDuration(snap.Elapsed), snap.FrameCount)
+						tone = components.ToneDanger
+					}
 				}
 				uikit.StatusBadge(label, tone)
+				if snap.AudioSummary != "" {
+					uikit.StatusBadge("♪ "+snap.AudioSummary, components.ToneSuccess)
+				}
 				ui.Box().Style(s.Grow(1))
+				if snap.ReplayActive && !isFinalizing {
+					uikit.SecondaryButtonSM(i18n.T("存回放", "Save Replay"), func() {
+						if h.rec != nil {
+							go func() {
+								defer safeRecover("recHudHost.SaveReplay")
+								_, _ = h.rec.SaveReplay()
+							}()
+						}
+					})
+				}
 				if snap.CanPauseResume && !isFinalizing {
 					if snap.State == pkgrec.StatePaused {
 						uikit.ChipButton(i18n.T("继续", "Resume"), "", false, func() {
@@ -1574,6 +1607,7 @@ func (h *recHudHost) buildView() func() {
 				}
 				if !isFinalizing {
 					uikit.PrimaryButtonSM(i18n.T("停止", "Stop"), func() {
+						h.cleanupOverlayAndAnnotations()
 						if h.rec != nil {
 							go func() {
 								defer safeRecover("recHudHost.Stop")
@@ -1581,15 +1615,20 @@ func (h *recHudHost) buildView() func() {
 							}()
 						}
 					})
-					uikit.DangerButtonSM(i18n.T("取消", "Cancel"), func() {
-						if h.rec != nil {
-							go func() {
-								defer safeRecover("recHudHost.Cancel")
-								h.rec.Cancel()
-							}()
-						}
-					})
 				}
+				cancelLbl := i18n.T("取消", "Cancel")
+				if isFinalizing {
+					cancelLbl = i18n.T("强制停止", "Force Stop")
+				}
+				uikit.DangerButtonSM(cancelLbl, func() {
+					h.cleanupOverlayAndAnnotations()
+					if h.rec != nil {
+						go func() {
+							defer safeRecover("recHudHost.Cancel")
+							h.rec.Cancel()
+						}()
+					}
+				})
 			})
 		})
 	}

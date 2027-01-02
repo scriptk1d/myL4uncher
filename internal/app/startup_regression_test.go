@@ -233,3 +233,27 @@ func TestPinWindowHost_DismissMarksPinHidden(t *testing.T) {
 		t.Fatal("expected dismissPin to mark PinItem.Visible=false in PinManager")
 	}
 }
+
+func TestSnipHotkeyFallbackWhenF1Occupied(t *testing.T) {
+	t.Setenv("MYL4UNCHER_DATA_DIR", t.TempDir())
+	launcher := newApplication(false)
+	launcher.waylandSession = false
+	launcher.registerShortcutFn = func(accel string, _ desktop.GlobalShortcutOptions, _ func()) error {
+		if accel == "F1" {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	launcher.unregisterShortcutFn = func(string) {}
+	launcher.unregisterAllShortFn = func() {}
+
+	cfg := launcher.cfgStore.Get()
+	launcher.registerInitialHotkeys(cfg)
+
+	if got := launcher.activeToolKeys["screenshot.snip"]; got != "Alt+F1" {
+		t.Fatalf("expected fallback screenshot.snip hotkey Alt+F1 when F1 is occupied, got %q", got)
+	}
+	if launcher.portalHotkeyNote == "" {
+		t.Fatal("expected non-empty hotkey fallback notice when F1 is occupied")
+	}
+}

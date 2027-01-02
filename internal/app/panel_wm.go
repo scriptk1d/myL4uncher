@@ -486,6 +486,7 @@ func (a *Application) hideMainPanel() {
 			a.panelPres.SyncRule(tx, ty, true)
 		}
 	}
+	reclaimMemorySoon(800 * time.Millisecond)
 }
 
 func (a *Application) hideSuperPanel() {

@@ -112,13 +112,9 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-func savePinAssetPNG(assetsDir string, img *image.NRGBA) (string, error) {
-	if img == nil {
+func savePinAssetRawPNG(assetsDir string, data []byte) (string, error) {
+	if len(data) == 0 {
 		return "", nil
-	}
-	data, err := EncodePNG(img)
-	if err != nil {
-		return "", err
 	}
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:16])
@@ -129,6 +125,17 @@ func savePinAssetPNG(assetsDir string, img *image.NRGBA) (string, error) {
 		}
 	}
 	return hash, nil
+}
+
+func savePinAssetPNG(assetsDir string, img *image.NRGBA) (string, error) {
+	if img == nil {
+		return "", nil
+	}
+	data, err := EncodePNG(img)
+	if err != nil {
+		return "", err
+	}
+	return savePinAssetRawPNG(assetsDir, data)
 }
 
 func loadPinAssetPNG(assetsDir, hash string) (*image.NRGBA, error) {
@@ -238,6 +245,12 @@ func (m *PinManager) SaveBackup(dir string) error {
 				}
 				rec.FrameDelaysMS = append(rec.FrameDelaysMS, ms)
 			}
+		} else if len(it.closedPNG) > 0 {
+			h, err := savePinAssetRawPNG(assetsDir, it.closedPNG)
+			if err != nil {
+				return rec, err
+			}
+			rec.AssetHash = h
 		} else if it.SourceImage != nil {
 			h, err := savePinAssetPNG(assetsDir, it.SourceImage)
 			if err != nil {
@@ -245,10 +258,16 @@ func (m *PinManager) SaveBackup(dir string) error {
 			}
 			rec.AssetHash = h
 		}
+		var anns []Annotation
 		if it.Doc != nil && len(it.Doc.Annotations) > 0 {
+			anns = it.Doc.Annotations
+		} else if len(it.closedAnns) > 0 {
+			anns = it.closedAnns
+		}
+		if len(anns) > 0 {
 			docData, err := json.MarshalIndent(persistedDocFile{
 				Version:     1,
-				Annotations: it.Doc.Annotations,
+				Annotations: anns,
 			}, "", "  ")
 			if err == nil {
 				_ = writeFileAtomic(filepath.Join(docsDir, it.ID+".json"), docData)
@@ -358,7 +377,7 @@ func (m *PinManager) RestoreBackup(dir string, displays []image.Rectangle) (rest
 		return 0, warnings, jErr
 	}
 
-	decodeRec := func(rec persistedPinRecord) (*PinItem, bool) {
+	decodeRec := func(rec persistedPinRecord, isClosed bool) (*PinItem, bool) {
 		it := &PinItem{
 			ID:            rec.ID,
 			Kind:          rec.Kind,
@@ -437,20 +456,33 @@ func (m *PinManager) RestoreBackup(dir string, displays []image.Rectangle) (rest
 			it.SourceImage = CloneNRGBA(it.Frames[0])
 		default:
 			if rec.AssetHash != "" {
-				img, lErr := loadPinAssetPNG(assetsDir, rec.AssetHash)
-				if lErr != nil {
-					warnings = append(warnings, fmt.Sprintf("missing image asset %s for %s", rec.AssetHash, it.ID))
-					return nil, false
+				if isClosed && it.Kind == PinImage {
+					rawPNG, lErr := os.ReadFile(filepath.Join(assetsDir, rec.AssetHash+".png"))
+					if lErr != nil || len(rawPNG) == 0 {
+						warnings = append(warnings, fmt.Sprintf("missing image asset %s for %s", rec.AssetHash, it.ID))
+						return nil, false
+					}
+					it.closedPNG = rawPNG
+				} else {
+					img, lErr := loadPinAssetPNG(assetsDir, rec.AssetHash)
+					if lErr != nil {
+						warnings = append(warnings, fmt.Sprintf("missing image asset %s for %s", rec.AssetHash, it.ID))
+						return nil, false
+					}
+					it.SourceImage = img
 				}
-				it.SourceImage = img
 			}
 		}
 		if rawDoc, dErr := os.ReadFile(filepath.Join(docsDir, it.ID+".json")); dErr == nil {
 			var df persistedDocFile
 			if json.Unmarshal(rawDoc, &df) == nil && len(df.Annotations) > 0 {
-				doc := NewDocument(it.rawBaseImage())
-				doc.Annotations = df.Annotations
-				it.Doc = doc
+				if isClosed && len(it.closedPNG) > 0 {
+					it.closedAnns = df.Annotations
+				} else {
+					doc := NewDocument(it.rawBaseImage())
+					doc.Annotations = df.Annotations
+					it.Doc = doc
+				}
 			}
 		}
 		clampPinToDisplays(it, displays)
@@ -459,14 +491,14 @@ func (m *PinManager) RestoreBackup(dir string, displays []image.Rectangle) (rest
 
 	var items []*PinItem
 	for _, rec := range pf.Items {
-		if it, ok := decodeRec(rec); ok {
+		if it, ok := decodeRec(rec, false); ok {
 			items = append(items, it)
 			restored++
 		}
 	}
 	var closed []*PinItem
 	for _, rec := range pf.Closed {
-		if it, ok := decodeRec(rec); ok {
+		if it, ok := decodeRec(rec, true); ok {
 			closed = append(closed, it)
 		}
 	}

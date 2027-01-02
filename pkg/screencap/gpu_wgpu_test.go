@@ -88,4 +88,63 @@ func TestGPUComputeParityAndFallback(t *testing.T) {
 			t.Fatalf("InvertColors mismatch at byte %d: got %d want %d", i, gotInv.Pix[i], wantInv.Pix[i])
 		}
 	}
+	ReleaseIdleGPUBuffers()
+}
+
+func TestClosedPinQueueCompactsToPNGAndRestores(t *testing.T) {
+	pm := NewPinManager()
+	img := image.NewNRGBA(image.Rect(0, 0, 640, 480))
+	for y := 0; y < 480; y++ {
+		for x := 0; x < 640; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x % 251), G: uint8(y % 251), B: 140, A: 255})
+		}
+	}
+	it := pm.AddImagePin("mem-test", img)
+	it.Document().Add(Annotation{Tool: ToolRect, X: 20, Y: 20, W: 100, H: 80})
+
+	if !pm.ClosePin(it.ID) {
+		t.Fatal("expected ClosePin to succeed")
+	}
+	pm.mu.RLock()
+	if len(pm.closedQueue) != 1 {
+		pm.mu.RUnlock()
+		t.Fatalf("expected 1 closed pin, got %d", len(pm.closedQueue))
+	}
+	closedItem := pm.closedQueue[0]
+	if closedItem.SourceImage != nil || closedItem.Doc != nil {
+		pm.mu.RUnlock()
+		t.Fatal("expected closed pin to drop uncompressed SourceImage and Doc to save RAM")
+	}
+	if len(closedItem.closedPNG) == 0 || len(closedItem.closedPNG) >= len(img.Pix)/2 {
+		pm.mu.RUnlock()
+		t.Fatalf("expected compact closedPNG bytes, got %d (raw=%d)", len(closedItem.closedPNG), len(img.Pix))
+	}
+	pm.mu.RUnlock()
+
+	// Verify SaveBackup + RestoreBackup keeps closed pins compacted without decoding raw RGBA on startup.
+	dir := t.TempDir()
+	if err := pm.SaveBackup(dir); err != nil {
+		t.Fatalf("SaveBackup failed: %v", err)
+	}
+	pm2 := NewPinManager()
+	if _, _, err := pm2.RestoreBackup(dir, nil); err != nil {
+		t.Fatalf("RestoreBackup failed: %v", err)
+	}
+	pm2.mu.RLock()
+	if len(pm2.closedQueue) != 1 || pm2.closedQueue[0].SourceImage != nil || len(pm2.closedQueue[0].closedPNG) == 0 {
+		pm2.mu.RUnlock()
+		t.Fatal("expected RestoreBackup to keep closed queue compacted as PNG bytes")
+	}
+	pm2.mu.RUnlock()
+
+	restored := pm2.RestoreLastClosed()
+	if restored == nil || restored.SourceImage == nil {
+		t.Fatal("expected RestoreLastClosed to transparently decode SourceImage")
+	}
+	if restored.SourceImage.Bounds().Dx() != 640 || restored.SourceImage.Bounds().Dy() != 480 {
+		t.Fatalf("unexpected restored dimensions: %v", restored.SourceImage.Bounds())
+	}
+	if restored.Doc == nil || len(restored.Doc.Annotations) != 1 {
+		t.Fatalf("expected restored annotation preserved, got doc=%v", restored.Doc)
+	}
 }

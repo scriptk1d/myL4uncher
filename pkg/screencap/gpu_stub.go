@@ -9,6 +9,9 @@ func GPUInfo() GPUComputeInfo {
 	return GPUComputeInfo{}
 }
 
+// ReleaseIdleGPUBuffers is a no-op on targets without WebGPU compute.
+func ReleaseIdleGPUBuffers() {}
+
 func gpuBoxBlurNRGBA(_ *image.NRGBA, _, _ int) (*image.NRGBA, bool) {
 	return nil, false
 }

@@ -118,6 +118,7 @@ func (cs *clipSession) Close() {
 		cs.unsub()
 		cs.unsub = nil
 	}
+	cs.bitmaps = make(map[string]*ui.Bitmap)
 }
 
 func (cs *clipSession) refreshSignal() {
@@ -601,9 +602,21 @@ func (cs *clipSession) loadBitmap(entry store.ClipEntry) *ui.Bitmap {
 	if err != nil {
 		return nil
 	}
-	bmp, err := ui.DecodeBitmap(data)
+	bmp, err := ui.DecodeBitmapScaled(data, 640)
 	if err != nil || bmp == nil {
 		return nil
+	}
+	bmp.ReleasePixels()
+	if len(cs.bitmaps) >= 12 {
+		curID := cs.chosenID.Peek()
+		for id := range cs.bitmaps {
+			if id != curID {
+				delete(cs.bitmaps, id)
+				if len(cs.bitmaps) < 12 {
+					break
+				}
+			}
+		}
 	}
 	cs.bitmaps[entry.ID] = bmp
 	return bmp

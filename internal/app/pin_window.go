@@ -1021,6 +1021,13 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		if needRebuild {
 			unscaled := item.DisplayUnscaledImage()
 			bmp = ui.NewBitmap(unscaled)
+			itemID := item.ID
+			bmp.ReleasePixelsWith(func() (image.Image, error) {
+				if cur := h.pm.Get(itemID); cur != nil {
+					return cur.DisplayUnscaledImage(), nil
+				}
+				return nil, nil
+			})
 			baseW, baseH = unscaled.Bounds().Dx(), unscaled.Bounds().Dy()
 			fp.bmpMu.Lock()
 			fp.bmp = bmp
@@ -1082,6 +1089,13 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 
 	unscaled := item.DisplayUnscaledImage()
 	bmp = ui.NewBitmap(unscaled)
+	itemID := item.ID
+	bmp.ReleasePixelsWith(func() (image.Image, error) {
+		if cur := h.pm.Get(itemID); cur != nil {
+			return cur.DisplayUnscaledImage(), nil
+		}
+		return nil, nil
+	})
 	baseW, baseH = unscaled.Bounds().Dx(), unscaled.Bounds().Dy()
 	hasAlpha = screencap.HasTransparency(unscaled)
 	w, hgt := computePinLogicalSize(item, baseW, baseH)
@@ -1168,6 +1182,10 @@ func (h *pinWindowHost) OpenOrSyncPin(item *screencap.PinItem) {
 		delete(h.wins, id)
 		delete(h.opening, id)
 		h.mu.Unlock()
+		fp.bmpMu.Lock()
+		fp.bmp = nil
+		fp.bmpMu.Unlock()
+		reclaimMemorySoon(400 * time.Millisecond)
 	})
 
 	fp.win = win
@@ -1185,8 +1203,14 @@ func (h *pinWindowHost) ClosePin(id string) {
 	delete(h.wins, id)
 	delete(h.opening, id)
 	h.mu.Unlock()
-	if fp != nil && fp.win != nil && !fp.win.IsDestroyed() {
-		fp.win.Close()
+	if fp != nil {
+		fp.bmpMu.Lock()
+		fp.bmp = nil
+		fp.bmpMu.Unlock()
+		if fp.win != nil && !fp.win.IsDestroyed() {
+			fp.win.Close()
+		}
+		reclaimMemorySoon(400 * time.Millisecond)
 	}
 }
 

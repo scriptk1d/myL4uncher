@@ -54,6 +54,30 @@ type workerRecordOptions struct {
 	OutputDir         string                `json:"output_dir"`
 	NameTemplate      string                `json:"name_template"`
 	BackendPreference string                `json:"backend_preference,omitempty"`
+
+	// Studio encoder, output scaling, auto-remux, and replay buffer fields.
+	VideoEncoder     string `json:"video_encoder,omitempty"`
+	RateControl      string `json:"rate_control,omitempty"`
+	CRF              int    `json:"crf,omitempty"`
+	VideoBitrateKbps int    `json:"video_bitrate_kbps,omitempty"`
+	KeyframeSec      int    `json:"keyframe_sec,omitempty"`
+	EncoderPreset    string `json:"encoder_preset,omitempty"`
+	OutputResolution string `json:"output_resolution,omitempty"`
+	ScaleFilter      string `json:"scale_filter,omitempty"`
+	AutoRemuxMP4     bool   `json:"auto_remux_mp4,omitempty"`
+	ReplayBufferSec  int    `json:"replay_buffer_sec,omitempty"`
+
+	// Studio dual-track audio mixer fields.
+	RecordSystemAudio bool    `json:"record_system_audio,omitempty"`
+	SystemAudioDevice string  `json:"system_audio_device,omitempty"`
+	SystemAudioGainDB float64 `json:"system_audio_gain_db,omitempty"`
+	RecordMicAudio    bool    `json:"record_mic_audio,omitempty"`
+	MicAudioDevice    string  `json:"mic_audio_device,omitempty"`
+	MicAudioGainDB    float64 `json:"mic_audio_gain_db,omitempty"`
+	MicNoiseSuppress  bool    `json:"mic_noise_suppress,omitempty"`
+	AudioSampleRate   int     `json:"audio_sample_rate,omitempty"`
+	AudioBitrateKbps  int     `json:"audio_bitrate_kbps,omitempty"`
+	AudioCodec        string  `json:"audio_codec,omitempty"`
 }
 
 type workerCommand struct {
@@ -166,6 +190,12 @@ func RunScreenRecWorker(args []string) int {
 			CanUndo: canUndo,
 		})
 	}
+	cleanupLiveAnnotations := func() {
+		layer.Clear()
+		emitAnnotations()
+		go overlay.Close()
+		go hud.Close()
+	}
 	layer.SetOnChange(func() {
 		defer safeRecover("worker.layer.onChange")
 		emitAnnotations()
@@ -177,9 +207,14 @@ func RunScreenRecWorker(args []string) int {
 			sCopy := snap
 			emit(workerEvent{Type: "state", State: &sCopy})
 			hud.Sync(snap)
+			if snap.State == pkgrec.StateIdle {
+				go overlay.Close()
+			}
 		},
 		func(entry pkgrec.RecordingEntry, err error) {
 			defer safeRecover("worker.rec.onFinished")
+			// Automatically recycle live video annotations and close the overlay window whenever a recording ends.
+			cleanupLiveAnnotations()
 			eCopy := entry
 			ev := workerEvent{Type: "finished", Entry: &eCopy}
 			if err != nil {
@@ -204,6 +239,7 @@ func RunScreenRecWorker(args []string) int {
 			defer safeRecover("worker.stdinLoop")
 			defer func() {
 				rec.Cancel()
+				layer.Clear()
 				overlay.Close()
 				hud.Close()
 				desktop.RunOnMain(func() { desktop.App.Quit() })
@@ -278,6 +314,26 @@ func RunScreenRecWorker(args []string) int {
 						OutputDir:         cmd.Start.OutputDir,
 						NameTemplate:      cmd.Start.NameTemplate,
 						BackendPreference: cmd.Start.BackendPreference,
+						VideoEncoder:      cmd.Start.VideoEncoder,
+						RateControl:       cmd.Start.RateControl,
+						CRF:               cmd.Start.CRF,
+						VideoBitrateKbps:  cmd.Start.VideoBitrateKbps,
+						KeyframeSec:       cmd.Start.KeyframeSec,
+						EncoderPreset:     cmd.Start.EncoderPreset,
+						OutputResolution:  cmd.Start.OutputResolution,
+						ScaleFilter:       cmd.Start.ScaleFilter,
+						AutoRemuxMP4:      cmd.Start.AutoRemuxMP4,
+						ReplayBufferSec:   cmd.Start.ReplayBufferSec,
+						RecordSystemAudio: cmd.Start.RecordSystemAudio,
+						SystemAudioDevice: cmd.Start.SystemAudioDevice,
+						SystemAudioGainDB: cmd.Start.SystemAudioGainDB,
+						RecordMicAudio:    cmd.Start.RecordMicAudio,
+						MicAudioDevice:    cmd.Start.MicAudioDevice,
+						MicAudioGainDB:    cmd.Start.MicAudioGainDB,
+						MicNoiseSuppress:  cmd.Start.MicNoiseSuppress,
+						AudioSampleRate:   cmd.Start.AudioSampleRate,
+						AudioBitrateKbps:  cmd.Start.AudioBitrateKbps,
+						AudioCodec:        cmd.Start.AudioCodec,
 						HasLiveAnnotations: func() bool {
 							return layer.Visible() && layer.Count() > 0
 						},
@@ -291,14 +347,28 @@ func RunScreenRecWorker(args []string) int {
 					rec.Pause()
 				case "resume":
 					rec.Resume()
+				case "save_replay":
+					go func() {
+						defer safeRecover("worker.SaveReplay")
+						entry, err := rec.SaveReplay()
+						eCopy := entry
+						ev := workerEvent{Type: "replay_saved", Entry: &eCopy}
+						if err != nil {
+							ev.Error = err.Error()
+						}
+						emit(ev)
+					}()
 				case "stop":
 					go func() {
 						defer safeRecover("worker.Stop")
+						go overlay.Close()
 						rec.Stop()
+						cleanupLiveAnnotations()
 					}()
 				case "cancel":
 					go func() {
 						defer safeRecover("worker.Cancel")
+						cleanupLiveAnnotations()
 						rec.Cancel()
 					}()
 				case "shutdown":
@@ -525,6 +595,10 @@ func (c *SupervisedScreenRecClient) readWorkerEvents(w *activeRecWorker, r io.Re
 				cb()
 			}
 		case "finished":
+			// Recycle local live annotations whenever recording completes or fails.
+			if c.layer != nil {
+				c.layer.Clear()
+			}
 			var entry pkgrec.RecordingEntry
 			if ev.Entry != nil {
 				entry = *ev.Entry
@@ -537,9 +611,33 @@ func (c *SupervisedScreenRecClient) readWorkerEvents(w *activeRecWorker, r io.Re
 			}
 			c.mu.Lock()
 			cb := c.onFinished
+			annCb := c.onAnnChange
 			c.mu.Unlock()
+			if annCb != nil {
+				annCb()
+			}
 			if cb != nil {
 				cb(entry, finErr)
+			}
+		case "replay_saved":
+			var entry pkgrec.RecordingEntry
+			if ev.Entry != nil {
+				entry = *ev.Entry
+			}
+			var repErr error
+			if strings.TrimSpace(ev.Error) != "" {
+				repErr = errors.New(ev.Error)
+			} else if entry.FilePath != "" && c.history != nil {
+				c.history.Add(entry)
+			}
+			c.mu.Lock()
+			if entry.FilePath != "" {
+				c.snap.LastReplayPath = entry.FilePath
+			}
+			cb := c.onFinished
+			c.mu.Unlock()
+			if cb != nil {
+				cb(entry, repErr)
 			}
 		}
 	}
@@ -559,9 +657,11 @@ func (c *SupervisedScreenRecClient) monitorWorker(w *activeRecWorker) {
 	prevState := c.snap.State
 	onState := c.onState
 	onFin := c.onFinished
+	onAnn := c.onAnnChange
 	if wasCurrent && !shutting {
 		c.snap.State = pkgrec.StateIdle
 		c.snap.CountdownLeft = 0
+		c.snap.ReplayActive = false
 		if err != nil || prevState != pkgrec.StateIdle {
 			detail := ""
 			if err != nil {
@@ -590,6 +690,12 @@ func (c *SupervisedScreenRecClient) monitorWorker(w *activeRecWorker) {
 	if !wasCurrent || shutting {
 		return
 	}
+	if c.layer != nil {
+		c.layer.Clear()
+		if onAnn != nil {
+			onAnn()
+		}
+	}
 	if onState != nil {
 		onState(snap)
 	}
@@ -615,6 +721,26 @@ func (c *SupervisedScreenRecClient) Start(opts pkgrec.RecordOptions) error {
 		OutputDir:         opts.OutputDir,
 		NameTemplate:      opts.NameTemplate,
 		BackendPreference: opts.BackendPreference,
+		VideoEncoder:      opts.VideoEncoder,
+		RateControl:       opts.RateControl,
+		CRF:               opts.CRF,
+		VideoBitrateKbps:  opts.VideoBitrateKbps,
+		KeyframeSec:       opts.KeyframeSec,
+		EncoderPreset:     opts.EncoderPreset,
+		OutputResolution:  opts.OutputResolution,
+		ScaleFilter:       opts.ScaleFilter,
+		AutoRemuxMP4:      opts.AutoRemuxMP4,
+		ReplayBufferSec:   opts.ReplayBufferSec,
+		RecordSystemAudio: opts.RecordSystemAudio,
+		SystemAudioDevice: opts.SystemAudioDevice,
+		SystemAudioGainDB: opts.SystemAudioGainDB,
+		RecordMicAudio:    opts.RecordMicAudio,
+		MicAudioDevice:    opts.MicAudioDevice,
+		MicAudioGainDB:    opts.MicAudioGainDB,
+		MicNoiseSuppress:  opts.MicNoiseSuppress,
+		AudioSampleRate:   opts.AudioSampleRate,
+		AudioBitrateKbps:  opts.AudioBitrateKbps,
+		AudioCodec:        opts.AudioCodec,
 	}
 	var showHUD *bool
 	if c.cfgStore != nil {
@@ -644,10 +770,19 @@ func (c *SupervisedScreenRecClient) Resume() bool {
 	return c.sendIfRunning(workerCommand{Op: "resume"})
 }
 
+func (c *SupervisedScreenRecClient) SaveReplay() {
+	_ = c.sendIfRunning(workerCommand{Op: "save_replay"})
+}
+
 func (c *SupervisedScreenRecClient) Stop() {
+	if c.layer != nil {
+		c.layer.Clear()
+	}
 	c.mu.Lock()
+	w := c.worker
 	var notifySnap *pkgrec.StatusSnapshot
 	var cb func(pkgrec.StatusSnapshot)
+	annCb := c.onAnnChange
 	if c.snap.State == pkgrec.StateRecording || c.snap.State == pkgrec.StatePaused {
 		c.snap.State = pkgrec.StateFinalizing
 		cp := c.snap
@@ -655,14 +790,52 @@ func (c *SupervisedScreenRecClient) Stop() {
 		cb = c.onState
 	}
 	c.mu.Unlock()
+	if annCb != nil {
+		annCb()
+	}
 	if notifySnap != nil && cb != nil {
 		cb(*notifySnap)
 	}
 	_ = c.sendIfRunning(workerCommand{Op: "stop"})
+	// Watchdog: if the worker fails to finalize within 6s, forcefully terminate it so Stop never hangs.
+	if w != nil {
+		go c.armStopWatchdog(w, 6*time.Second)
+	}
 }
 
 func (c *SupervisedScreenRecClient) Cancel() {
+	if c.layer != nil {
+		c.layer.Clear()
+	}
+	c.mu.Lock()
+	w := c.worker
+	annCb := c.onAnnChange
+	c.mu.Unlock()
+	if annCb != nil {
+		annCb()
+	}
 	_ = c.sendIfRunning(workerCommand{Op: "cancel"})
+	// Watchdog: if Cancel doesn't return to idle within 1.5s, kill the worker immediately.
+	if w != nil {
+		go c.armStopWatchdog(w, 1500*time.Millisecond)
+	}
+}
+
+func (c *SupervisedScreenRecClient) armStopWatchdog(w *activeRecWorker, timeout time.Duration) {
+	defer safeRecover("SupervisedScreenRecClient.armStopWatchdog")
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-w.done:
+		return
+	case <-timer.C:
+	}
+	c.mu.Lock()
+	stuck := c.worker == w && c.snap.State != pkgrec.StateIdle
+	c.mu.Unlock()
+	if stuck && w.cmd != nil && w.cmd.Process != nil {
+		_ = w.cmd.Process.Kill()
+	}
 }
 
 func (c *SupervisedScreenRecClient) ToggleOverlay() {

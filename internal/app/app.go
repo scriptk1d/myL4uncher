@@ -225,6 +225,15 @@ func newApplication(applyOSTheme bool) *Application {
 		CopyText: a.safeCopyText,
 		NotifyFallback: func(msg string) {
 			log.Printf("snip: %s", msg)
+			if strings.TrimSpace(msg) != "" && desktop.NotificationsSupported() {
+				desktop.RunOnMain(func() {
+					defer safeRecover("snip.NotifyFallback")
+					desktop.NewNotification(desktop.NotificationOptions{
+						Title: i18n.T("截图失败", "Screenshot Failed"),
+						Body:  msg,
+					}).Show()
+				})
+			}
 		},
 	})
 	a.snipHost = snipHost
@@ -526,16 +535,6 @@ func (a *Application) Ready() {
 	})
 
 	a.registerInitialHotkeys(cfg)
-	if a.snipHost != nil {
-		// Pre-warm the hidden full-screen overlay window shortly after startup so F1 shows instantaneously.
-		time.AfterFunc(300*time.Millisecond, func() {
-			if a.panelWin != nil && !a.panelWin.IsDestroyed() {
-				a.panelWin.Update(func() {
-					a.snipHost.Prewarm()
-				})
-			}
-		})
-	}
 	desktop.Power.OnResume(func() {
 		a.schedulePostResumeRecovery("resume")
 	})

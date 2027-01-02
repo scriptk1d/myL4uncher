@@ -26,6 +26,8 @@ type OutputFormat string
 const (
 	FormatGIF  OutputFormat = "gif"
 	FormatMP4  OutputFormat = "mp4"
+	FormatMKV  OutputFormat = "mkv"
+	FormatMOV  OutputFormat = "mov"
 	FormatWebM OutputFormat = "webm"
 )
 
@@ -63,9 +65,36 @@ type RecordOptions struct {
 	Quality       QualityPreset
 	DelaySec      int
 	IncludeCursor bool
-	RecordAudio   bool
-	OutputDir     string
-	NameTemplate  string
+	// RecordAudio is the legacy combined audio toggle; when true with neither granular track enabled,
+	// both desktop system audio and microphone are requested.
+	RecordAudio  bool
+	OutputDir    string
+	NameTemplate string
+
+	// Studio video encoder & output scaling options.
+	VideoEncoder     string // "auto", "gpu", "x264", "hevc", "vp9"
+	RateControl      string // "crf", "cbr", "vbr"
+	CRF              int    // 0 = preset default, else 1..51
+	VideoBitrateKbps int    // 0 = preset default, else 300..100000
+	KeyframeSec      int    // 0 = auto, else 1..10
+	EncoderPreset    string // "ultrafast", "veryfast", "fast", "medium"
+	OutputResolution string // "", "native", "2560x1440", "1920x1080", "1280x720", "854x480"
+	ScaleFilter      string // "bicubic", "lanczos", "bilinear"
+	AutoRemuxMP4     bool   // Automatically remux .mkv to .mp4 after stop
+	ReplayBufferSec  int    // 0 = normal recording, >0 = rolling replay buffer window in seconds
+
+	// Studio dual-track audio mixer options.
+	RecordSystemAudio bool
+	SystemAudioDevice string
+	SystemAudioGainDB float64
+	RecordMicAudio    bool
+	MicAudioDevice    string
+	MicAudioGainDB    float64
+	MicNoiseSuppress  bool
+	AudioSampleRate   int    // 48000 or 44100
+	AudioBitrateKbps  int    // 128, 192, 256, 320
+	AudioCodec        string // "aac", "opus", "flac"
+
 	// BackendPreference optionally forces "portal-pipewire", "ffmpeg-pipe", or "builtin-gif" (empty = auto).
 	BackendPreference string
 	// FrameSource overrides frame acquisition for built-in GIF and ffmpeg-pipe recording (defaults to screencap.Capture).
@@ -73,6 +102,11 @@ type RecordOptions struct {
 	// HasLiveAnnotations optionally reports whether live annotations are active so video encoders
 	// can route through the composited ffmpeg-pipe backend.
 	HasLiveAnnotations func() bool
+}
+
+// WantsAudio reports whether any audio track (desktop system audio or microphone) is enabled.
+func (o RecordOptions) WantsAudio() bool {
+	return o.RecordAudio || o.RecordSystemAudio || o.RecordMicAudio
 }
 
 // BackendStatus describes recorder capability on the current platform.
@@ -88,6 +122,11 @@ type StatusSnapshot struct {
 	State          RecordState
 	Format         OutputFormat
 	Backend        string
+	ActiveEncoder  string
+	AudioTracks    int
+	AudioSummary   string
+	ReplayActive   bool
+	LastReplayPath string
 	CountdownLeft  int
 	Elapsed        time.Duration
 	FrameCount     int
@@ -107,21 +146,15 @@ func ProbeBackends() []BackendStatus {
 		},
 	}
 
-	mp4Backend, mp4Detail := detectVideoBackend(FormatMP4)
-	out = append(out, BackendStatus{
-		Format:    FormatMP4,
-		Backend:   mp4Backend,
-		Available: mp4Backend != "",
-		Detail:    mp4Detail,
-	})
-
-	webmBackend, webmDetail := detectVideoBackend(FormatWebM)
-	out = append(out, BackendStatus{
-		Format:    FormatWebM,
-		Backend:   webmBackend,
-		Available: webmBackend != "",
-		Detail:    webmDetail,
-	})
+	for _, f := range []OutputFormat{FormatMKV, FormatMP4, FormatMOV, FormatWebM} {
+		b, detail := detectVideoBackend(f)
+		out = append(out, BackendStatus{
+			Format:    f,
+			Backend:   b,
+			Available: b != "",
+			Detail:    detail,
+		})
+	}
 	return out
 }
 
@@ -154,22 +187,22 @@ func detectVideoBackend(format OutputFormat) (string, string) {
 		if _, ok := lookupBin("ffmpeg"); ok {
 			return "ffmpeg", "Cross-platform X11 video encoder"
 		}
-		return "", "Install ffmpeg for MP4/WebM recording (built-in GIF works immediately)"
+		return "", "Install ffmpeg for MP4/MKV/WebM recording (built-in GIF works immediately)"
 	case "darwin":
 		if _, ok := lookupBin("ffmpeg"); ok {
 			return "ffmpeg", "macOS AVFoundation video encoder"
 		}
-		if format == FormatMP4 {
+		if format == FormatMP4 || format == FormatMOV {
 			if _, ok := lookupBin("screencapture"); ok {
 				return "screencapture", "Native macOS video capture"
 			}
 		}
-		return "", "Install ffmpeg for MP4/WebM recording (built-in GIF works immediately)"
+		return "", "Install ffmpeg for MP4/MKV/WebM recording (built-in GIF works immediately)"
 	case "windows":
 		if _, ok := lookupBin("ffmpeg"); ok {
 			return "ffmpeg", "Windows GDI screen video encoder"
 		}
-		return "", "Install ffmpeg for MP4/WebM recording (built-in GIF works immediately)"
+		return "", "Install ffmpeg for MP4/MKV/WebM recording (built-in GIF works immediately)"
 	default:
 		if _, ok := lookupBin("ffmpeg"); ok {
 			return "ffmpeg", "Cross-platform video encoder"
@@ -183,7 +216,7 @@ func chooseRecordingBackend(opts RecordOptions, hasPortal, hasFFmpeg bool, detec
 
 	// Custom frame source (e.g. unit tests or synthetic capture) always uses frame-piped backends.
 	if opts.FrameSource != nil {
-		if opts.Format == FormatGIF {
+		if opts.Format == FormatGIF && opts.ReplayBufferSec <= 0 {
 			return "builtin-gif", ""
 		}
 		if hasFFmpeg {
@@ -203,15 +236,28 @@ func chooseRecordingBackend(opts RecordOptions, hasPortal, hasFFmpeg bool, detec
 			return "ffmpeg-pipe", ""
 		}
 	case "builtin-gif":
-		if opts.Format == FormatGIF {
+		if opts.Format == FormatGIF && opts.ReplayBufferSec <= 0 {
 			return "builtin-gif", ""
 		}
 	}
 
 	// On Wayland, Window recording always uses native Portal ScreenCast + PipeWire so the system window
-	// chooser pops up and the compositor locks capture strictly to the selected window (including GIF & live annotations).
+	// chooser pops up and the compositor locks capture strictly to the selected window (including GIF, audio & live annotations).
 	if opts.Mode == screencap.ModeActiveWindow && hasPortal && (opts.Format != FormatGIF || hasFFmpeg) {
 		return "portal-pipewire", ""
+	}
+
+	// Replay Buffer requires FFmpeg segment muxing; route through Portal PipeWire bridge on Wayland or FFmpeg elsewhere.
+	if opts.ReplayBufferSec > 0 {
+		if detectedBackend == "portal-pipewire" && hasPortal && hasFFmpeg {
+			return "portal-pipewire", ""
+		}
+		if detectedBackend == "ffmpeg" && hasFFmpeg {
+			return "ffmpeg", ""
+		}
+		if hasFFmpeg {
+			return "ffmpeg-pipe", ""
+		}
 	}
 
 	// Live annotations need per-frame software compositing.
@@ -235,26 +281,56 @@ func chooseRecordingBackend(opts RecordOptions, hasPortal, hasFFmpeg bool, detec
 	return detectedBackend, detectedDetail
 }
 
-// Recorder coordinates screen recording lifecycle, countdown, pause/resume, stop, and cancellation.
+func formatAudioSummary(tracks []ResolvedAudioTrack) string {
+	if len(tracks) == 0 {
+		return ""
+	}
+	hasSys := false
+	hasMic := false
+	for _, t := range tracks {
+		if t.Role == "system" {
+			hasSys = true
+		} else if t.Role == "mic" {
+			hasMic = true
+		}
+	}
+	switch {
+	case hasSys && hasMic:
+		return "System + Mic"
+	case hasSys:
+		return "System Audio"
+	case hasMic:
+		return "Microphone"
+	default:
+		return fmt.Sprintf("%d track(s)", len(tracks))
+	}
+}
+
+// Recorder coordinates screen recording lifecycle, countdown, pause/resume, stop, replay buffer, and cancellation.
 type Recorder struct {
-	mu          sync.Mutex
-	history     *HistoryStore
-	state       RecordState
-	opts        RecordOptions
-	backend     string
-	countdown   int
-	startedAt   time.Time
-	pausedAt    time.Time
-	pausedTotal time.Duration
-	frameCount  int
-	outputPath  string
-	lastErr     string
-	canPause    bool
-	cancelFn    context.CancelFunc
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	onState     func(StatusSnapshot)
-	onFinished  func(RecordingEntry, error)
+	mu             sync.Mutex
+	history        *HistoryStore
+	state          RecordState
+	opts           RecordOptions
+	backend        string
+	activeEncoder  string
+	audioTracks    int
+	audioSummary   string
+	replay         *replayBufferState
+	lastReplayPath string
+	countdown      int
+	startedAt      time.Time
+	pausedAt       time.Time
+	pausedTotal    time.Duration
+	frameCount     int
+	outputPath     string
+	lastErr        string
+	canPause       bool
+	cancelFn       context.CancelFunc
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	onState        func(StatusSnapshot)
+	onFinished     func(RecordingEntry, error)
 
 	compMu     sync.RWMutex
 	compositor func(*image.NRGBA) *image.NRGBA
@@ -312,6 +388,11 @@ func (r *Recorder) snapshotLocked() StatusSnapshot {
 		State:          r.state,
 		Format:         r.opts.Format,
 		Backend:        r.backend,
+		ActiveEncoder:  r.activeEncoder,
+		AudioTracks:    r.audioTracks,
+		AudioSummary:   r.audioSummary,
+		ReplayActive:   r.replay != nil,
+		LastReplayPath: r.lastReplayPath,
 		CountdownLeft:  r.countdown,
 		Elapsed:        elapsed,
 		FrameCount:     r.frameCount,
@@ -330,7 +411,7 @@ func (r *Recorder) emitState(snap StatusSnapshot) {
 	}
 }
 
-// Start begins a new recording session (optionally with countdown).
+// Start begins a new recording session (optionally with countdown or rolling replay buffer).
 func (r *Recorder) Start(opts RecordOptions) error {
 	r.mu.Lock()
 	if r.state != StateIdle {
@@ -338,7 +419,10 @@ func (r *Recorder) Start(opts RecordOptions) error {
 		return errors.New("recording session already active")
 	}
 	if opts.Format == "" {
-		opts.Format = FormatGIF
+		opts.Format = FormatMKV
+	}
+	if opts.ReplayBufferSec > 0 && opts.Format == FormatGIF {
+		opts.Format = FormatMKV
 	}
 	if opts.FPS <= 0 {
 		if opts.Format == FormatGIF {
@@ -347,8 +431,8 @@ func (r *Recorder) Start(opts RecordOptions) error {
 			opts.FPS = 30
 		}
 	}
-	if opts.FPS > 60 {
-		opts.FPS = 60
+	if opts.FPS > 120 {
+		opts.FPS = 120
 	}
 	if opts.Quality == "" {
 		opts.Quality = QualityMedium
@@ -361,6 +445,12 @@ func (r *Recorder) Start(opts RecordOptions) error {
 	}
 	if opts.DelaySec > 30 {
 		opts.DelaySec = 30
+	}
+	if opts.ReplayBufferSec < 0 {
+		opts.ReplayBufferSec = 0
+	}
+	if opts.ReplayBufferSec > 300 {
+		opts.ReplayBufferSec = 300
 	}
 
 	detectedBackend, detectedDetail := detectVideoBackend(opts.Format)
@@ -386,6 +476,11 @@ func (r *Recorder) Start(opts RecordOptions) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.opts = opts
 	r.backend = backend
+	r.activeEncoder = ""
+	r.audioTracks = 0
+	r.audioSummary = ""
+	r.replay = nil
+	r.lastReplayPath = ""
 	r.outputPath = outPath
 	r.lastErr = ""
 	r.frameCount = 0
@@ -447,22 +542,57 @@ func (r *Recorder) Resume() bool {
 	return true
 }
 
-// Stop signals the active recording to finalize cleanly and waits until completion.
+// SaveReplay saves the active rolling Replay Buffer ring into a permanent video clip immediately.
+func (r *Recorder) SaveReplay() (RecordingEntry, error) {
+	r.mu.Lock()
+	rb := r.replay
+	r.mu.Unlock()
+	if rb == nil {
+		return RecordingEntry{}, errors.New("replay buffer is not active")
+	}
+	entry, err := rb.saveClip(context.Background())
+	if err != nil {
+		return RecordingEntry{}, err
+	}
+	if r.history != nil {
+		r.history.Add(entry)
+	}
+	r.mu.Lock()
+	r.lastReplayPath = entry.FilePath
+	snap := r.snapshotLocked()
+	r.mu.Unlock()
+	r.emitState(snap)
+	return entry, nil
+}
+
+// Stop signals the active recording to finalize cleanly and waits until completion with a hard deadline
+// so the UI and worker can never hang waiting for a stalled encoder or PipeWire/audio stream.
 func (r *Recorder) Stop() {
 	r.mu.Lock()
 	if r.state == StateIdle {
 		r.mu.Unlock()
 		return
 	}
-	if r.state == StateCountdown {
+	if r.state == StateCountdown || r.state == StatePicking {
 		cancel := r.cancelFn
+		stopCh := r.stopCh
 		done := r.doneCh
 		r.mu.Unlock()
+		if stopCh != nil {
+			select {
+			case <-stopCh:
+			default:
+				close(stopCh)
+			}
+		}
 		if cancel != nil {
 			cancel()
 		}
 		if done != nil {
-			<-done
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+			}
 		}
 		return
 	}
@@ -473,6 +603,7 @@ func (r *Recorder) Stop() {
 		emitFinalizing = &snap
 	}
 	stopCh := r.stopCh
+	cancel := r.cancelFn
 	done := r.doneCh
 	r.mu.Unlock()
 	if emitFinalizing != nil {
@@ -486,11 +617,22 @@ func (r *Recorder) Stop() {
 		}
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(4500 * time.Millisecond):
+			// Escalate to hard cancellation if an external encoder or capture pipe refuses to flush.
+			if cancel != nil {
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
 	}
 }
 
-// Cancel aborts the active recording and deletes any partial output file.
+// Cancel aborts the active recording immediately and deletes any partial output file.
 func (r *Recorder) Cancel() {
 	r.mu.Lock()
 	if r.state == StateIdle {
@@ -498,14 +640,25 @@ func (r *Recorder) Cancel() {
 		return
 	}
 	cancel := r.cancelFn
+	stopCh := r.stopCh
 	done := r.doneCh
 	outPath := r.outputPath
 	r.mu.Unlock()
+	if stopCh != nil {
+		select {
+		case <-stopCh:
+		default:
+			close(stopCh)
+		}
+	}
 	if cancel != nil {
 		cancel()
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
 	}
 	if outPath != "" {
 		_ = os.Remove(outPath)
@@ -520,6 +673,8 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 		}
 		r.mu.Lock()
 		done := r.doneCh
+		rb := r.replay
+		r.replay = nil
 		r.state = StateIdle
 		r.countdown = 0
 		r.cancelFn = nil
@@ -531,6 +686,9 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 		onFin := r.onFinished
 		snap := r.snapshotLocked()
 		r.mu.Unlock()
+		if rb != nil {
+			rb.cleanup()
+		}
 		if done != nil {
 			close(done)
 		}
@@ -558,9 +716,13 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 	}
 
 	r.mu.Lock()
-	r.state = StateRecording
+	if backend == "portal-pipewire" {
+		r.state = StatePicking
+	} else {
+		r.state = StateRecording
+		r.startedAt = time.Now()
+	}
 	r.countdown = 0
-	r.startedAt = time.Now()
 	snap := r.snapshotLocked()
 	stopCh := r.stopCh
 	r.mu.Unlock()
@@ -586,6 +748,31 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 		return
 	}
 
+	// Replay Buffer mode stores user-triggered clips via SaveReplay(); stopping the buffer simply cleans up.
+	if opts.ReplayBufferSec > 0 {
+		_ = os.Remove(outPath)
+		r.mu.Lock()
+		if err != nil {
+			r.lastErr = err.Error()
+		}
+		onFin := r.onFinished
+		r.mu.Unlock()
+		if onFin != nil {
+			onFin(RecordingEntry{}, err)
+		}
+		return
+	}
+
+	// Automatic lossless remux from crash-safe MKV to MP4 when configured.
+	finalPath := outPath
+	finalFmt := opts.Format
+	if err == nil && opts.Format == FormatMKV && opts.AutoRemuxMP4 {
+		if mp4Path, remuxErr := RemuxToMP4(context.Background(), outPath); remuxErr == nil && mp4Path != "" {
+			finalPath = mp4Path
+			finalFmt = FormatMP4
+		}
+	}
+
 	r.mu.Lock()
 	elapsed := time.Since(r.startedAt) - r.pausedTotal
 	if elapsed < 0 {
@@ -594,6 +781,8 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 	actualBackend := r.backend
 	if err != nil {
 		r.lastErr = err.Error()
+	} else {
+		r.outputPath = finalPath
 	}
 	onFin := r.onFinished
 	r.mu.Unlock()
@@ -606,13 +795,13 @@ func (r *Recorder) runSession(ctx context.Context, opts RecordOptions, backend, 
 	}
 
 	var sizeBytes int64
-	if st, statErr := os.Stat(outPath); statErr == nil {
+	if st, statErr := os.Stat(finalPath); statErr == nil {
 		sizeBytes = st.Size()
 	}
 	entry := RecordingEntry{
 		ID:         fmt.Sprintf("rec-%d", time.Now().UnixNano()),
-		FilePath:   outPath,
-		Format:     opts.Format,
+		FilePath:   finalPath,
+		Format:     finalFmt,
 		Width:      w,
 		Height:     h,
 		FPS:        opts.FPS,
@@ -840,8 +1029,8 @@ loop:
 }
 
 // recordFFmpegPipe captures frames via screencap.Capture (or custom FrameSource), composites any
-// active live annotations, and streams raw RGBA frames into ffmpeg stdin. This works reliably across
-// Wayland (KDE/GNOME/wlroots), X11, Windows, and macOS, and supports pause/resume cleanly.
+// active live annotations, mixes optional desktop+mic audio, and streams raw RGBA frames into ffmpeg stdin.
+// Works across Wayland, X11, Windows, and macOS with Pause/Resume, Replay Buffer, and guaranteed instant Stop.
 func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{}, opts RecordOptions, outPath string) (int, int, error) {
 	ffmpegBin, ok := lookupBin("ffmpeg")
 	if !ok {
@@ -852,8 +1041,8 @@ func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{},
 	if fps < 2 {
 		fps = 2
 	}
-	if fps > 30 {
-		fps = 30
+	if fps > 60 {
+		fps = 60
 	}
 	interval := time.Second / time.Duration(fps)
 	capOpts, grab := makeFrameGrabber(opts)
@@ -875,6 +1064,9 @@ func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{},
 	case QualityHigh:
 		maxW = 3840
 	}
+	if tw, _ := parseOutputResolution(opts.OutputResolution); tw > 0 {
+		maxW = max(maxW, tw)
+	}
 	outW, outH := firstImg.Bounds().Dx(), firstImg.Bounds().Dy()
 	if outW > maxW {
 		outH = max(2, (outH*maxW)/outW)
@@ -883,10 +1075,56 @@ func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{},
 	outW = clampEven(outW)
 	outH = clampEven(outH)
 
+	// Resolve verified desktop + mic audio tracks (skips unavailable devices cleanly instead of hanging FFmpeg).
+	tracks := resolveAudioTracks(ffmpegBin, opts, true)
+
+	// Setup rolling Replay Buffer temp directory when ReplayBufferSec > 0.
+	var replayDir, replayExt string
+	replaySegSec := 5
+	if opts.ReplayBufferSec > 0 {
+		if opts.ReplayBufferSec <= 15 {
+			replaySegSec = 3
+		}
+		tmpDir, tErr := os.MkdirTemp("", "myl4-replay-*")
+		if tErr != nil {
+			return 0, 0, fmt.Errorf("create replay buffer dir: %w", tErr)
+		}
+		replayDir = tmpDir
+		replayExt = "mkv"
+		if opts.Format == FormatWebM {
+			replayExt = "webm"
+		}
+	}
+
 	caps := probeFFmpegEncoders(ffmpegBin)
-	args := buildFFmpegPipeArgs(opts, outW, outH, fps, caps, outPath)
+	args, activeCodec := buildFFmpegPipeArgsWithAudio(opts, outW, outH, fps, caps, tracks, outPath, replayDir, replayExt, replaySegSec)
+
+	r.mu.Lock()
+	r.activeEncoder = activeCodec
+	r.audioTracks = len(tracks)
+	r.audioSummary = formatAudioSummary(tracks)
+	if replayDir != "" {
+		r.replay = &replayBufferState{
+			dir:        replayDir,
+			ext:        replayExt,
+			outDir:     opts.OutputDir,
+			template:   opts.NameTemplate,
+			format:     opts.Format,
+			width:      outW,
+			height:     outH,
+			fps:        fps,
+			backend:    r.backend,
+			segmentSec: replaySegSec,
+			windowSec:  opts.ReplayBufferSec,
+		}
+	}
+	snapInit := r.snapshotLocked()
+	r.mu.Unlock()
+	r.emitState(snapInit)
+
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
 	sysfallback.HideSubprocessWindow(cmd)
+	setChildProcessGroup(cmd)
 	stderrBuf := newTailBuffer(4096)
 	cmd.Stderr = stderrBuf
 	stdin, err := cmd.StdinPipe()
@@ -897,8 +1135,42 @@ func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{},
 		return 0, 0, err
 	}
 
+	var closeStdinOnce sync.Once
+	closeStdin := func() {
+		closeStdinOnce.Do(func() {
+			_ = stdin.Close()
+		})
+	}
+
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
+
+	// Asynchronous stop/cancel watcher guarantees any stalled stdin.Write unblocks immediately
+	// and FFmpeg can never hang past its flush grace window.
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-stopCh:
+			closeStdin()
+			select {
+			case <-watchDone:
+				return
+			case <-time.After(2200 * time.Millisecond):
+				signalInterruptProcess(cmd)
+				select {
+				case <-watchDone:
+					return
+				case <-time.After(1300 * time.Millisecond):
+					killProcessTree(cmd)
+				}
+			}
+		case <-ctx.Done():
+			closeStdin()
+			killProcessTree(cmd)
+		case <-watchDone:
+		}
+	}()
 
 	writeFrame := func(img *image.NRGBA) error {
 		if img.Bounds().Dx() != outW || img.Bounds().Dy() != outH {
@@ -922,8 +1194,11 @@ func (r *Recorder) recordFFmpegPipe(ctx context.Context, stopCh <-chan struct{},
 	}
 
 	if err := writeFrame(firstImg); err != nil {
-		_ = stdin.Close()
+		closeStdin()
 		<-waitCh
+		if replayDir != "" {
+			return 0, 0, fmt.Errorf("replay encoder failed: %s", stderrBuf.LastSummary())
+		}
 		return 0, 0, validateRecordedOutput(outPath, err, stderrBuf.LastSummary())
 	}
 
@@ -935,12 +1210,18 @@ loop:
 	for {
 		select {
 		case <-ctx.Done():
-			_ = stdin.Close()
-			_ = cmd.Process.Kill()
+			closeStdin()
+			killProcessTree(cmd)
 			<-waitCh
 			return 0, 0, ctx.Err()
 		case wErr := <-waitCh:
-			_ = stdin.Close()
+			closeStdin()
+			if replayDir != "" {
+				if isStopped(stopCh) {
+					return outW, outH, nil
+				}
+				return 0, 0, fmt.Errorf("replay encoder exited early: %v (%s)", wErr, stderrBuf.LastSummary())
+			}
 			return 0, 0, validateRecordedOutput(outPath, wErr, stderrBuf.LastSummary())
 		case <-stopCh:
 			break loop
@@ -958,7 +1239,7 @@ loop:
 				}
 				consecutiveErrs++
 				if consecutiveErrs >= 5 && ctx.Err() == nil {
-					_ = stdin.Close()
+					closeStdin()
 					<-waitCh
 					if gErr == nil {
 						gErr = errors.New("empty frame captured")
@@ -980,16 +1261,22 @@ loop:
 	r.mu.Unlock()
 	r.emitState(snap)
 
-	// Closing stdin cleanly signals EOF to ffmpeg so it flushes and writes the MP4 moov atom on all OSes.
-	_ = stdin.Close()
+	// Closing stdin cleanly signals EOF to ffmpeg; -shortest stops any live audio inputs immediately.
+	closeStdin()
 	var waitErr error
 	select {
 	case waitErr = <-waitCh:
-	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		waitErr = <-waitCh
+	case <-time.After(3500 * time.Millisecond):
+		killProcessTree(cmd)
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(1 * time.Second):
+		}
 	}
 
+	if replayDir != "" {
+		return outW, outH, nil
+	}
 	if err := validateRecordedOutput(outPath, waitErr, stderrBuf.LastSummary()); err != nil {
 		return 0, 0, err
 	}
@@ -1059,6 +1346,11 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 		estW, estH = effectiveOpts.DisplayBounds.Dx(), effectiveOpts.DisplayBounds.Dy()
 	}
 
+	var replayDir, replayExt string
+	replaySegSec := 5
+	var activeCodec string
+	var tracks []ResolvedAudioTrack
+
 	switch backend {
 	case "wl-screenrec":
 		args = []string{"-f", outPath}
@@ -1066,7 +1358,7 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 			reg := effectiveOpts.Region.Canon()
 			args = append(args, "-g", fmt.Sprintf("%d,%d %dx%d", reg.Min.X, reg.Min.Y, reg.Dx(), reg.Dy()))
 		}
-		if effectiveOpts.RecordAudio {
+		if effectiveOpts.WantsAudio() {
 			args = append(args, "--audio")
 		}
 	case "wf-recorder":
@@ -1075,7 +1367,7 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 			reg := effectiveOpts.Region.Canon()
 			args = append(args, "-g", fmt.Sprintf("%d,%d %dx%d", reg.Min.X, reg.Min.Y, reg.Dx(), reg.Dy()))
 		}
-		if effectiveOpts.RecordAudio {
+		if effectiveOpts.WantsAudio() {
 			args = append(args, "-a")
 		}
 	case "screencapture":
@@ -1089,13 +1381,51 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 		}
 		args = append(args, outPath)
 	case "ffmpeg":
-		args, estW, estH = buildFFmpegArgs(binPath, effectiveOpts, outPath)
+		if effectiveOpts.ReplayBufferSec > 0 {
+			if effectiveOpts.ReplayBufferSec <= 15 {
+				replaySegSec = 3
+			}
+			tmpDir, tErr := os.MkdirTemp("", "myl4-replay-*")
+			if tErr != nil {
+				return 0, 0, fmt.Errorf("create replay buffer dir: %w", tErr)
+			}
+			replayDir = tmpDir
+			replayExt = "mkv"
+			if effectiveOpts.Format == FormatWebM {
+				replayExt = "webm"
+			}
+		}
+		args, estW, estH, activeCodec, tracks = buildFFmpegArgsStudio(binPath, effectiveOpts, outPath, replayDir, replayExt, replaySegSec)
 	default:
 		return 0, 0, fmt.Errorf("unsupported video backend: %s", backend)
 	}
 
+	r.mu.Lock()
+	r.activeEncoder = activeCodec
+	r.audioTracks = len(tracks)
+	r.audioSummary = formatAudioSummary(tracks)
+	if replayDir != "" {
+		r.replay = &replayBufferState{
+			dir:        replayDir,
+			ext:        replayExt,
+			outDir:     opts.OutputDir,
+			template:   opts.NameTemplate,
+			format:     opts.Format,
+			width:      estW,
+			height:     estH,
+			fps:        opts.FPS,
+			backend:    backend,
+			segmentSec: replaySegSec,
+			windowSec:  opts.ReplayBufferSec,
+		}
+	}
+	snapInit := r.snapshotLocked()
+	r.mu.Unlock()
+	r.emitState(snapInit)
+
 	cmd := exec.CommandContext(ctx, binPath, args...)
 	sysfallback.HideSubprocessWindow(cmd)
+	setChildProcessGroup(cmd)
 	stderrBuf := newTailBuffer(4096)
 	cmd.Stderr = stderrBuf
 	stdin, _ := cmd.StdinPipe()
@@ -1113,6 +1443,12 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 	for {
 		select {
 		case err := <-waitCh:
+			if replayDir != "" {
+				if isStopped(stopCh) {
+					return estW, estH, nil
+				}
+				return 0, 0, fmt.Errorf("replay encoder exited early: %v (%s)", err, stderrBuf.LastSummary())
+			}
 			if vErr := validateRecordedOutput(outPath, err, stderrBuf.LastSummary()); vErr != nil {
 				// If a native backend fails immediately (e.g. compositor incompatibility, x11grab on Wayland,
 				// or AVFoundation device failure), transparently fall back to frame-composited ffmpeg-pipe.
@@ -1134,8 +1470,11 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 			if stdin != nil {
 				_ = stdin.Close()
 			}
-			_ = cmd.Process.Kill()
-			<-waitCh
+			killProcessTree(cmd)
+			select {
+			case <-waitCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
 			return 0, 0, ctx.Err()
 		case <-stopCh:
 			r.mu.Lock()
@@ -1146,15 +1485,25 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 			if backend == "ffmpeg" && stdin != nil {
 				_, _ = stdin.Write([]byte("q\n"))
 				_ = stdin.Close()
-			} else if runtime.GOOS != "windows" {
-				_ = cmd.Process.Signal(os.Interrupt)
 			}
+			// Escalate cleanly: wait 450ms for 'q', then send SIGINT to process group, then SIGKILL after 2.5s.
 			var waitErr error
 			select {
 			case waitErr = <-waitCh:
-			case <-time.After(4 * time.Second):
-				_ = cmd.Process.Kill()
-				waitErr = <-waitCh
+			case <-time.After(450 * time.Millisecond):
+				signalInterruptProcess(cmd)
+				select {
+				case waitErr = <-waitCh:
+				case <-time.After(2500 * time.Millisecond):
+					killProcessTree(cmd)
+					select {
+					case waitErr = <-waitCh:
+					case <-time.After(1 * time.Second):
+					}
+				}
+			}
+			if replayDir != "" {
+				return estW, estH, nil
 			}
 			if vErr := validateRecordedOutput(outPath, waitErr, stderrBuf.LastSummary()); vErr != nil {
 				return 0, 0, vErr
@@ -1171,10 +1520,14 @@ func (r *Recorder) recordExternalVideo(ctx context.Context, stopCh <-chan struct
 }
 
 func buildFFmpegArgs(ffmpegBin string, opts RecordOptions, outPath string) ([]string, int, int) {
+	args, w, h, _, _ := buildFFmpegArgsStudio(ffmpegBin, opts, outPath, "", "", 0)
+	return args, w, h
+}
+
+func buildFFmpegArgsStudio(ffmpegBin string, opts RecordOptions, outPath, replayDir, replayExt string, replaySegSec int) ([]string, int, int, string, []ResolvedAudioTrack) {
 	fpsStr := fmt.Sprintf("%d", max(2, opts.FPS))
-	args := []string{"-y", "-loglevel", "error", "-framerate", fpsStr}
+	args := []string{"-y", "-loglevel", "error", "-thread_queue_size", "1024", "-framerate", fpsStr}
 	var estW, estH int
-	audioAdded := false
 
 	switch runtime.GOOS {
 	case "windows":
@@ -1197,19 +1550,15 @@ func buildFFmpegArgs(ffmpegBin string, opts RecordOptions, outPath string) ([]st
 		}
 		args = append(args, "-i", "desktop")
 	case "darwin":
-		vIdx, aIdx := probeDarwinAVFoundation(ffmpegBin)
-		inSpec := vIdx + ":none"
-		if opts.RecordAudio && aIdx != "none" {
-			inSpec = vIdx + ":" + aIdx
-			audioAdded = true
-		}
+		vIdx, _ := probeDarwinAVFoundation(ffmpegBin)
 		args = append(args, "-f", "avfoundation")
 		if opts.IncludeCursor {
 			args = append(args, "-capture_cursor", "1")
 		} else {
 			args = append(args, "-capture_cursor", "0")
 		}
-		args = append(args, "-i", inSpec)
+		// Keep video input 0 audio-free so verified audio tracks map consistently as inputs 1, 2, ...
+		args = append(args, "-i", vIdx+":none")
 		if !opts.DisplayBounds.Empty() {
 			estW, estH = opts.DisplayBounds.Dx(), opts.DisplayBounds.Dy()
 		}
@@ -1247,26 +1596,46 @@ func buildFFmpegArgs(ffmpegBin string, opts RecordOptions, outPath string) ([]st
 			}
 			args = append(args, "-i", disp)
 		}
-		if opts.RecordAudio && hasLinuxPulseAudio() {
-			args = append(args, "-f", "pulse", "-i", "default")
-			audioAdded = true
-		}
 	}
 
+	tracks := resolveAudioTracks(ffmpegBin, opts, true)
+	args = appendFFmpegAudioInputArgs(args, tracks)
+
 	caps := probeFFmpegEncoders(ffmpegBin)
-	if hwArgs := ffmpegHWGlobalArgs(opts.Format, caps); len(hwArgs) > 0 {
+	if hwArgs := ffmpegHWGlobalArgsForOpts(opts, caps); len(hwArgs) > 0 {
 		args = append(hwArgs, args...)
 	}
-	args = appendFFmpegCodecArgs(args, opts.Format, opts.Quality, caps)
-	if audioAdded {
-		if opts.Format == FormatWebM {
-			args = append(args, "-c:a", "libopus", "-b:a", "128k")
-		} else {
-			args = append(args, "-c:a", "aac", "-b:a", "128k")
+	isReplay := replayDir != ""
+	var codec string
+	args, codec = appendFFmpegCodecArgsWithOpts(args, opts, caps, isReplay)
+	args = appendFFmpegAudioMixAndCodecArgs(args, opts, tracks, false)
+
+	if isReplay {
+		segSec := replaySegSec
+		if segSec <= 0 {
+			segSec = 5
 		}
+		windowSec := opts.ReplayBufferSec
+		if windowSec < segSec {
+			windowSec = 30
+		}
+		wrap := max(4, (windowSec+segSec-1)/segSec+2)
+		ext := strings.TrimPrefix(strings.TrimSpace(replayExt), ".")
+		if ext == "" {
+			ext = "mkv"
+		}
+		pattern := filepath.Join(replayDir, "seg_%03d."+ext)
+		args = append(args,
+			"-f", "segment",
+			"-segment_time", fmt.Sprintf("%d", segSec),
+			"-segment_wrap", fmt.Sprintf("%d", wrap),
+			"-reset_timestamps", "1",
+			pattern,
+		)
+	} else {
+		args = append(args, outPath)
 	}
-	args = append(args, outPath)
-	return args, estW, estH
+	return args, estW, estH, codec, tracks
 }
 
 func buildOutputPath(dir, nameTemplate string, format OutputFormat) (string, error) {

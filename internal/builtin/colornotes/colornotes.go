@@ -630,7 +630,10 @@ func inspectImageBytes(label string, raw []byte) imageInspection {
 			pngBytes = buf.Bytes()
 		}
 	}
-	bmp, _ := ui.DecodeBitmap(pngBytes)
+	bmp, _ := ui.DecodeBitmapScaled(pngBytes, 640)
+	if bmp != nil {
+		bmp.ReleasePixels()
+	}
 	return imageInspection{
 		Label:   label,
 		Format:  strings.ToUpper(format),
@@ -907,8 +910,8 @@ func (is *imageInfoSession) Render() {
 						ui.Row().Style(uikit.CardRow).Children(func() {
 							ui.ButtonBase().
 								Focusable().
-								Label("Swatch " + swCopy.Hex).
-								Tooltip(i18n.T("点击或按回车复制色值 ", "Click or press Enter to copy ") + swCopy.Hex).
+								Label("Swatch "+swCopy.Hex).
+								Tooltip(i18n.T("点击或按回车复制色值 ", "Click or press Enter to copy ")+swCopy.Hex).
 								OnClick(func() { is.copyHexToast(swCopy.Hex) }).
 								Style(
 									s.Width(28),

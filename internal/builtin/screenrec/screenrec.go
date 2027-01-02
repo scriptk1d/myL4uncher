@@ -1,9 +1,11 @@
 package screenrec
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,6 +44,7 @@ type Controller interface {
 	Start(opts screenrec.RecordOptions) error
 	Pause() bool
 	Resume() bool
+	SaveReplay()
 	Stop()
 	Cancel()
 	Snapshot() screenrec.StatusSnapshot
@@ -59,18 +62,50 @@ type Controller interface {
 }
 
 type localController struct {
-	prov *Provider
+	prov       *Provider
+	mu         sync.Mutex
+	onFinished func(screenrec.RecordingEntry, error)
+}
+
+func (l *localController) cleanupLiveAnnotations() {
+	if l.prov.annotations != nil {
+		l.prov.annotations.Clear()
+	}
+	if l.prov.overlayHost != nil {
+		l.prov.overlayHost.Close()
+	}
 }
 
 func (l *localController) Start(opts screenrec.RecordOptions) error {
 	return l.prov.recorder.Start(opts)
 }
-func (l *localController) Pause() bool                        { return l.prov.recorder.Pause() }
-func (l *localController) Resume() bool                       { return l.prov.recorder.Resume() }
-func (l *localController) Stop()                              { l.prov.recorder.Stop() }
-func (l *localController) Cancel()                            { l.prov.recorder.Cancel() }
+func (l *localController) Pause() bool  { return l.prov.recorder.Pause() }
+func (l *localController) Resume() bool { return l.prov.recorder.Resume() }
+func (l *localController) SaveReplay() {
+	go func() {
+		defer func() { _ = recover() }()
+		entry, err := l.prov.recorder.SaveReplay()
+		l.mu.Lock()
+		cb := l.onFinished
+		l.mu.Unlock()
+		if cb != nil {
+			cb(entry, err)
+		}
+	}()
+}
+func (l *localController) Stop() {
+	l.cleanupLiveAnnotations()
+	l.prov.recorder.Stop()
+}
+func (l *localController) Cancel() {
+	l.cleanupLiveAnnotations()
+	l.prov.recorder.Cancel()
+}
 func (l *localController) Snapshot() screenrec.StatusSnapshot { return l.prov.recorder.Snapshot() }
 func (l *localController) SetCallbacks(onState func(screenrec.StatusSnapshot), onFinished func(screenrec.RecordingEntry, error)) {
+	l.mu.Lock()
+	l.onFinished = onFinished
+	l.mu.Unlock()
 	l.prov.recorder.SetCallbacks(
 		func(snap screenrec.StatusSnapshot) {
 			if l.prov.hudHost != nil {
@@ -81,6 +116,7 @@ func (l *localController) SetCallbacks(onState func(screenrec.StatusSnapshot), o
 			}
 		},
 		func(entry screenrec.RecordingEntry, err error) {
+			l.cleanupLiveAnnotations()
 			if l.prov.hudHost != nil {
 				l.prov.hudHost.Sync(l.prov.recorder.Snapshot())
 			}
@@ -103,19 +139,17 @@ func (l *localController) CloseOverlay() {
 func (l *localController) AddAnnotation(ann screencap.Annotation) screencap.Annotation {
 	return l.prov.annotations.AddNormalized(ann)
 }
-func (l *localController) UndoAnnotation() bool          { return l.prov.annotations.Undo() }
-func (l *localController) RedoAnnotation() bool          { return l.prov.annotations.Redo() }
-func (l *localController) ClearAnnotations()             { l.prov.annotations.Clear() }
-func (l *localController) SetAnnotationsVisible(v bool)  { l.prov.annotations.SetVisible(v) }
+func (l *localController) UndoAnnotation() bool         { return l.prov.annotations.Undo() }
+func (l *localController) RedoAnnotation() bool         { return l.prov.annotations.Redo() }
+func (l *localController) ClearAnnotations()            { l.prov.annotations.Clear() }
+func (l *localController) SetAnnotationsVisible(v bool) { l.prov.annotations.SetVisible(v) }
 func (l *localController) AnnotationsSnapshot() ([]screencap.Annotation, bool, bool) {
 	return l.prov.annotations.Snapshot()
 }
 func (l *localController) SetAnnotationsOnChange(fn func()) { l.prov.annotations.SetOnChange(fn) }
 func (l *localController) Shutdown() {
+	l.cleanupLiveAnnotations()
 	l.prov.recorder.Cancel()
-	if l.prov.overlayHost != nil {
-		l.prov.overlayHost.Close()
-	}
 	if l.prov.hudHost != nil {
 		l.prov.hudHost.Close()
 	}
@@ -189,19 +223,19 @@ func (p *Provider) SetRegionPicker(fn func(onPicked func(image.Rectangle))) { p.
 func (p *Provider) Manifest() core.ToolManifest {
 	return core.ToolManifest{
 		ID:            "screenrec",
-		Name:          "Screen Recorder",
+		Name:          "Screen Recorder Studio",
 		NameZH:        "屏幕录制工作台",
-		Description:   "Record full screen, active window, or custom regions to built-in GIF, MP4, or WebM with countdown and history",
-		DescriptionZH: "支持全屏、活动窗口与自定义区域录屏，内置免依赖 GIF 录制并支持 MP4/WebM 输出、倒计时与历史管理",
+		Description:   "Studio screen recorder with dual-track desktop+mic audio mixer, GPU/HEVC/x264 encoder, MKV auto-remux, replay buffer, and live annotations",
+		DescriptionZH: "专业级屏幕录制工作台，支持桌面音频+麦克风双轨混音、GPU/HEVC/x264 编码、MKV 自动转 MP4、回放缓存与实时标注",
 		Icon:          uikit.IconRecord,
 		Features: []core.FeatureSpec{
 			{
 				Code:       "screenrec.studio",
 				Title:      "Screen Recorder Studio",
 				TitleZH:    "屏幕录制工作台",
-				Subtitle:   "Record screen or region to GIF, MP4, or WebM with FPS, quality, countdown, and pause/resume controls",
-				SubtitleZH: "录制全屏或指定区域为 GIF / MP4 / WebM，支持帧率、画质、倒计时、暂停继续与历史回看",
-				Keywords:   []string{"record", "recorder", "screenrec", "gif", "video", "screencast", "luping", "录屏", "录制", "屏幕录制", "动态图"},
+				Subtitle:   "Record screen, window, or region to MKV/MP4/MOV/WebM/GIF with dual audio mixer, GPU encoder, and replay buffer",
+				SubtitleZH: "录制全屏/窗口/区域为 MKV/MP4/MOV/WebM/GIF，支持桌面+麦克风混音、码率控制、自动转封装与回放缓存",
+				Keywords:   []string{"record", "recorder", "screenrec", "studio", "gif", "video", "mkv", "replay", "screencast", "luping", "录屏", "录制", "屏幕录制", "回放缓存", "动态图"},
 				Mode:       core.ModeWindow,
 				SuperPanel: true,
 				Triggers: []core.TriggerRule{
@@ -230,14 +264,49 @@ type screenRecSession struct {
 	ctx     core.SessionContext
 	confirm *uikit.ConfirmController
 
-	modeSig        *ui.Signal[screencap.CaptureMode]
-	formatSig      *ui.Signal[screenrec.OutputFormat]
-	engineSig      *ui.Signal[string]
-	fpsSig         *ui.Signal[int]
-	qualitySig     *ui.Signal[screenrec.QualityPreset]
-	delaySig       *ui.Signal[int]
-	cursorSig      *ui.Signal[bool]
-	audioSig       *ui.Signal[bool]
+	leftTabSig *ui.Signal[string] // "sources" | "encoder"
+
+	// Capture source & display selection
+	displayIdxSig *ui.Signal[int] // -1 = cursor display, >=0 = explicit display index
+	modeSig       *ui.Signal[screencap.CaptureMode]
+	formatSig     *ui.Signal[screenrec.OutputFormat]
+	engineSig     *ui.Signal[string]
+	fpsSig        *ui.Signal[int]
+	qualitySig    *ui.Signal[screenrec.QualityPreset]
+	delaySig      *ui.Signal[int]
+	cursorSig     *ui.Signal[bool]
+	hudSig        *ui.Signal[bool]
+
+	// Studio encoder & scaling
+	encoderSig    *ui.Signal[string]
+	rateCtrlSig   *ui.Signal[string]
+	crfSig        *ui.Signal[int]
+	bitrateSig    *ui.Signal[int]
+	keyframeSig   *ui.Signal[int]
+	presetSig     *ui.Signal[string]
+	resolutionSig *ui.Signal[string]
+	scaleFltSig   *ui.Signal[string]
+	autoRemuxSig  *ui.Signal[bool]
+	replaySecSig  *ui.Signal[int]
+
+	// Dual-track Audio Mixer
+	sysAudioSig   *ui.Signal[bool]
+	sysDevSig     *ui.Signal[string]
+	sysGainSig    *ui.Signal[float64]
+	micAudioSig   *ui.Signal[bool]
+	micDevSig     *ui.Signal[string]
+	micGainSig    *ui.Signal[float64]
+	micNoiseSig   *ui.Signal[bool]
+	audioCodecSig *ui.Signal[string]
+	audioRateSig  *ui.Signal[int]
+	audioBitrSig  *ui.Signal[int]
+
+	audioMu     sync.RWMutex
+	sysDevices  []screenrec.AudioDevice
+	micDevices  []screenrec.AudioDevice
+	audioRevSig *ui.Signal[uint64]
+
+	// Region & output directory inputs (kept stable outside Dynamic loops)
 	regXSig        *ui.Signal[string]
 	regYSig        *ui.Signal[string]
 	regWSig        *ui.Signal[string]
@@ -280,54 +349,62 @@ func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSess
 		return false
 	}
 
+	rc := store.DefaultScreenRecConfig()
 	saveDir := ""
-	defFmt := screenrec.FormatMP4
-	defEngine := ""
-	defFPS := 24
-	defQual := screenrec.QualityMedium
-	defDelay := 3
-	defCursor := true
-	defAudio := false
 	if prov.cfgStore != nil {
 		cfg := prov.cfgStore.Get()
 		saveDir = cfg.ScreenRecSaveDir
-		rc := cfg.ScreenRec
-		if rc.DefaultFormat != "" {
-			defFmt = screenrec.OutputFormat(rc.DefaultFormat)
-		}
-		defEngine = rc.BackendPreference
-		if rc.DefaultFPS >= 2 && rc.DefaultFPS <= 60 {
-			defFPS = rc.DefaultFPS
-		}
-		if rc.DefaultQuality != "" {
-			defQual = screenrec.QualityPreset(rc.DefaultQuality)
-		}
-		if rc.DefaultDelaySec >= 0 && rc.DefaultDelaySec <= 10 {
-			defDelay = rc.DefaultDelaySec
-		}
-		defCursor = rc.IncludeCursor
-		defAudio = rc.RecordAudio
+		rc = cfg.ScreenRec
+	}
+	defFmt := screenrec.OutputFormat(rc.DefaultFormat)
+	if defFmt == "" {
+		defFmt = screenrec.FormatMP4
 	}
 	if !backendAvail(defFmt) {
 		defFmt = screenrec.FormatGIF
-		if defFPS > 15 {
-			defFPS = 12
+		if rc.DefaultFPS > 15 {
+			rc.DefaultFPS = 12
 		}
 	}
+	defSysAudio := rc.RecordSystemAudio || (rc.RecordAudio && !rc.RecordSystemAudio && !rc.RecordMicAudio)
+	defMicAudio := rc.RecordMicAudio
 
 	ctrl := prov.ctrl()
 	ss := &screenRecSession{
 		prov:           prov,
 		ctx:            ctx,
 		confirm:        uikit.NewConfirmController(),
+		leftTabSig:     ui.NewSignal("sources"),
+		displayIdxSig:  ui.NewSignal(-1),
 		modeSig:        ui.NewSignal(screencap.ModeFullScreen),
 		formatSig:      ui.NewSignal(defFmt),
-		engineSig:      ui.NewSignal(defEngine),
-		fpsSig:         ui.NewSignal(defFPS),
-		qualitySig:     ui.NewSignal(defQual),
-		delaySig:       ui.NewSignal(defDelay),
-		cursorSig:      ui.NewSignal(defCursor),
-		audioSig:       ui.NewSignal(defAudio),
+		engineSig:      ui.NewSignal(rc.BackendPreference),
+		fpsSig:         ui.NewSignal(max(2, rc.DefaultFPS)),
+		qualitySig:     ui.NewSignal(screenrec.QualityPreset(rc.DefaultQuality)),
+		delaySig:       ui.NewSignal(rc.DefaultDelaySec),
+		cursorSig:      ui.NewSignal(rc.IncludeCursor),
+		hudSig:         ui.NewSignal(rc.ShowFloatingHUD),
+		encoderSig:     ui.NewSignal(nonEmptyOr(rc.VideoEncoder, "auto")),
+		rateCtrlSig:    ui.NewSignal(nonEmptyOr(rc.RateControl, "crf")),
+		crfSig:         ui.NewSignal(rc.CRF),
+		bitrateSig:     ui.NewSignal(max(1000, rc.VideoBitrateKbps)),
+		keyframeSig:    ui.NewSignal(rc.KeyframeSec),
+		presetSig:      ui.NewSignal(nonEmptyOr(rc.EncoderPreset, "veryfast")),
+		resolutionSig:  ui.NewSignal(nonEmptyOr(rc.OutputResolution, "native")),
+		scaleFltSig:    ui.NewSignal(nonEmptyOr(rc.ScaleFilter, "bicubic")),
+		autoRemuxSig:   ui.NewSignal(rc.AutoRemuxMP4),
+		replaySecSig:   ui.NewSignal(rc.ReplayBufferSec),
+		sysAudioSig:    ui.NewSignal(defSysAudio),
+		sysDevSig:      ui.NewSignal(nonEmptyOr(rc.SystemAudioDevice, "default")),
+		sysGainSig:     ui.NewSignal(rc.SystemAudioGainDB),
+		micAudioSig:    ui.NewSignal(defMicAudio),
+		micDevSig:      ui.NewSignal(nonEmptyOr(rc.MicAudioDevice, "default")),
+		micGainSig:     ui.NewSignal(rc.MicAudioGainDB),
+		micNoiseSig:    ui.NewSignal(rc.MicNoiseSuppress),
+		audioCodecSig:  ui.NewSignal(nonEmptyOr(rc.AudioCodec, "aac")),
+		audioRateSig:   ui.NewSignal(max(44100, rc.AudioSampleRate)),
+		audioBitrSig:   ui.NewSignal(max(128, rc.AudioBitrateKbps)),
+		audioRevSig:    ui.NewSignal[uint64](1),
 		regXSig:        ui.NewSignal("0"),
 		regYSig:        ui.NewSignal("0"),
 		regWSig:        ui.NewSignal("1280"),
@@ -344,6 +421,9 @@ func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSess
 		stopTick:       make(chan struct{}),
 	}
 
+	// Probe OS audio devices asynchronously so opening Studio is instant and never stalls UI startup.
+	go ss.refreshAudioDevices()
+
 	ctrl.SetCallbacks(
 		func(snap screenrec.StatusSnapshot) {
 			ss.dispatchUI(func() {
@@ -355,12 +435,13 @@ func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSess
 				snap := ctrl.Snapshot()
 				ss.snapSig.Set(snap)
 				ss.revSig.Set(ss.revSig.Peek() + 1)
+				ss.annRevSig.Set(ss.annRevSig.Peek() + 1)
 				if err != nil {
 					ss.ctx.NotifyError(err.Error())
 					return
 				}
 				if ss.ctx.Toast != nil && entry.FilePath != "" {
-					ss.ctx.Toast(i18n.T("录制完成: ", "Recording saved: ") + filepath.Base(entry.FilePath))
+					ss.ctx.Toast(i18n.T("已保存视频: ", "Saved video: ") + filepath.Base(entry.FilePath))
 				}
 			})
 		},
@@ -380,6 +461,76 @@ func newScreenRecSession(prov *Provider, ctx core.SessionContext) *screenRecSess
 
 	go ss.pollElapsed()
 	return ss
+}
+
+func nonEmptyOr(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
+}
+
+func (ss *screenRecSession) refreshAudioDevices() {
+	defer func() { _ = recover() }()
+	sysDevs, micDevs := screenrec.ListAudioDevices()
+	ss.audioMu.Lock()
+	ss.sysDevices = sysDevs
+	ss.micDevices = micDevs
+	ss.audioMu.Unlock()
+	ss.uiMu.Lock()
+	closed := ss.closed
+	uc := ss.uiCtx
+	ss.uiMu.Unlock()
+	if closed || uc == nil {
+		return
+	}
+	uc.Post(func() {
+		defer func() { _ = recover() }()
+		ss.uiMu.Lock()
+		isClosed := ss.closed
+		ss.uiMu.Unlock()
+		if isClosed {
+			return
+		}
+		ss.audioRevSig.Set(ss.audioRevSig.Peek() + 1)
+	})
+}
+
+func (ss *screenRecSession) persistConfig() {
+	if ss.prov.cfgStore == nil {
+		return
+	}
+	_ = ss.prov.cfgStore.Update(func(c *store.Config) {
+		c.ScreenRecSaveDir = strings.TrimSpace(ss.saveDirSig.Peek())
+		c.ScreenRec.DefaultFormat = string(ss.formatSig.Peek())
+		c.ScreenRec.DefaultFPS = ss.fpsSig.Peek()
+		c.ScreenRec.DefaultQuality = string(ss.qualitySig.Peek())
+		c.ScreenRec.DefaultDelaySec = ss.delaySig.Peek()
+		c.ScreenRec.IncludeCursor = ss.cursorSig.Peek()
+		c.ScreenRec.ShowFloatingHUD = ss.hudSig.Peek()
+		c.ScreenRec.BackendPreference = ss.engineSig.Peek()
+		c.ScreenRec.VideoEncoder = ss.encoderSig.Peek()
+		c.ScreenRec.RateControl = ss.rateCtrlSig.Peek()
+		c.ScreenRec.CRF = ss.crfSig.Peek()
+		c.ScreenRec.VideoBitrateKbps = ss.bitrateSig.Peek()
+		c.ScreenRec.KeyframeSec = ss.keyframeSig.Peek()
+		c.ScreenRec.EncoderPreset = ss.presetSig.Peek()
+		c.ScreenRec.OutputResolution = ss.resolutionSig.Peek()
+		c.ScreenRec.ScaleFilter = ss.scaleFltSig.Peek()
+		c.ScreenRec.AutoRemuxMP4 = ss.autoRemuxSig.Peek()
+		c.ScreenRec.ReplayBufferSec = ss.replaySecSig.Peek()
+		c.ScreenRec.RecordSystemAudio = ss.sysAudioSig.Peek()
+		c.ScreenRec.SystemAudioDevice = ss.sysDevSig.Peek()
+		c.ScreenRec.SystemAudioGainDB = ss.sysGainSig.Peek()
+		c.ScreenRec.RecordMicAudio = ss.micAudioSig.Peek()
+		c.ScreenRec.MicAudioDevice = ss.micDevSig.Peek()
+		c.ScreenRec.MicAudioGainDB = ss.micGainSig.Peek()
+		c.ScreenRec.MicNoiseSuppress = ss.micNoiseSig.Peek()
+		c.ScreenRec.AudioCodec = ss.audioCodecSig.Peek()
+		c.ScreenRec.AudioSampleRate = ss.audioRateSig.Peek()
+		c.ScreenRec.AudioBitrateKbps = ss.audioBitrSig.Peek()
+		c.ScreenRec.RecordAudio = c.ScreenRec.RecordSystemAudio || c.ScreenRec.RecordMicAudio
+	})
 }
 
 func (ss *screenRecSession) pollElapsed() {
@@ -432,8 +583,8 @@ func (ss *screenRecSession) Title() string {
 	return i18n.T("屏幕录制工作台", "Screen Recorder Studio")
 }
 func (ss *screenRecSession) Icon() *ui.SVG                 { return uikit.IconRecord }
-func (ss *screenRecSession) PreferredWidth() int           { return 980 }
-func (ss *screenRecSession) PreferredHeight() int          { return 640 }
+func (ss *screenRecSession) PreferredWidth() int           { return 1060 }
+func (ss *screenRecSession) PreferredHeight() int          { return 700 }
 func (ss *screenRecSession) HideDetachedSearchInput() bool { return true }
 
 func (ss *screenRecSession) Close() {
@@ -453,7 +604,7 @@ func (ss *screenRecSession) Actions() []core.ActionItem {
 			Shortcut: "Ctrl+R",
 			Run: func() {
 				if ss.prov.ctrl().Snapshot().State == screenrec.StateIdle {
-					ss.startRecording()
+					ss.startRecording(false)
 				} else {
 					go func() {
 						defer func() { _ = recover() }()
@@ -462,10 +613,22 @@ func (ss *screenRecSession) Actions() []core.ActionItem {
 				}
 			},
 		},
+		{
+			ID:       "save_replay",
+			Title:    i18n.T("保存回放片段", "Save Replay Clip"),
+			Shortcut: "Ctrl+Shift+S",
+			Run: func() {
+				if ss.prov.ctrl().Snapshot().ReplayActive {
+					ss.prov.ctrl().SaveReplay()
+				}
+			},
+		},
 	}
 }
 
-func (ss *screenRecSession) startRecording() {
+func (ss *screenRecSession) startRecording(forceReplay bool) {
+	ss.persistConfig()
+
 	rx, _ := strconv.Atoi(strings.TrimSpace(ss.regXSig.Peek()))
 	ry, _ := strconv.Atoi(strings.TrimSpace(ss.regYSig.Peek()))
 	rw, _ := strconv.Atoi(strings.TrimSpace(ss.regWSig.Peek()))
@@ -477,9 +640,6 @@ func (ss *screenRecSession) startRecording() {
 		rh = 720
 	}
 	dir := strings.TrimSpace(ss.saveDirSig.Peek())
-	if ss.prov.cfgStore != nil && dir != ss.prov.cfgStore.Get().ScreenRecSaveDir {
-		_ = ss.prov.cfgStore.Update(func(c *store.Config) { c.ScreenRecSaveDir = dir })
-	}
 
 	var dispBounds image.Rectangle
 	var multiDisp bool
@@ -487,7 +647,13 @@ func (ss *screenRecSession) startRecording() {
 	displays := desktop.Screen.Displays()
 	if len(displays) > 0 {
 		multiDisp = len(displays) > 1
-		disp := desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint())
+		selIdx := ss.displayIdxSig.Peek()
+		var disp desktop.Display
+		if selIdx >= 0 && selIdx < len(displays) {
+			disp = displays[selIdx]
+		} else {
+			disp = desktop.Screen.DisplayNearestPoint(desktop.Screen.CursorScreenPoint())
+		}
 		if disp.Bounds.Width > 0 && disp.Bounds.Height > 0 {
 			dispBounds = image.Rect(disp.Bounds.X, disp.Bounds.Y, disp.Bounds.X+disp.Bounds.Width, disp.Bounds.Y+disp.Bounds.Height)
 		}
@@ -496,6 +662,16 @@ func (ss *screenRecSession) startRecording() {
 		}
 	}
 
+	replaySec := 0
+	if forceReplay {
+		replaySec = ss.replaySecSig.Peek()
+		if replaySec <= 0 {
+			replaySec = 30
+		}
+	}
+
+	recSys := ss.sysAudioSig.Peek()
+	recMic := ss.micAudioSig.Peek()
 	ctrl := ss.prov.ctrl()
 	err := ctrl.Start(screenrec.RecordOptions{
 		Mode:              ss.modeSig.Peek(),
@@ -508,9 +684,29 @@ func (ss *screenRecSession) startRecording() {
 		Quality:           ss.qualitySig.Peek(),
 		DelaySec:          ss.delaySig.Peek(),
 		IncludeCursor:     ss.cursorSig.Peek(),
-		RecordAudio:       ss.audioSig.Peek(),
+		RecordAudio:       recSys || recMic,
 		OutputDir:         dir,
 		BackendPreference: ss.engineSig.Peek(),
+		VideoEncoder:      ss.encoderSig.Peek(),
+		RateControl:       ss.rateCtrlSig.Peek(),
+		CRF:               ss.crfSig.Peek(),
+		VideoBitrateKbps:  ss.bitrateSig.Peek(),
+		KeyframeSec:       ss.keyframeSig.Peek(),
+		EncoderPreset:     ss.presetSig.Peek(),
+		OutputResolution:  ss.resolutionSig.Peek(),
+		ScaleFilter:       ss.scaleFltSig.Peek(),
+		AutoRemuxMP4:      ss.autoRemuxSig.Peek(),
+		ReplayBufferSec:   replaySec,
+		RecordSystemAudio: recSys,
+		SystemAudioDevice: ss.sysDevSig.Peek(),
+		SystemAudioGainDB: ss.sysGainSig.Peek(),
+		RecordMicAudio:    recMic,
+		MicAudioDevice:    ss.micDevSig.Peek(),
+		MicAudioGainDB:    ss.micGainSig.Peek(),
+		MicNoiseSuppress:  ss.micNoiseSig.Peek(),
+		AudioSampleRate:   ss.audioRateSig.Peek(),
+		AudioBitrateKbps:  ss.audioBitrSig.Peek(),
+		AudioCodec:        ss.audioCodecSig.Peek(),
 		HasLiveAnnotations: func() bool {
 			items, vis, _ := ctrl.AnnotationsSnapshot()
 			return vis && len(items) > 0
@@ -544,6 +740,39 @@ func (ss *screenRecSession) pickRegionOnScreen() {
 	})
 }
 
+func (ss *screenRecSession) remuxEntryAsync(ent screenrec.RecordingEntry) {
+	go func() {
+		defer func() { _ = recover() }()
+		mp4Path, err := screenrec.RemuxToMP4(context.Background(), ent.FilePath)
+		ss.dispatchUI(func() {
+			if err != nil {
+				ss.ctx.NotifyError(err.Error())
+				return
+			}
+			var sz int64
+			if st, stErr := os.Stat(mp4Path); stErr == nil {
+				sz = st.Size()
+			}
+			ss.prov.history.Add(screenrec.RecordingEntry{
+				ID:         fmt.Sprintf("remux-%d", time.Now().UnixNano()),
+				FilePath:   mp4Path,
+				Format:     screenrec.FormatMP4,
+				Width:      ent.Width,
+				Height:     ent.Height,
+				FPS:        ent.FPS,
+				DurationMS: ent.DurationMS,
+				SizeBytes:  sz,
+				Backend:    ent.Backend + "+remux",
+				CreatedAt:  time.Now(),
+			})
+			ss.revSig.Set(ss.revSig.Peek() + 1)
+			if ss.ctx.Toast != nil {
+				ss.ctx.Toast(i18n.T("无损转封装完成: ", "Remuxed to MP4: ") + filepath.Base(mp4Path))
+			}
+		})
+	}()
+}
+
 // Render builds the Screen Recorder Studio UI without rebuilding TextInputs or ScrollView on 350ms timer ticks.
 func (ss *screenRecSession) Render() {
 	ss.uiMu.Lock()
@@ -555,13 +784,14 @@ func (ss *screenRecSession) Render() {
 		ui.Dynamic(func() {
 			_ = i18n.LangSignal.Get()
 			snap := ss.snapSig.Get()
+			replayCfg := ss.replaySecSig.Get()
 			isBusy := snap.State != screenrec.StateIdle
 			isFinalizing := snap.State == screenrec.StateFinalizing
 			ctrl := ss.prov.ctrl()
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 				ui.Row().Style(
-					s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Align(s.Center),
+					s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(10, 14), s.Gap(6), s.Align(s.Center), s.Wrap(true),
 					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0),
 				).Children(func() {
 					var stateLabel string
@@ -574,8 +804,13 @@ func (ss *screenRecSession) Render() {
 						stateLabel = i18n.T("请在系统弹窗中选择窗口或屏幕…", "Select window/screen in system dialog…")
 						stateTone = components.ToneAccent
 					case screenrec.StateRecording:
-						stateLabel = fmt.Sprintf("● REC %s · %d frames", formatDuration(snap.Elapsed), snap.FrameCount)
-						stateTone = components.ToneDanger
+						if snap.ReplayActive {
+							stateLabel = fmt.Sprintf("↺ %s %s", i18n.T("回放缓存运行中", "REPLAY BUFFER"), formatDuration(snap.Elapsed))
+							stateTone = components.ToneAccent
+						} else {
+							stateLabel = fmt.Sprintf("● REC %s · %d frames", formatDuration(snap.Elapsed), snap.FrameCount)
+							stateTone = components.ToneDanger
+						}
 					case screenrec.StatePaused:
 						stateLabel = fmt.Sprintf("❚❚ %s %s", i18n.T("已暂停", "PAUSED"), formatDuration(snap.Elapsed))
 						stateTone = components.ToneWarning
@@ -590,6 +825,12 @@ func (ss *screenRecSession) Render() {
 					if snap.Backend != "" {
 						uikit.StatusBadge(snap.Backend, components.ToneNeutral)
 					}
+					if snap.ActiveEncoder != "" {
+						uikit.StatusBadge(snap.ActiveEncoder, components.ToneAccent)
+					}
+					if snap.AudioSummary != "" {
+						uikit.StatusBadge("♪ "+snap.AudioSummary, components.ToneSuccess)
+					}
 					ui.Box().Style(s.Grow(1))
 
 					uikit.SecondaryButtonSM(i18n.T("悬浮标注层", "Live Overlay"), func() {
@@ -603,8 +844,18 @@ func (ss *screenRecSession) Render() {
 						}
 					})
 					if !isBusy {
-						uikit.PrimaryButtonSM(i18n.T("开始录制", "Start Recording"), ss.startRecording)
+						uikit.PrimaryButtonSM(i18n.T("开始录制", "Start Recording"), func() { ss.startRecording(false) })
+						repLabel := i18n.T("启动回放缓存", "Replay Buffer")
+						if replayCfg > 0 {
+							repLabel = fmt.Sprintf("%s (%ds)", i18n.T("启动回放", "Start Replay"), replayCfg)
+						}
+						uikit.SecondaryButtonSM(repLabel, func() { ss.startRecording(true) })
 					} else {
+						if snap.ReplayActive && !isFinalizing {
+							uikit.PrimaryButtonSM(i18n.T("保存回放片段", "Save Replay"), func() {
+								ctrl.SaveReplay()
+							})
+						}
 						if snap.CanPauseResume && !isFinalizing {
 							if snap.State == screenrec.StatePaused {
 								uikit.SecondaryButtonSM(i18n.T("继续", "Resume"), func() { ctrl.Resume() })
@@ -612,8 +863,12 @@ func (ss *screenRecSession) Render() {
 								uikit.SecondaryButtonSM(i18n.T("暂停", "Pause"), func() { ctrl.Pause() })
 							}
 						}
+						stopLbl := i18n.T("停止并保存", "Stop & Save")
+						if snap.ReplayActive {
+							stopLbl = i18n.T("停止回放缓存", "Stop Replay")
+						}
 						uikit.Button(button.Options{
-							Label:          i18n.T("停止并保存", "Stop & Save"),
+							Label:          stopLbl,
 							Variant:        button.VariantPrimary,
 							Size:           button.SizeSM,
 							Disabled:       isFinalizing,
@@ -625,18 +880,15 @@ func (ss *screenRecSession) Render() {
 								}()
 							},
 						})
-						uikit.Button(button.Options{
-							Label:          i18n.T("取消", "Cancel"),
-							Variant:        button.VariantDanger,
-							Size:           button.SizeSM,
-							Disabled:       isFinalizing,
-							DisabledReason: i18n.T("正在写入视频文件…", "Finalizing video output…"),
-							OnClick: func() {
-								go func() {
-									defer func() { _ = recover() }()
-									ctrl.Cancel()
-								}()
-							},
+						cancelLbl := i18n.T("取消", "Cancel")
+						if isFinalizing {
+							cancelLbl = i18n.T("强制停止", "Force Stop")
+						}
+						uikit.DangerButtonSM(cancelLbl, func() {
+							go func() {
+								defer func() { _ = recover() }()
+								ctrl.Cancel()
+							}()
 						})
 					}
 				})
@@ -646,7 +898,7 @@ func (ss *screenRecSession) Render() {
 						s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Align(s.Center),
 						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Danger), s.Radius(0),
 					).Children(func() {
-						ui.Text(i18n.T("上次录制失败：", "Last recording error: ") + snap.LastError).
+						ui.Text(i18n.T("上次录制失败：", "Last recording error: ")+snap.LastError).
 							Style(s.Grow(1), s.FontSize(11), s.TextColor(s.Palette.Danger))
 						if ss.formatSig.Peek() != screenrec.FormatGIF {
 							uikit.ChipButton(i18n.T("改用内置 GIF", "Switch to Built-in GIF"), "", false, func() {
@@ -658,190 +910,33 @@ func (ss *screenRecSession) Render() {
 			})
 		})
 
-		// 2. Main 2-Column Workspace: Left Settings Deck, Right History / Live Annotate Deck
+		// 2. Main 2-Column Workspace: Left Studio Settings Deck, Right History / Live Annotate Deck
 		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
-			// Left Configuration Deck (static container keeping TextInputs stable while recording)
+			// Left Configuration Deck (static container keeping ScrollView & TextInputs stable while recording)
 			ui.Column().Style(
-				s.Width(420), s.NoShrink(true), s.Height(s.Fill), s.Padding(12), s.Gap(10),
+				s.Width(470), s.NoShrink(true), s.Height(s.Fill), s.Padding(12), s.Gap(8),
 				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(0),
 			).Children(func() {
-				// Mode + Format + FPS + Quality + Options chips
+				// Left sub-tab selector (Sources & Audio Mixer vs Encoder & Output)
 				ui.Dynamic(func() {
 					_ = i18n.LangSignal.Get()
-					mode := ss.modeSig.Get()
-					format := ss.formatSig.Get()
-					enginePref := ss.engineSig.Get()
-					fps := ss.fpsSig.Get()
-					qual := ss.qualitySig.Get()
-					delay := ss.delaySig.Get()
-					incCursor := ss.cursorSig.Get()
-					recAudio := ss.audioSig.Get()
-					_ = ss.backendsRevSig.Get()
-					ss.backendsMu.RLock()
-					backends := append([]screenrec.BackendStatus(nil), ss.backends...)
-					ss.backendsMu.RUnlock()
-					isBusy := ss.prov.ctrl().Snapshot().State != screenrec.StateIdle
-					waylandPortal := screenrec.IsWaylandPortalAvailable()
+					lt := ss.leftTabSig.Get()
+					ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+						uikit.ChipButton(i18n.T("采集源与混音器", "Sources & Audio Mixer"), "", lt != "encoder", func() { ss.leftTabSig.Set("sources") })
+						uikit.ChipButton(i18n.T("编码器与输出设置", "Encoder & Output"), "", lt == "encoder", func() { ss.leftTabSig.Set("encoder") })
+					})
+				})
 
-					ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-						ui.Text(i18n.T("录制源与区域", "Capture Source")).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
-							winZH, winEN := "活动窗口", "Active Window"
-							if waylandPortal {
-								winZH, winEN = "选择窗口 (系统弹窗)", "Pick Window (Portal)"
-							}
-							modes := []struct {
-								m  screencap.CaptureMode
-								zh string
-								en string
-							}{
-								{screencap.ModeFullScreen, "全屏 / 屏幕选择", "Full Screen"},
-								{screencap.ModeActiveWindow, winZH, winEN},
-								{screencap.ModeRegion, "自定义区域", "Custom Region"},
-							}
-							for _, item := range modes {
-								cm := item.m
-								v := button.VariantSecondary
-								if mode == cm {
-									v = button.VariantPrimary
-								}
-								uikit.Button(button.Options{
-									Label:          i18n.T(item.zh, item.en),
-									Variant:        v,
-									Size:           button.SizeSM,
-									Disabled:       isBusy,
-									DisabledReason: i18n.T("录制过程中不可修改", "Locked while recording"),
-									OnClick:        func() { ss.modeSig.Set(cm) },
-								})
-							}
-							if ss.prov.regionPicker != nil {
-								uikit.SecondaryButtonSM(i18n.T("框选区域", "Pick Region"), ss.pickRegionOnScreen)
-							}
-						})
-
-						if mode == screencap.ModeRegion {
-							ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
-								for _, pre := range [][2]string{{"800", "600"}, {"1280", "720"}, {"1920", "1080"}} {
-									pw, ph := pre[0], pre[1]
-									uikit.ChipButton(pw+"×"+ph, "", false, func() {
-										ss.regWSig.Set(pw)
-										ss.regHSig.Set(ph)
-									})
-								}
-							})
+				// Scrollable settings area (outer ScrollView stays mounted across option changes)
+				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+					ui.Dynamic(func() {
+						_ = i18n.LangSignal.Get()
+						lt := ss.leftTabSig.Get()
+						if lt == "encoder" {
+							ss.renderEncoderSettings()
+						} else {
+							ss.renderSourcesAndAudioMixer()
 						}
-
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-							ui.Text(i18n.T("输出格式与编码后端", "Output Format")).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-							ui.Box().Style(s.Grow(1))
-							uikit.ChipButton(i18n.T("重新检测", "Re-probe"), "", false, func() {
-								probed := screenrec.ProbeBackends()
-								ss.backendsMu.Lock()
-								ss.backends = probed
-								ss.backendsMu.Unlock()
-								ss.backendsRevSig.Set(ss.backendsRevSig.Peek() + 1)
-							})
-						})
-
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6)).Children(func() {
-							for _, bk := range backends {
-								f := bk.Format
-								lbl := strings.ToUpper(string(f))
-								if f == screenrec.FormatGIF {
-									lbl = i18n.T("GIF (内置)", "GIF (Built-in)")
-								}
-								v := button.VariantSecondary
-								if format == f {
-									v = button.VariantPrimary
-								}
-								uikit.Button(button.Options{
-									Label:          lbl,
-									Variant:        v,
-									Size:           button.SizeSM,
-									Disabled:       isBusy,
-									DisabledReason: i18n.T("录制过程中不可修改", "Locked while recording"),
-									OnClick:        func() { ss.formatSig.Set(f) },
-								})
-							}
-						})
-
-						if waylandPortal {
-							ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
-								engines := []struct {
-									val string
-									zh  string
-									en  string
-								}{
-									{"", "引擎: 自动 (Wayland 原生)", "Engine: Auto (Wayland Portal)"},
-									{"portal-pipewire", "系统窗口选择器 (PipeWire)", "System Picker (PipeWire)"},
-									{"ffmpeg-pipe", "帧管线 (支持实时标注)", "Frame Pipe (Live Annotate)"},
-								}
-								for _, eng := range engines {
-									ev := eng.val
-									uikit.ChipButton(i18n.T(eng.zh, eng.en), "", enginePref == ev, func() {
-										if !isBusy {
-											ss.engineSig.Set(ev)
-										}
-									})
-								}
-							})
-						}
-
-						for _, bk := range backends {
-							if bk.Format == format {
-								tone := components.ToneSuccess
-								detail := bk.Detail
-								if bk.Format == screenrec.FormatGIF {
-									if waylandPortal && mode == screencap.ModeActiveWindow {
-										detail = i18n.T("Wayland 原生窗口选择器 (PipeWire) -> 自动转高清 GIF", "Wayland Portal window picker (PipeWire) -> optimized GIF")
-									} else {
-										detail = i18n.T("内置 GIF 录制引擎（免外部编码器，支持暂停与实时标注）", "Built-in GIF recorder (no external encoder, supports pause & live annotations)")
-									}
-								} else if !bk.Available {
-									tone = components.ToneWarning
-									detail = i18n.T("未检测到可用视频编码器，请安装 gstreamer pipewiresrc 或 ffmpeg", bk.Detail)
-								} else if bk.Backend == "portal-pipewire" {
-									detail = i18n.T("已就绪 · Wayland 原生弹窗 (XDG Portal + PipeWire)", "Ready · Native Wayland Portal + PipeWire")
-								} else {
-									detail = i18n.T("已就绪 · 编码后端: ", "Ready · Encoder: ") + bk.Backend
-								}
-								uikit.StatusBadge(detail, tone)
-							}
-						}
-
-						ui.Text(i18n.T("帧率 (FPS) 与画质", "Frame Rate & Quality")).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
-							for _, v := range []int{10, 15, 24, 30, 60} {
-								fv := v
-								uikit.ChipButton(fmt.Sprintf("%d", fv), "", fps == fv, func() { ss.fpsSig.Set(fv) })
-							}
-						})
-
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6)).Children(func() {
-							quals := []struct {
-								q  screenrec.QualityPreset
-								zh string
-								en string
-							}{
-								{screenrec.QualityLow, "低", "Low"},
-								{screenrec.QualityMedium, "标准", "Medium"},
-								{screenrec.QualityHigh, "高画质", "High"},
-							}
-							for _, q := range quals {
-								qv := q.q
-								uikit.ChipButton(i18n.T(q.zh, q.en), "", qual == qv, func() { ss.qualitySig.Set(qv) })
-							}
-						})
-
-						ui.Text(i18n.T("倒计时与选项", "Countdown & Options")).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-						ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
-							for _, d := range []int{0, 3, 5} {
-								dv := d
-								uikit.ChipButton(fmt.Sprintf("%ds", dv), "", delay == dv, func() { ss.delaySig.Set(dv) })
-							}
-							uikit.ChipButton(i18n.T("录制光标", "Cursor"), "", incCursor, func() { ss.cursorSig.Set(!incCursor) })
-							uikit.ChipButton(i18n.T("录制音频", "Audio"), "", recAudio, func() { ss.audioSig.Set(!recAudio) })
-						})
 					})
 				})
 
@@ -909,7 +1004,7 @@ func (ss *screenRecSession) Render() {
 					_ = ss.revSig.Get()
 					entries := ss.prov.history.List()
 					if len(entries) == 0 {
-						ui.Text(i18n.T("暂无录制文件，点击上方「开始录制」创建首段录屏。", "No recordings yet. Click Start Recording above.")).
+						ui.Text(i18n.T("暂无录制文件，点击上方「开始录制」或「启动回放缓存」开始。", "No recordings yet. Click Start Recording or Replay Buffer above.")).
 							Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 						return
 					}
@@ -928,13 +1023,19 @@ func (ss *screenRecSession) Render() {
 										ent.Width, ent.Height, ent.FPS, float64(ent.DurationMS)/1000.0, formatBytes(ent.SizeBytes), ent.Backend)
 									ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 
-									ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
+									ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
 										uikit.SecondaryButtonSM(i18n.T("打开", "Open"), func() {
 											_ = desktop.Shell.OpenPath(ent.FilePath)
 										})
 										uikit.ChipButton(i18n.T("定位文件", "Reveal"), "", false, func() {
 											desktop.Shell.ShowItemInFolder(ent.FilePath)
 										})
+										ext := strings.ToLower(filepath.Ext(ent.FilePath))
+										if ext == ".mkv" || ext == ".mov" {
+											uikit.ChipButton(i18n.T("转封装 MP4", "Remux MP4"), "", false, func() {
+												ss.remuxEntryAsync(ent)
+											})
+										}
 										uikit.ChipButton(i18n.T("复制路径", "Copy Path"), "", false, func() {
 											if ss.ctx.CopyText != nil {
 												ss.ctx.CopyText(ent.FilePath)
@@ -969,6 +1070,511 @@ func (ss *screenRecSession) Render() {
 	})
 
 	ss.confirm.Mount()
+}
+
+func (ss *screenRecSession) renderSourcesAndAudioMixer() {
+	mode := ss.modeSig.Get()
+	dispIdx := ss.displayIdxSig.Get()
+	incCursor := ss.cursorSig.Get()
+	showHUD := ss.hudSig.Get()
+	delay := ss.delaySig.Get()
+	sysOn := ss.sysAudioSig.Get()
+	sysDev := ss.sysDevSig.Get()
+	sysGain := ss.sysGainSig.Get()
+	micOn := ss.micAudioSig.Get()
+	micDev := ss.micDevSig.Get()
+	micGain := ss.micGainSig.Get()
+	micNoise := ss.micNoiseSig.Get()
+	audioCodec := ss.audioCodecSig.Get()
+	audioRate := ss.audioRateSig.Get()
+	audioBitr := ss.audioBitrSig.Get()
+	_ = ss.audioRevSig.Get()
+
+	ss.audioMu.RLock()
+	sysDevs := append([]screenrec.AudioDevice(nil), ss.sysDevices...)
+	micDevs := append([]screenrec.AudioDevice(nil), ss.micDevices...)
+	ss.audioMu.RUnlock()
+
+	isBusy := ss.prov.ctrl().Snapshot().State != screenrec.StateIdle
+	waylandPortal := screenrec.IsWaylandPortalAvailable()
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0, 2)).Children(func() {
+		// Video Source Mode
+		ui.Text(i18n.T("视频源与捕获模式", "Video Capture Source")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+			winZH, winEN := "活动窗口", "Active Window"
+			if waylandPortal {
+				winZH, winEN = "选择窗口 (系统弹窗)", "Pick Window (Portal)"
+			}
+			modes := []struct {
+				m  screencap.CaptureMode
+				zh string
+				en string
+			}{
+				{screencap.ModeFullScreen, "全屏 / 显示器", "Display"},
+				{screencap.ModeActiveWindow, winZH, winEN},
+				{screencap.ModeRegion, "自定义区域", "Region"},
+			}
+			for _, item := range modes {
+				cm := item.m
+				v := button.VariantSecondary
+				if mode == cm {
+					v = button.VariantPrimary
+				}
+				uikit.Button(button.Options{
+					Label:          i18n.T(item.zh, item.en),
+					Variant:        v,
+					Size:           button.SizeSM,
+					Disabled:       isBusy,
+					DisabledReason: i18n.T("录制过程中不可修改", "Locked while recording"),
+					OnClick:        func() { ss.modeSig.Set(cm) },
+				})
+			}
+			if ss.prov.regionPicker != nil {
+				uikit.SecondaryButtonSM(i18n.T("框选区域", "Pick Region"), ss.pickRegionOnScreen)
+			}
+		})
+
+		// Multi-Display Picker when multiple displays are connected
+		var displays []desktop.Display
+		if desktop.App.IsReady() {
+			displays = desktop.Screen.Displays()
+		}
+		if len(displays) > 1 && mode == screencap.ModeFullScreen {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+				uikit.ChipButton(i18n.T("跟随光标屏", "Cursor Display"), "", dispIdx < 0, func() { ss.displayIdxSig.Set(-1) })
+				for i, d := range displays {
+					idx := i
+					lbl := fmt.Sprintf("#%d (%dx%d)", i+1, d.Bounds.Width, d.Bounds.Height)
+					uikit.ChipButton(lbl, "", dispIdx == idx, func() { ss.displayIdxSig.Set(idx) })
+				}
+			})
+		}
+
+		if mode == screencap.ModeRegion {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
+				for _, pre := range [][2]string{{"800", "600"}, {"1280", "720"}, {"1920", "1080"}} {
+					pw, ph := pre[0], pre[1]
+					uikit.ChipButton(pw+"×"+ph, "", false, func() {
+						ss.regWSig.Set(pw)
+						ss.regHSig.Set(ph)
+					})
+				}
+			})
+		}
+
+		// Quick capture toggles & countdown
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			for _, d := range []int{0, 3, 5} {
+				dv := d
+				uikit.ChipButton(fmt.Sprintf("%s %ds", i18n.T("倒计时", "Delay"), dv), "", delay == dv, func() {
+					ss.delaySig.Set(dv)
+					ss.persistConfig()
+				})
+			}
+			uikit.ChipButton(i18n.T("录制光标", "Cursor"), "", incCursor, func() {
+				ss.cursorSig.Set(!incCursor)
+				ss.persistConfig()
+			})
+			uikit.ChipButton(i18n.T("浮动控制条", "Floating HUD"), "", showHUD, func() {
+				ss.hudSig.Set(!showHUD)
+				ss.persistConfig()
+			})
+		})
+
+		// Dual-Track Studio Audio Mixer
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.Text(i18n.T("混音器 (桌面音频 + 麦克风)", "Studio Audio Mixer (Desktop + Mic)")).
+				Style(s.FontSize(12), s.FontWeight(s.Semibold))
+			ui.Box().Style(s.Grow(1))
+			uikit.ChipButton(i18n.T("刷新设备", "Refresh"), "", false, func() {
+				go ss.refreshAudioDevices()
+			})
+		})
+
+		// Track 1: Desktop / System Loopback Audio
+		ui.Column().Style(uikit.CardBox, s.Padding(8), s.Gap(6)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+				uikit.ChipButton(i18n.T("桌面音频", "Desktop Audio"), "", sysOn, func() {
+					ss.sysAudioSig.Set(!sysOn)
+					ss.persistConfig()
+				})
+				ui.Box().Style(s.Grow(1))
+				for _, g := range []float64{-12, -6, 0, 6} {
+					gv := g
+					lbl := fmt.Sprintf("%+.0fdB", gv)
+					if gv == 0 {
+						lbl = "0dB"
+					}
+					uikit.ChipButton(lbl, "", int(sysGain) == int(gv), func() {
+						ss.sysGainSig.Set(gv)
+						ss.persistConfig()
+					})
+				}
+			})
+			if sysOn {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+					uikit.ChipButton(i18n.T("默认输出监听", "Default Output"), "", sysDev == "" || sysDev == "default", func() {
+						ss.sysDevSig.Set("default")
+						ss.persistConfig()
+					})
+					for _, dev := range sysDevs {
+						d := dev
+						name := truncateLabel(d.Name, 26)
+						uikit.ChipButton(name, "", sysDev == d.ID, func() {
+							ss.sysDevSig.Set(d.ID)
+							ss.persistConfig()
+						})
+					}
+				})
+			}
+		})
+
+		// Track 2: Microphone Input + Noise Suppression
+		ui.Column().Style(uikit.CardBox, s.Padding(8), s.Gap(6)).Children(func() {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				uikit.ChipButton(i18n.T("麦克风", "Microphone"), "", micOn, func() {
+					ss.micAudioSig.Set(!micOn)
+					ss.persistConfig()
+				})
+				uikit.ChipButton(i18n.T("人声降噪", "Denoise"), "", micNoise, func() {
+					ss.micNoiseSig.Set(!micNoise)
+					ss.persistConfig()
+				})
+				ui.Box().Style(s.Grow(1))
+				for _, g := range []float64{-6, 0, 6, 12} {
+					gv := g
+					lbl := fmt.Sprintf("%+.0fdB", gv)
+					if gv == 0 {
+						lbl = "0dB"
+					}
+					uikit.ChipButton(lbl, "", int(micGain) == int(gv), func() {
+						ss.micGainSig.Set(gv)
+						ss.persistConfig()
+					})
+				}
+			})
+			if micOn {
+				ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+					uikit.ChipButton(i18n.T("默认麦克风", "Default Mic"), "", micDev == "" || micDev == "default", func() {
+						ss.micDevSig.Set("default")
+						ss.persistConfig()
+					})
+					for _, dev := range micDevs {
+						d := dev
+						name := truncateLabel(d.Name, 26)
+						uikit.ChipButton(name, "", micDev == d.ID, func() {
+							ss.micDevSig.Set(d.ID)
+							ss.persistConfig()
+						})
+					}
+				})
+			}
+		})
+
+		// Audio Codec / Sample Rate / Bitrate
+		if sysOn || micOn {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+				for _, ac := range []string{"aac", "opus", "flac"} {
+					v := ac
+					uikit.ChipButton(strings.ToUpper(v), "", audioCodec == v, func() {
+						ss.audioCodecSig.Set(v)
+						ss.persistConfig()
+					})
+				}
+				for _, sr := range []int{48000, 44100} {
+					v := sr
+					uikit.ChipButton(fmt.Sprintf("%.1fkHz", float64(v)/1000.0), "", audioRate == v, func() {
+						ss.audioRateSig.Set(v)
+						ss.persistConfig()
+					})
+				}
+				for _, br := range []int{128, 192, 256, 320} {
+					v := br
+					uikit.ChipButton(fmt.Sprintf("%dk", v), "", audioBitr == v, func() {
+						ss.audioBitrSig.Set(v)
+						ss.persistConfig()
+					})
+				}
+			})
+		}
+	})
+}
+
+func (ss *screenRecSession) renderEncoderSettings() {
+	format := ss.formatSig.Get()
+	enginePref := ss.engineSig.Get()
+	fps := ss.fpsSig.Get()
+	qual := ss.qualitySig.Get()
+	encoder := ss.encoderSig.Get()
+	rateCtrl := ss.rateCtrlSig.Get()
+	crf := ss.crfSig.Get()
+	bitrate := ss.bitrateSig.Get()
+	keySec := ss.keyframeSig.Get()
+	preset := ss.presetSig.Get()
+	resSpec := ss.resolutionSig.Get()
+	scaleFlt := ss.scaleFltSig.Get()
+	autoRemux := ss.autoRemuxSig.Get()
+	replaySec := ss.replaySecSig.Get()
+	_ = ss.backendsRevSig.Get()
+
+	ss.backendsMu.RLock()
+	backends := append([]screenrec.BackendStatus(nil), ss.backends...)
+	ss.backendsMu.RUnlock()
+
+	isBusy := ss.prov.ctrl().Snapshot().State != screenrec.StateIdle
+	waylandPortal := screenrec.IsWaylandPortalAvailable()
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0, 2)).Children(func() {
+		// Output container format
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.Text(i18n.T("封装格式 (MKV 防损坏推荐)", "Container Format")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+			ui.Box().Style(s.Grow(1))
+			uikit.ChipButton(i18n.T("重新检测", "Re-probe"), "", false, func() {
+				probed := screenrec.ProbeBackends()
+				ss.backendsMu.Lock()
+				ss.backends = probed
+				ss.backendsMu.Unlock()
+				ss.backendsRevSig.Set(ss.backendsRevSig.Peek() + 1)
+			})
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			for _, bk := range backends {
+				f := bk.Format
+				lbl := strings.ToUpper(string(f))
+				if f == screenrec.FormatGIF {
+					lbl = "GIF"
+				}
+				v := button.VariantSecondary
+				if format == f {
+					v = button.VariantPrimary
+				}
+				uikit.Button(button.Options{
+					Label:          lbl,
+					Variant:        v,
+					Size:           button.SizeSM,
+					Disabled:       isBusy,
+					DisabledReason: i18n.T("录制过程中不可修改", "Locked while recording"),
+					OnClick: func() {
+						ss.formatSig.Set(f)
+						ss.persistConfig()
+					},
+				})
+			}
+			if format == screenrec.FormatMKV {
+				uikit.ChipButton(i18n.T("录完自动转 MP4", "Auto-Remux MP4"), "", autoRemux, func() {
+					ss.autoRemuxSig.Set(!autoRemux)
+					ss.persistConfig()
+				})
+			}
+		})
+
+		for _, bk := range backends {
+			if bk.Format == format {
+				tone := components.ToneSuccess
+				detail := bk.Detail
+				if bk.Format == screenrec.FormatGIF {
+					detail = i18n.T("内置 GIF 录制引擎（免外部编码器，支持暂停与实时标注）", "Built-in GIF recorder (no external encoder, supports pause & live annotations)")
+				} else if !bk.Available {
+					tone = components.ToneWarning
+					detail = i18n.T("未检测到可用视频编码器，请安装 gstreamer pipewiresrc 或 ffmpeg", bk.Detail)
+				} else if bk.Backend == "portal-pipewire" {
+					detail = i18n.T("已就绪 · Wayland Portal + PipeWire Studio 管线", "Ready · Native Wayland Portal + PipeWire Studio")
+				} else {
+					detail = i18n.T("已就绪 · 编码后端: ", "Ready · Encoder: ") + bk.Backend
+				}
+				uikit.StatusBadge(detail, tone)
+			}
+		}
+
+		// Video Encoder selection
+		ui.Text(i18n.T("视频编码器与预设", "Video Encoder & Preset")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			encs := []struct {
+				val string
+				lbl string
+			}{
+				{"auto", i18n.T("自动 GPU", "Auto GPU")},
+				{"gpu", "GPU H.264"},
+				{"x264", "x264 CPU"},
+				{"hevc", "HEVC H.265"},
+				{"vp9", "VP9"},
+			}
+			for _, e := range encs {
+				ev := e.val
+				uikit.ChipButton(e.lbl, "", encoder == ev, func() {
+					ss.encoderSig.Set(ev)
+					ss.persistConfig()
+				})
+			}
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			for _, p := range []string{"ultrafast", "veryfast", "fast", "medium"} {
+				pv := p
+				uikit.ChipButton(pv, "", preset == pv, func() {
+					ss.presetSig.Set(pv)
+					ss.persistConfig()
+				})
+			}
+			for _, kf := range []int{0, 1, 2, 5} {
+				kv := kf
+				lbl := i18n.T("关键帧自动", "KF Auto")
+				if kv > 0 {
+					lbl = fmt.Sprintf("KF %ds", kv)
+				}
+				uikit.ChipButton(lbl, "", keySec == kv, func() {
+					ss.keyframeSig.Set(kv)
+					ss.persistConfig()
+				})
+			}
+		})
+
+		// Rate Control (CRF / CBR / VBR)
+		ui.Text(i18n.T("码率控制与画质", "Rate Control & Bitrate")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			for _, rc := range []string{"crf", "cbr", "vbr"} {
+				v := rc
+				uikit.ChipButton(strings.ToUpper(v), "", rateCtrl == v, func() {
+					ss.rateCtrlSig.Set(v)
+					ss.persistConfig()
+				})
+			}
+			quals := []struct {
+				q  screenrec.QualityPreset
+				zh string
+				en string
+			}{
+				{screenrec.QualityLow, "低", "Low"},
+				{screenrec.QualityMedium, "标准", "Medium"},
+				{screenrec.QualityHigh, "高画质", "High"},
+			}
+			for _, q := range quals {
+				qv := q.q
+				uikit.ChipButton(i18n.T(q.zh, q.en), "", qual == qv, func() {
+					ss.qualitySig.Set(qv)
+					ss.crfSig.Set(0)
+					ss.persistConfig()
+				})
+			}
+		})
+
+		if rateCtrl == "crf" {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+				for _, c := range []int{0, 16, 20, 23, 28} {
+					cv := c
+					lbl := i18n.T("CRF 预设", "CRF Auto")
+					if cv > 0 {
+						lbl = fmt.Sprintf("CRF %d", cv)
+					}
+					uikit.ChipButton(lbl, "", crf == cv, func() {
+						ss.crfSig.Set(cv)
+						ss.persistConfig()
+					})
+				}
+			})
+		} else {
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+				for _, br := range []int{2500, 4000, 6000, 10000, 16000} {
+					bv := br
+					uikit.ChipButton(fmt.Sprintf("%d kbps", bv), "", bitrate == bv, func() {
+						ss.bitrateSig.Set(bv)
+						ss.persistConfig()
+					})
+				}
+			})
+		}
+
+		// Resolution Scaling + FPS
+		ui.Text(i18n.T("输出分辨率与帧率 (FPS)", "Output Scaling & FPS")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			resPresets := []struct {
+				val string
+				lbl string
+			}{
+				{"native", i18n.T("原生", "Native")},
+				{"2560x1440", "1440p"},
+				{"1920x1080", "1080p"},
+				{"1280x720", "720p"},
+				{"854x480", "480p"},
+			}
+			for _, rp := range resPresets {
+				rv := rp.val
+				uikit.ChipButton(rp.lbl, "", resSpec == rv, func() {
+					ss.resolutionSig.Set(rv)
+					ss.persistConfig()
+				})
+			}
+			if resSpec != "" && resSpec != "native" {
+				for _, flt := range []string{"bicubic", "lanczos", "bilinear"} {
+					fv := flt
+					uikit.ChipButton(fv, "", scaleFlt == fv, func() {
+						ss.scaleFltSig.Set(fv)
+						ss.persistConfig()
+					})
+				}
+			}
+		})
+
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			for _, v := range []int{15, 24, 30, 60, 120} {
+				fv := v
+				uikit.ChipButton(fmt.Sprintf("%d fps", fv), "", fps == fv, func() {
+					ss.fpsSig.Set(fv)
+					ss.persistConfig()
+				})
+			}
+		})
+
+		// Rolling Replay Buffer
+		ui.Text(i18n.T("回放缓存时长 (随时保存过去 N 秒)", "Replay Buffer Window")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+		ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+			for _, sec := range []int{0, 15, 30, 60, 120} {
+				sv := sec
+				lbl := i18n.T("关闭", "Off")
+				if sv > 0 {
+					lbl = fmt.Sprintf("%ds", sv)
+				}
+				uikit.ChipButton(lbl, "", replaySec == sv, func() {
+					ss.replaySecSig.Set(sv)
+					ss.persistConfig()
+				})
+			}
+		})
+
+		if waylandPortal {
+			ui.Text(i18n.T("Wayland 捕获管线", "Wayland Capture Pipeline")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+			ui.Row().Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4), s.Wrap(true)).Children(func() {
+				engines := []struct {
+					val string
+					zh  string
+					en  string
+				}{
+					{"", "自动 (Wayland Portal)", "Auto (Wayland Portal)"},
+					{"portal-pipewire", "系统弹窗 (PipeWire)", "System Picker (PipeWire)"},
+					{"ffmpeg-pipe", "帧管线 (实时标注)", "Frame Pipe (Live Annotate)"},
+				}
+				for _, eng := range engines {
+					ev := eng.val
+					uikit.ChipButton(i18n.T(eng.zh, eng.en), "", enginePref == ev, func() {
+						if !isBusy {
+							ss.engineSig.Set(ev)
+							ss.persistConfig()
+						}
+					})
+				}
+			})
+		}
+	})
+}
+
+func truncateLabel(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	return string(r[:maxRunes-1]) + "…"
 }
 
 func (ss *screenRecSession) renderLiveAnnotatePane() {
@@ -1031,7 +1637,7 @@ func (ss *screenRecSession) renderLiveAnnotatePane() {
 			})
 		})
 
-		ui.Text(i18n.T("在下方画板或「悬浮标注层」绘制的标注将实时叠加到 GIF / MP4 / WebM 录制画面中（独立隔离进程运行，保障主程序稳定）。", "Annotations drawn below or on the desktop overlay composite live onto recorded GIF / MP4 / WebM frames in an isolated worker process.")).
+		ui.Text(i18n.T("在下方画板或「悬浮标注层」绘制的标注将实时叠加到录制画面中；停止或取消录制时自动清空并回收标注层。", "Annotations drawn below or on the desktop overlay composite live onto recorded frames and are automatically cleared when recording stops.")).
 			Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 
 		// Stable pure-vector pad (never recreated on pointer release or annotation updates)

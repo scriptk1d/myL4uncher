@@ -621,8 +621,12 @@ func (p *Provider) iconBitmap(app desktop.InstalledApp) *ui.Bitmap {
 		}
 		p.iconScale.Store(uint64(scale * 100))
 	}
+	iconPx := max(32, int(36*scale))
 	if data, err := desktop.Shell.FileIcon(app.Path, int(28*scale)); err == nil {
-		bmp, _ = ui.DecodeBitmap(data)
+		bmp, _ = ui.DecodeBitmapScaled(data, iconPx)
+		if bmp != nil {
+			bmp.ReleasePixels()
+		}
 	}
 	p.iconMu.Lock()
 	p.icons[app.Path] = bmp

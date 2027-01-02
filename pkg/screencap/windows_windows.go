@@ -6,6 +6,7 @@ import (
 	"context"
 	"image"
 	"math"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -17,17 +18,38 @@ var (
 	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
 	procGetWindowTextLengthW     = modUser32.NewProc("GetWindowTextLengthW")
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
+
+	winEnumMu   sync.Mutex
+	winEnumOnce sync.Once
+	winEnumCB   uintptr
+	winEnumSink func(uintptr) uintptr
 )
 
 const dwmwaCloaked = 14
 
-func detectVisibleWindowsNative(_ context.Context, _ image.Rectangle, scaleFactor float64, excludePID int) []DetectedWindow {
+func enumTopLevelWindows(fn func(hwnd uintptr) uintptr) {
+	winEnumMu.Lock()
+	defer winEnumMu.Unlock()
+	winEnumOnce.Do(func() {
+		winEnumCB = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+			if winEnumSink != nil {
+				return winEnumSink(hwnd)
+			}
+			return 1
+		})
+	})
+	winEnumSink = fn
+	defer func() { winEnumSink = nil }()
+	procEnumWindows.Call(winEnumCB, 0)
+}
+
+func detectVisibleWindowsNative(_ context.Context, displayBounds image.Rectangle, scaleFactor float64, excludePID int) []DetectedWindow {
 	if scaleFactor <= 0 {
 		scaleFactor = 1.0
 	}
 	var results []DetectedWindow
 
-	cb := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+	enumTopLevelWindows(func(hwnd uintptr) uintptr {
 		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
 			return 1
 		}
@@ -82,10 +104,10 @@ func detectVisibleWindowsNative(_ context.Context, _ image.Rectangle, scaleFacto
 			title = syscall.UTF16ToString(buf)
 		}
 
-		x0 := int(math.Round(float64(wr.Left) / scaleFactor))
-		y0 := int(math.Round(float64(wr.Top) / scaleFactor))
-		x1 := int(math.Round(float64(wr.Right) / scaleFactor))
-		y1 := int(math.Round(float64(wr.Bottom) / scaleFactor))
+		x0 := int(math.Round(float64(wr.Left)/scaleFactor)) - displayBounds.Min.X
+		y0 := int(math.Round(float64(wr.Top)/scaleFactor)) - displayBounds.Min.Y
+		x1 := int(math.Round(float64(wr.Right)/scaleFactor)) - displayBounds.Min.X
+		y1 := int(math.Round(float64(wr.Bottom)/scaleFactor)) - displayBounds.Min.Y
 		if x1-x0 >= 24 && y1-y0 >= 24 {
 			results = append(results, DetectedWindow{
 				Title:  title,
@@ -96,6 +118,5 @@ func detectVisibleWindowsNative(_ context.Context, _ image.Rectangle, scaleFacto
 		return 1
 	})
 
-	procEnumWindows.Call(cb, 0)
 	return results
 }

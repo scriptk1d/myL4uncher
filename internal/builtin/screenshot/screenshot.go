@@ -620,7 +620,13 @@ func (ss *screenshotSession) Icon() *ui.SVG                 { return uikit.IconC
 func (ss *screenshotSession) PreferredWidth() int           { return 1200 }
 func (ss *screenshotSession) PreferredHeight() int          { return 750 }
 func (ss *screenshotSession) HideDetachedSearchInput() bool { return true }
-func (ss *screenshotSession) Close()                        {}
+func (ss *screenshotSession) Close() {
+	ss.bmpMu.Lock()
+	ss.cachedImg = nil
+	ss.cachedBmp = nil
+	ss.bmpMu.Unlock()
+	ss.doc = nil
+}
 
 func (ss *screenshotSession) Actions() []core.ActionItem {
 	return []core.ActionItem{
@@ -648,6 +654,8 @@ func (ss *screenshotSession) Actions() []core.ActionItem {
 func (ss *screenshotSession) rebuildBitmap() {
 	rendered := ss.doc.Render()
 	bmp := ui.NewBitmap(rendered)
+	imgRef := rendered
+	bmp.ReleasePixelsWith(func() (image.Image, error) { return imgRef, nil })
 	ss.bmpMu.Lock()
 	ss.cachedImg = rendered
 	ss.cachedBmp = bmp

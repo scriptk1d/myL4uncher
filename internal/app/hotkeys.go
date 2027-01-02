@@ -278,8 +278,21 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 		}
 	}
 
-	for code, acc := range cfg.FeatureShortcuts {
-		acc = strings.TrimSpace(acc)
+	defaultSnipFallbacks := []string{"F1", "Alt+F1", "Ctrl+Alt+A", "Ctrl+Shift+A"}
+	// Register screenshot.snip first so it gets priority and falls back cleanly on Windows/X11/macOS
+	// if another app has already claimed F1.
+	orderedCodes := make([]string, 0, len(cfg.FeatureShortcuts))
+	if _, hasSnip := cfg.FeatureShortcuts["screenshot.snip"]; hasSnip {
+		orderedCodes = append(orderedCodes, "screenshot.snip")
+	}
+	for code := range cfg.FeatureShortcuts {
+		if code != "screenshot.snip" {
+			orderedCodes = append(orderedCodes, code)
+		}
+	}
+
+	for _, code := range orderedCodes {
+		acc := strings.TrimSpace(cfg.FeatureShortcuts[code])
 		if acc == "" || acc == a.activeMainKey || acc == a.activeSuperKey {
 			continue
 		}
@@ -288,10 +301,52 @@ func (a *Application) registerInitialHotkeys(cfg store.Config) {
 			ID:          toolShortcutID(cCopy),
 			Description: a.toolShortcutDescription(cCopy),
 		}
-		if err := a.regShortcut(acc, opts, func() {
-			a.onToolHotkeyPressed(cCopy)
-		}); err == nil {
-			a.activeToolKeys[cCopy] = acc
+		cands := []string{acc}
+		if cCopy == "screenshot.snip" && allowFallbacks {
+			cands = buildShortcutCandidates(acc, defaultSnipFallbacks, true)
+		}
+		var bound string
+		var firstErr error
+		for idx, cand := range cands {
+			if cand == "" || cand == a.activeMainKey || cand == a.activeSuperKey {
+				continue
+			}
+			if err := a.regShortcut(cand, opts, func() {
+				a.onToolHotkeyPressed(cCopy)
+			}); err == nil {
+				bound = cand
+				if idx > 0 && cCopy == "screenshot.snip" && !a.waylandSession {
+					note := i18n.T(
+						"提示：截图热键 "+acc+" 已被其他程序占用，已自动改用备用热键 "+cand+"（可在快捷键设置中修改）。",
+						"Note: Screenshot hotkey "+acc+" is occupied by another app; bound fallback "+cand+" instead.",
+					)
+					log.Printf("myL4uncher: screenshot hotkey %s unavailable (%v); using fallback %s", acc, firstErr, cand)
+					if a.portalHotkeyNote == "" {
+						a.portalHotkeyNote = note
+						if a.portalNoteSig != nil {
+							a.portalNoteSig.Set(note)
+						}
+					}
+				}
+				break
+			} else if firstErr == nil {
+				firstErr = err
+			}
+		}
+		if bound != "" {
+			a.activeToolKeys[cCopy] = bound
+		} else if firstErr != nil {
+			log.Printf("myL4uncher: failed to register tool shortcut %s (%s): %v", cCopy, acc, firstErr)
+			if cCopy == "screenshot.snip" && !a.waylandSession && a.portalHotkeyNote == "" {
+				note := i18n.T(
+					"提示：截图热键 "+acc+" 注册失败（可能被其他程序占用），请在「快捷键」设置中更换组合键。",
+					"Note: Failed to register screenshot hotkey "+acc+" (possibly occupied by another app). Rebind it in Global Shortcuts.",
+				)
+				a.portalHotkeyNote = note
+				if a.portalNoteSig != nil {
+					a.portalNoteSig.Set(note)
+				}
+			}
 		}
 	}
 }

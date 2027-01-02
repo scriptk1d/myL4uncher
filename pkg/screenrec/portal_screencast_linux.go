@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -492,9 +491,20 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 	}
 	defer sess.Close()
 
-	// Prefer raw RGBA PipeWire bridge when live annotations are enabled, GStreamer lacks an encoder,
-	// or direct GIF encoding is requested and the portal reported stream dimensions.
-	useRawBridge := canRawBridge && sess.streamW >= 16 && sess.streamH >= 16 && (liveAnn || encErr != nil || opts.Format == FormatGIF)
+	// Prefer raw RGBA PipeWire -> FFmpeg Studio bridge whenever ffmpeg is available and any Studio
+	// feature (audio mixing, live annotations, MKV/MOV, Replay Buffer, custom encoder/scaling, GIF) is requested.
+	wantsStudioBridge := liveAnn ||
+		encErr != nil ||
+		opts.Format == FormatGIF ||
+		opts.Format == FormatMKV ||
+		opts.Format == FormatMOV ||
+		opts.WantsAudio() ||
+		opts.ReplayBufferSec > 0 ||
+		(strings.TrimSpace(opts.OutputResolution) != "" && !strings.EqualFold(strings.TrimSpace(opts.OutputResolution), "native")) ||
+		(strings.TrimSpace(opts.VideoEncoder) != "" && !strings.EqualFold(strings.TrimSpace(opts.VideoEncoder), "auto")) ||
+		(strings.TrimSpace(opts.RateControl) != "" && !strings.EqualFold(strings.TrimSpace(opts.RateControl), "crf")) ||
+		opts.CRF > 0 || opts.VideoBitrateKbps > 0 || opts.KeyframeSec > 0
+	useRawBridge := canRawBridge && sess.streamW >= 16 && sess.streamH >= 16 && wantsStudioBridge
 
 	r.mu.Lock()
 	r.state = StateRecording
@@ -514,8 +524,8 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 	if fps < 5 {
 		fps = 15
 	}
-	if fps > 60 {
-		fps = 60
+	if fps > 120 {
+		fps = 120
 	}
 
 	// ExtraFiles[0] is guaranteed by Go os/exec to be inherited as FD 3 in the child process.
@@ -530,6 +540,7 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 	args = append(args, "!", "filesink", "location="+recordPath)
 
 	cmd := exec.CommandContext(ctx, gstBin, args...)
+	setChildProcessGroup(cmd)
 	cmd.ExtraFiles = []*os.File{sess.pwFile}
 	stderrBuf := newTailBuffer(4096)
 	cmd.Stderr = stderrBuf
@@ -555,8 +566,12 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 		case waitErr = <-waitCh:
 			stopped = true
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-			<-waitCh
+			killProcessTree(cmd)
+			sess.Close()
+			select {
+			case <-waitCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
 			return 0, 0, ctx.Err()
 		case <-stopCh:
 			r.mu.Lock()
@@ -564,18 +579,21 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 			snap := r.snapshotLocked()
 			r.mu.Unlock()
 			r.emitState(snap)
-			_ = cmd.Process.Signal(syscall.SIGINT)
+			signalInterruptProcess(cmd)
 			// If the captured window/screen is completely static, pipewiresrc may wait for a new buffer before
 			// forwarding EOS; closing the Portal session after a short grace forces immediate clean EOS!
 			select {
 			case waitErr = <-waitCh:
-			case <-time.After(600 * time.Millisecond):
+			case <-time.After(500 * time.Millisecond):
 				sess.Close()
 				select {
 				case waitErr = <-waitCh:
-				case <-time.After(3400 * time.Millisecond):
-					_ = cmd.Process.Kill()
-					waitErr = <-waitCh
+				case <-time.After(2500 * time.Millisecond):
+					killProcessTree(cmd)
+					select {
+					case waitErr = <-waitCh:
+					case <-time.After(1 * time.Second):
+					}
 				}
 			}
 			stopped = true
@@ -601,8 +619,8 @@ func (r *Recorder) recordPortalPipeWireNative(ctx context.Context, stopCh <-chan
 }
 
 // recordPortalPipeWireBridge pulls raw RGBA frames from the locked Wayland Portal PipeWire node
-// via gst-launch-1.0 fdsink, composites live annotations in Go, supports pause/resume, and streams
-// straight into ffmpeg (MP4/WebM) or the built-in GIF encoder with instant Stop().
+// via gst-launch-1.0 fdsink, composites live annotations in Go, mixes verified desktop+mic audio,
+// supports pause/resume & Replay Buffer, and streams into FFmpeg or built-in GIF with guaranteed instant Stop().
 func (r *Recorder) recordPortalPipeWireBridge(
 	ctx context.Context,
 	stopCh <-chan struct{},
@@ -621,10 +639,10 @@ func (r *Recorder) recordPortalPipeWireBridge(
 		}
 	} else {
 		if fps < 5 {
-			fps = 24
+			fps = 30
 		}
-		if fps > 60 {
-			fps = 60
+		if fps > 120 {
+			fps = 120
 		}
 	}
 
@@ -642,6 +660,9 @@ func (r *Recorder) recordPortalPipeWireBridge(
 			maxW = 1280
 		} else if opts.Quality == QualityHigh {
 			maxW = 3840
+		}
+		if tw, _ := parseOutputResolution(opts.OutputResolution); tw > 0 {
+			maxW = max(maxW, tw)
 		}
 	}
 	if outW > maxW {
@@ -671,6 +692,7 @@ func (r *Recorder) recordPortalPipeWireBridge(
 	)
 
 	gstCmd := exec.CommandContext(gstCtx, gstBin, gstArgs...)
+	setChildProcessGroup(gstCmd)
 	gstCmd.ExtraFiles = []*os.File{sess.pwFile}
 	gstStderr := newTailBuffer(2048)
 	gstCmd.Stderr = gstStderr
@@ -684,23 +706,21 @@ func (r *Recorder) recordPortalPipeWireBridge(
 	gstDone := make(chan error, 1)
 	go func() { gstDone <- gstCmd.Wait() }()
 
-	// Stop the PipeWire reader immediately the instant stopCh closes so Stop() never hangs.
-	go func() {
-		select {
-		case <-stopCh:
-			gstCancel()
-			if gstCmd.Process != nil {
-				_ = gstCmd.Process.Kill()
-			}
-			sess.Close()
-		case <-gstCtx.Done():
-		}
-	}()
-
 	frameBytes := outW * outH * 4
 	buf := make([]byte, frameBytes)
 
 	if opts.Format == FormatGIF {
+		// Stop the PipeWire reader immediately the instant stopCh closes so Stop() never hangs.
+		go func() {
+			select {
+			case <-stopCh:
+				gstCancel()
+				killProcessTree(gstCmd)
+				sess.Close()
+			case <-gstCtx.Done():
+			}
+		}()
+
 		var frames []*image.Paletted
 		var delays []int
 		defaultDelayCS := max(2, 100/fps)
@@ -744,7 +764,11 @@ func (r *Recorder) recordPortalPipeWireBridge(
 			r.emitState(snap)
 		}
 		gstCancel()
-		<-gstDone
+		killProcessTree(gstCmd)
+		select {
+		case <-gstDone:
+		case <-time.After(1500 * time.Millisecond):
+		}
 		if ctx.Err() != nil {
 			return 0, 0, ctx.Err()
 		}
@@ -765,27 +789,117 @@ func (r *Recorder) recordPortalPipeWireBridge(
 	ffmpegBin, ok := lookupBin("ffmpeg")
 	if !ok {
 		gstCancel()
+		killProcessTree(gstCmd)
 		<-gstDone
 		return 0, 0, errors.New("ffmpeg not found for PipeWire video bridge")
 	}
+
+	tracks := resolveAudioTracks(ffmpegBin, opts, true)
+	var replayDir, replayExt string
+	replaySegSec := 5
+	if opts.ReplayBufferSec > 0 {
+		if opts.ReplayBufferSec <= 15 {
+			replaySegSec = 3
+		}
+		tmpDir, tErr := os.MkdirTemp("", "myl4-replay-*")
+		if tErr != nil {
+			gstCancel()
+			killProcessTree(gstCmd)
+			<-gstDone
+			return 0, 0, fmt.Errorf("create replay buffer dir: %w", tErr)
+		}
+		replayDir = tmpDir
+		replayExt = "mkv"
+		if opts.Format == FormatWebM {
+			replayExt = "webm"
+		}
+	}
+
 	caps := probeFFmpegEncoders(ffmpegBin)
-	ffArgs := buildFFmpegPipeArgs(opts, outW, outH, fps, caps, outPath)
+	ffArgs, activeCodec := buildFFmpegPipeArgsWithAudio(opts, outW, outH, fps, caps, tracks, outPath, replayDir, replayExt, replaySegSec)
+
+	r.mu.Lock()
+	r.activeEncoder = activeCodec
+	r.audioTracks = len(tracks)
+	r.audioSummary = formatAudioSummary(tracks)
+	if replayDir != "" {
+		r.replay = &replayBufferState{
+			dir:        replayDir,
+			ext:        replayExt,
+			outDir:     opts.OutputDir,
+			template:   opts.NameTemplate,
+			format:     opts.Format,
+			width:      outW,
+			height:     outH,
+			fps:        fps,
+			backend:    r.backend,
+			segmentSec: replaySegSec,
+			windowSec:  opts.ReplayBufferSec,
+		}
+	}
+	snapInit := r.snapshotLocked()
+	r.mu.Unlock()
+	r.emitState(snapInit)
+
 	ffCmd := exec.CommandContext(ctx, ffmpegBin, ffArgs...)
+	setChildProcessGroup(ffCmd)
 	ffStderr := newTailBuffer(4096)
 	ffCmd.Stderr = ffStderr
 	ffIn, err := ffCmd.StdinPipe()
 	if err != nil {
 		gstCancel()
+		killProcessTree(gstCmd)
 		<-gstDone
 		return 0, 0, err
 	}
 	if err := ffCmd.Start(); err != nil {
 		gstCancel()
+		killProcessTree(gstCmd)
 		<-gstDone
 		return 0, 0, err
 	}
 	ffWait := make(chan error, 1)
 	go func() { ffWait <- ffCmd.Wait() }()
+
+	var closeFFInOnce sync.Once
+	closeFFIn := func() {
+		closeFFInOnce.Do(func() {
+			_ = ffIn.Close()
+		})
+	}
+
+	// Coordinated Stop/Cancel watcher: unblocks BOTH gst rawOut.ReadFull AND ffIn.Write immediately,
+	// then enforces a tight flush deadline so Wayland recording NEVER hangs on Stop().
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-stopCh:
+			gstCancel()
+			killProcessTree(gstCmd)
+			sess.Close()
+			closeFFIn()
+			select {
+			case <-watchDone:
+				return
+			case <-time.After(2200 * time.Millisecond):
+				signalInterruptProcess(ffCmd)
+				select {
+				case <-watchDone:
+					return
+				case <-time.After(1300 * time.Millisecond):
+					killProcessTree(ffCmd)
+				}
+			}
+		case <-ctx.Done():
+			gstCancel()
+			killProcessTree(gstCmd)
+			sess.Close()
+			closeFFIn()
+			killProcessTree(ffCmd)
+		case <-watchDone:
+		}
+	}()
 
 	frameCount := 0
 	for {
@@ -823,20 +937,28 @@ func (r *Recorder) recordPortalPipeWireBridge(
 	}
 
 	gstCancel()
-	<-gstDone
-	_ = ffIn.Close()
+	killProcessTree(gstCmd)
+	select {
+	case <-gstDone:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	closeFFIn()
 
 	var waitErr error
 	select {
 	case waitErr = <-ffWait:
-	case <-time.After(5 * time.Second):
-		if ffCmd.Process != nil {
-			_ = ffCmd.Process.Kill()
+	case <-time.After(3500 * time.Millisecond):
+		killProcessTree(ffCmd)
+		select {
+		case waitErr = <-ffWait:
+		case <-time.After(1 * time.Second):
 		}
-		waitErr = <-ffWait
 	}
 	if ctx.Err() != nil {
 		return 0, 0, ctx.Err()
+	}
+	if replayDir != "" {
+		return outW, outH, nil
 	}
 	summary := ffStderr.LastSummary()
 	if summary == "" {

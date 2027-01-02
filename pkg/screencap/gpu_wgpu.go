@@ -64,16 +64,58 @@ type wgpuComputeEngine struct {
 	grayPipe   *wgpuComputePipeline
 	invertPipe *wgpuComputePipeline
 
-	// Reusable VRAM buffers grown on demand to avoid per-call allocation churn.
-	bufCap      uint64
-	bufA        *wgpu.Buffer
-	bufB        *wgpu.Buffer
-	staging     *wgpu.Buffer
-	uniformBufH *wgpu.Buffer
-	uniformBufV *wgpu.Buffer
+	// Reusable VRAM buffers grown on demand and released automatically after idle to keep RSS low.
+	bufCap       uint64
+	bufA         *wgpu.Buffer
+	bufB         *wgpu.Buffer
+	staging      *wgpu.Buffer
+	uniformBufH  *wgpu.Buffer
+	uniformBufV  *wgpu.Buffer
+	idleBufTimer *time.Timer
 }
 
 var globalGPU wgpuComputeEngine
+
+// ReleaseIdleGPUBuffers releases transient VRAM/staging buffers held by the WebGPU compute engine.
+// Compiled pipelines and the device remain cached for instant reuse on the next dispatch.
+func ReleaseIdleGPUBuffers() {
+	globalGPU.mu.Lock()
+	globalGPU.releaseBuffersLocked()
+	globalGPU.mu.Unlock()
+}
+
+func (e *wgpuComputeEngine) releaseBuffersLocked() {
+	if e.idleBufTimer != nil {
+		e.idleBufTimer.Stop()
+		e.idleBufTimer = nil
+	}
+	if e.bufA != nil {
+		e.bufA.Release()
+		e.bufA = nil
+	}
+	if e.bufB != nil {
+		e.bufB.Release()
+		e.bufB = nil
+	}
+	if e.staging != nil {
+		e.staging.Release()
+		e.staging = nil
+	}
+	e.bufCap = 0
+}
+
+func (e *wgpuComputeEngine) scheduleBufferReleaseLocked() {
+	const idleTTL = 5 * time.Second
+	if e.idleBufTimer != nil {
+		e.idleBufTimer.Reset(idleTTL)
+		return
+	}
+	e.idleBufTimer = time.AfterFunc(idleTTL, func() {
+		globalGPU.mu.Lock()
+		globalGPU.releaseBuffersLocked()
+		globalGPU.mu.Unlock()
+	})
+}
 
 // GPUInfo reports whether a real hardware GPU (Vulkan/Metal/DX12) is active via gogpu/wgpu.
 func GPUInfo() GPUComputeInfo {
@@ -243,12 +285,14 @@ func (e *wgpuComputeEngine) ensureBuffersLocked(byteSize uint64) error {
 	}
 	// Align to 4 bytes (WebGPU WriteBuffer requirement).
 	byteSize = (byteSize + 3) &^ 3
+	e.scheduleBufferReleaseLocked()
 	if e.bufCap >= byteSize && e.bufA != nil && e.bufB != nil && e.staging != nil {
 		return nil
 	}
+	// Avoid 2x over-allocation on multi-megabyte buffers to keep mapped host staging RAM tight.
 	newCap := byteSize
-	if e.bufCap > 0 && newCap < e.bufCap*2 {
-		newCap = e.bufCap * 2
+	if byteSize < 4<<20 && e.bufCap > 0 && newCap < e.bufCap*2 {
+		newCap = min(uint64(4<<20), e.bufCap*2)
 	}
 	a, err := e.device.CreateBuffer(&wgpu.BufferDescriptor{
 		Label: "screencap-buf-a",

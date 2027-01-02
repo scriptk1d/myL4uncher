@@ -8,6 +8,7 @@ import (
 	"image"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -142,9 +143,11 @@ func hasFastNonInteractiveCapture() bool {
 
 type ffmpegEncoderCaps struct {
 	mp4Codec    string
+	hevcCodec   string
 	webmCodec   string
 	vaapiDevice string
 	mp4HWAccel  bool
+	hevcHWAccel bool
 	webmHWAccel bool
 }
 
@@ -156,7 +159,20 @@ var (
 // ActiveEncoderInfo reports the verified MP4/WebM FFmpeg encoders and whether GPU hardware encoding is active.
 func ActiveEncoderInfo(ffmpegBin string) (mp4Codec, webmCodec string, hwAccel bool) {
 	caps := probeFFmpegEncoders(ffmpegBin)
-	return caps.mp4Codec, caps.webmCodec, caps.mp4HWAccel || caps.webmHWAccel
+	return caps.mp4Codec, caps.webmCodec, caps.mp4HWAccel || caps.hevcHWAccel || caps.webmHWAccel
+}
+
+// ActiveEncoderSummary returns a concise human-readable description of the detected H.264/HEVC/VP9 encoders.
+func ActiveEncoderSummary(ffmpegBin string) string {
+	caps := probeFFmpegEncoders(ffmpegBin)
+	hw := "CPU"
+	if caps.mp4HWAccel || caps.hevcHWAccel {
+		hw = "GPU"
+	}
+	if caps.hevcCodec != "" {
+		return fmt.Sprintf("%s (%s / %s)", hw, caps.mp4Codec, caps.hevcCodec)
+	}
+	return fmt.Sprintf("%s (%s)", hw, caps.mp4Codec)
 }
 
 func detectVAAPIDevice() string {
@@ -176,11 +192,11 @@ func isGPUVideoDisabled() bool {
 	return env == "0" || env == "off" || env == "false" || env == "cpu"
 }
 
-func probeFFmpegEncoderWorks(ffmpegBin string, format OutputFormat, caps ffmpegEncoderCaps) bool {
+func probeFFmpegEncoderWorks(ffmpegBin string, opts RecordOptions, caps ffmpegEncoderCaps) bool {
 	args := []string{"-hide_banner", "-loglevel", "error"}
-	args = append(args, ffmpegHWGlobalArgs(format, caps)...)
+	args = append(args, ffmpegHWGlobalArgsForOpts(opts, caps)...)
 	args = append(args, "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04", "-frames:v", "1")
-	args = appendFFmpegCodecArgs(args, format, QualityMedium, caps)
+	args, _ = appendFFmpegCodecArgsWithOpts(args, opts, caps, false)
 	args = append(args, "-f", "null", "-")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -198,6 +214,19 @@ func hwMP4CandidatesForOS() []string {
 		return []string{"h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"}
 	case "linux":
 		return []string{"h264_nvenc", "h264_vaapi", "h264_qsv"}
+	default:
+		return nil
+	}
+}
+
+func hwHEVCCandidatesForOS() []string {
+	switch runtime.GOOS {
+	case "darwin":
+		return []string{"hevc_videotoolbox"}
+	case "windows":
+		return []string{"hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"}
+	case "linux":
+		return []string{"hevc_nvenc", "hevc_vaapi", "hevc_qsv"}
 	default:
 		return nil
 	}
@@ -224,6 +253,7 @@ func probeFFmpegEncoders(ffmpegBin string) ffmpegEncoderCaps {
 
 	caps := ffmpegEncoderCaps{
 		mp4Codec:  "libx264",
+		hevcCodec: "libx265",
 		webmCodec: "libvpx-vp9",
 	}
 
@@ -247,7 +277,7 @@ func probeFFmpegEncoders(ffmpegBin string) ffmpegEncoderCaps {
 					continue
 				}
 				testCaps := ffmpegEncoderCaps{mp4Codec: cand, vaapiDevice: vaapiDev}
-				if probeFFmpegEncoderWorks(ffmpegBin, FormatMP4, testCaps) {
+				if probeFFmpegEncoderWorks(ffmpegBin, RecordOptions{Format: FormatMP4, Quality: QualityMedium}, testCaps) {
 					caps.mp4Codec = cand
 					caps.mp4HWAccel = true
 					if cand == "h264_vaapi" {
@@ -274,7 +304,35 @@ func probeFFmpegEncoders(ffmpegBin string) ffmpegEncoderCaps {
 			}
 		}
 
-		// 3. Prefer verified hardware GPU VP9 encoders for WebM, else software VP9/VP8/AV1.
+		// 3. Probe verified hardware GPU HEVC/H.265 encoders, else software libx265.
+		if gpuEnabled {
+			for _, cand := range hwHEVCCandidatesForOS() {
+				if !strings.Contains(txt, " "+cand+" ") {
+					continue
+				}
+				if cand == "hevc_vaapi" && vaapiDev == "" {
+					continue
+				}
+				testCaps := ffmpegEncoderCaps{hevcCodec: cand, vaapiDevice: vaapiDev}
+				if probeFFmpegEncoderWorks(ffmpegBin, RecordOptions{Format: FormatMKV, VideoEncoder: "hevc", Quality: QualityMedium}, testCaps) {
+					caps.hevcCodec = cand
+					caps.hevcHWAccel = true
+					if cand == "hevc_vaapi" {
+						caps.vaapiDevice = vaapiDev
+					}
+					break
+				}
+			}
+		}
+		if !caps.hevcHWAccel {
+			if strings.Contains(txt, " libx265 ") {
+				caps.hevcCodec = "libx265"
+			} else {
+				caps.hevcCodec = caps.mp4Codec
+			}
+		}
+
+		// 4. Prefer verified hardware GPU VP9 encoders for WebM, else software VP9/VP8/AV1.
 		if gpuEnabled {
 			for _, cand := range hwWebMCandidatesForOS() {
 				if !strings.Contains(txt, " "+cand+" ") {
@@ -284,7 +342,7 @@ func probeFFmpegEncoders(ffmpegBin string) ffmpegEncoderCaps {
 					continue
 				}
 				testCaps := ffmpegEncoderCaps{webmCodec: cand, vaapiDevice: vaapiDev}
-				if probeFFmpegEncoderWorks(ffmpegBin, FormatWebM, testCaps) {
+				if probeFFmpegEncoderWorks(ffmpegBin, RecordOptions{Format: FormatWebM, Quality: QualityMedium}, testCaps) {
 					caps.webmCodec = cand
 					caps.webmHWAccel = true
 					if cand == "vp9_vaapi" {
@@ -312,69 +370,248 @@ func probeFFmpegEncoders(ffmpegBin string) ffmpegEncoderCaps {
 	return caps
 }
 
+func resolveVideoCodec(opts RecordOptions, caps ffmpegEncoderCaps) (codec string, useVAAPI bool) {
+	if opts.Format == FormatWebM {
+		c := caps.webmCodec
+		if c == "" {
+			c = "libvpx-vp9"
+		}
+		return c, c == "vp9_vaapi"
+	}
+	pref := strings.ToLower(strings.TrimSpace(opts.VideoEncoder))
+	switch pref {
+	case "x264", "cpu", "software":
+		return "libx264", false
+	case "hevc", "h265":
+		c := caps.hevcCodec
+		if c == "" {
+			c = "libx265"
+		}
+		return c, c == "hevc_vaapi"
+	case "vp9":
+		c := caps.webmCodec
+		if c == "" {
+			c = "libvpx-vp9"
+		}
+		return c, c == "vp9_vaapi"
+	case "gpu", "hw", "auto", "":
+		c := caps.mp4Codec
+		if c == "" {
+			c = "libx264"
+		}
+		return c, c == "h264_vaapi"
+	default:
+		// Allow explicit FFmpeg codec names such as "h264_nvenc" or "libx265".
+		return pref, strings.HasSuffix(pref, "_vaapi")
+	}
+}
+
 func ffmpegHWGlobalArgs(format OutputFormat, caps ffmpegEncoderCaps) []string {
+	return ffmpegHWGlobalArgsForOpts(RecordOptions{Format: format}, caps)
+}
+
+func ffmpegHWGlobalArgsForOpts(opts RecordOptions, caps ffmpegEncoderCaps) []string {
 	if caps.vaapiDevice == "" {
 		return nil
 	}
-	if (format == FormatWebM && caps.webmCodec == "vp9_vaapi") ||
-		(format != FormatWebM && caps.mp4Codec == "h264_vaapi") {
+	_, useVAAPI := resolveVideoCodec(opts, caps)
+	if useVAAPI {
 		return []string{"-vaapi_device", caps.vaapiDevice}
 	}
 	return nil
 }
 
-func appendFFmpegCodecArgs(args []string, format OutputFormat, quality QualityPreset, caps ffmpegEncoderCaps) []string {
-	crf := "23"
-	bitrate := "4000k"
-	switch quality {
-	case QualityLow:
-		crf = "30"
-		bitrate = "1800k"
-	case QualityHigh:
-		crf = "18"
-		bitrate = "8000k"
+// parseOutputResolution parses presets ("1080p", "720p", "1440p", "480p") or "WxH" strings.
+func parseOutputResolution(spec string) (int, int) {
+	s := strings.ToLower(strings.TrimSpace(spec))
+	switch s {
+	case "", "native", "source", "auto":
+		return 0, 0
+	case "2160p", "4k":
+		return 3840, 2160
+	case "1440p", "2k":
+		return 2560, 1440
+	case "1080p":
+		return 1920, 1080
+	case "720p":
+		return 1280, 720
+	case "480p":
+		return 854, 480
 	}
-
-	// Pad odd widths/heights to even dimensions so yuv420p/nv12 encoders never abort.
-	padFilter := "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-
-	if format == FormatWebM {
-		switch caps.webmCodec {
-		case "vp9_vaapi":
-			args = append(args, "-vf", padFilter+",format=nv12,hwupload", "-c:v", "vp9_vaapi", "-b:v", bitrate)
-		case "vp9_qsv":
-			args = append(args, "-vf", padFilter, "-c:v", "vp9_qsv", "-global_quality", crf, "-pix_fmt", "nv12")
-		case "libvpx":
-			args = append(args, "-vf", padFilter, "-c:v", "libvpx", "-crf", crf, "-b:v", bitrate, "-deadline", "realtime", "-cpu-used", "5")
-		case "libaom-av1":
-			args = append(args, "-vf", padFilter, "-c:v", "libaom-av1", "-crf", crf, "-b:v", "0", "-cpu-used", "8")
-		default:
-			args = append(args, "-vf", padFilter, "-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0", "-deadline", "realtime", "-cpu-used", "6")
+	parts := strings.Split(s, "x")
+	if len(parts) == 2 {
+		w, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+		h, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if errW == nil && errH == nil && w >= 64 && h >= 64 {
+			return clampEven(w), clampEven(h)
 		}
-		return args
+	}
+	return 0, 0
+}
+
+func buildFFmpegVideoFilter(opts RecordOptions, useVAAPI bool) string {
+	var parts []string
+	if tw, th := parseOutputResolution(opts.OutputResolution); tw > 0 && th > 0 {
+		flags := "bicubic"
+		switch strings.ToLower(strings.TrimSpace(opts.ScaleFilter)) {
+		case "lanczos":
+			flags = "lanczos"
+		case "bilinear", "fast_bilinear":
+			flags = "bilinear"
+		}
+		// Fit inside target bounding box while preserving aspect ratio and even dimensions.
+		parts = append(parts, fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=%s", tw, th, flags))
+	}
+	// Pad odd widths/heights to even dimensions so yuv420p/nv12 encoders never abort.
+	parts = append(parts, "pad=ceil(iw/2)*2:ceil(ih/2)*2")
+	if useVAAPI {
+		parts = append(parts, "format=nv12,hwupload")
+	}
+	return strings.Join(parts, ",")
+}
+
+func appendFFmpegCodecArgs(args []string, format OutputFormat, quality QualityPreset, caps ffmpegEncoderCaps) []string {
+	out, _ := appendFFmpegCodecArgsWithOpts(args, RecordOptions{Format: format, Quality: quality}, caps, false)
+	return out
+}
+
+func appendFFmpegCodecArgsWithOpts(args []string, opts RecordOptions, caps ffmpegEncoderCaps, isSegmentReplay bool) ([]string, string) {
+	crfVal := 23
+	bitrateKbps := 4000
+	switch opts.Quality {
+	case QualityLow:
+		crfVal = 30
+		bitrateKbps = 2000
+	case QualityHigh:
+		crfVal = 18
+		bitrateKbps = 8000
+	}
+	if opts.CRF >= 1 && opts.CRF <= 51 {
+		crfVal = opts.CRF
+	}
+	if opts.VideoBitrateKbps >= 300 && opts.VideoBitrateKbps <= 100000 {
+		bitrateKbps = opts.VideoBitrateKbps
+	}
+	crf := strconv.Itoa(crfVal)
+	bitrate := fmt.Sprintf("%dk", bitrateKbps)
+	bufSize := fmt.Sprintf("%dk", bitrateKbps*2)
+
+	rateCtrl := strings.ToLower(strings.TrimSpace(opts.RateControl))
+	if rateCtrl == "" {
+		rateCtrl = "crf"
 	}
 
-	switch caps.mp4Codec {
-	case "h264_nvenc":
-		args = append(args, "-vf", padFilter, "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "vbr", "-cq", crf, "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
-	case "h264_vaapi":
-		args = append(args, "-vf", padFilter+",format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", crf, "-movflags", "+faststart")
-	case "h264_amf":
-		args = append(args, "-vf", padFilter, "-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
-	case "h264_qsv":
-		args = append(args, "-vf", padFilter, "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", crf, "-pix_fmt", "nv12", "-movflags", "+faststart")
-	case "h264_videotoolbox":
-		args = append(args, "-vf", padFilter, "-c:v", "h264_videotoolbox", "-realtime", "true", "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
-	case "h264_mf":
-		args = append(args, "-vf", padFilter, "-c:v", "h264_mf", "-rate_control", "u_vbr", "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
-	case "libx264":
-		args = append(args, "-vf", padFilter, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", crf, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
-	case "libopenh264":
-		args = append(args, "-vf", padFilter, "-c:v", "libopenh264", "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart")
+	preset := strings.ToLower(strings.TrimSpace(opts.EncoderPreset))
+	switch preset {
+	case "ultrafast", "superfast", "veryfast", "faster", "fast", "medium":
 	default:
-		args = append(args, "-vf", padFilter, "-c:v", "mpeg4", "-q:v", "5", "-pix_fmt", "yuv420p", "-movflags", "+faststart")
+		preset = "veryfast"
 	}
-	return args
+
+	codec, useVAAPI := resolveVideoCodec(opts, caps)
+	vf := buildFFmpegVideoFilter(opts, useVAAPI)
+	args = append(args, "-vf", vf, "-c:v", codec)
+
+	// Keyframe interval (-g): explicit user setting, or 2s max during segment replay buffer so cuts land cleanly.
+	fps := opts.FPS
+	if fps < 2 {
+		fps = 30
+	}
+	keySec := opts.KeyframeSec
+	if isSegmentReplay && (keySec <= 0 || keySec > 2) {
+		keySec = 2
+	}
+	if keySec > 0 {
+		args = append(args, "-g", strconv.Itoa(max(2, fps*keySec)))
+	}
+
+	switch codec {
+	case "vp9_vaapi":
+		args = append(args, "-b:v", bitrate)
+	case "vp9_qsv":
+		args = append(args, "-global_quality", crf, "-pix_fmt", "nv12")
+	case "libvpx":
+		args = append(args, "-crf", crf, "-b:v", bitrate, "-deadline", "realtime", "-cpu-used", "5")
+	case "libaom-av1":
+		args = append(args, "-crf", crf, "-b:v", "0", "-cpu-used", "8")
+	case "libvpx-vp9":
+		if rateCtrl == "cbr" {
+			args = append(args, "-b:v", bitrate, "-minrate", bitrate, "-maxrate", bitrate, "-deadline", "realtime", "-cpu-used", "6")
+		} else {
+			args = append(args, "-crf", crf, "-b:v", "0", "-deadline", "realtime", "-cpu-used", "6")
+		}
+	case "h264_nvenc", "hevc_nvenc":
+		nvPreset := "p1"
+		if preset == "fast" || preset == "medium" {
+			nvPreset = "p4"
+		}
+		args = append(args, "-preset", nvPreset, "-tune", "ll")
+		switch rateCtrl {
+		case "cbr":
+			args = append(args, "-rc", "cbr", "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufSize)
+		case "vbr":
+			args = append(args, "-rc", "vbr", "-b:v", bitrate, "-maxrate", bufSize)
+		default:
+			args = append(args, "-rc", "vbr", "-cq", crf, "-b:v", "0")
+		}
+		args = append(args, "-pix_fmt", "yuv420p")
+	case "h264_vaapi", "hevc_vaapi":
+		if rateCtrl == "cbr" || rateCtrl == "vbr" {
+			args = append(args, "-b:v", bitrate)
+		} else {
+			args = append(args, "-qp", crf)
+		}
+	case "h264_amf", "hevc_amf":
+		args = append(args, "-usage", "ultralowlatency", "-quality", "speed", "-b:v", bitrate, "-pix_fmt", "yuv420p")
+	case "h264_qsv", "hevc_qsv":
+		args = append(args, "-preset", preset)
+		if rateCtrl == "cbr" || rateCtrl == "vbr" {
+			args = append(args, "-b:v", bitrate)
+		} else {
+			args = append(args, "-global_quality", crf)
+		}
+		args = append(args, "-pix_fmt", "nv12")
+	case "h264_videotoolbox", "hevc_videotoolbox":
+		args = append(args, "-realtime", "true", "-b:v", bitrate, "-pix_fmt", "yuv420p")
+	case "h264_mf", "hevc_mf":
+		rcMode := "u_vbr"
+		if rateCtrl == "cbr" {
+			rcMode = "cbr"
+		}
+		args = append(args, "-rate_control", rcMode, "-b:v", bitrate, "-pix_fmt", "yuv420p")
+	case "libx265":
+		args = append(args, "-preset", preset)
+		switch rateCtrl {
+		case "cbr":
+			args = append(args, "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufSize)
+		case "vbr":
+			args = append(args, "-b:v", bitrate, "-maxrate", bufSize)
+		default:
+			args = append(args, "-crf", crf)
+		}
+		args = append(args, "-pix_fmt", "yuv420p")
+	case "libx264":
+		args = append(args, "-preset", preset, "-tune", "zerolatency")
+		switch rateCtrl {
+		case "cbr":
+			args = append(args, "-b:v", bitrate, "-minrate", bitrate, "-maxrate", bitrate, "-bufsize", bufSize)
+		case "vbr":
+			args = append(args, "-b:v", bitrate, "-maxrate", bufSize, "-bufsize", bufSize)
+		default:
+			args = append(args, "-crf", crf)
+		}
+		args = append(args, "-pix_fmt", "yuv420p")
+	case "libopenh264":
+		args = append(args, "-b:v", bitrate, "-pix_fmt", "yuv420p")
+	default:
+		args = append(args, "-q:v", "5", "-pix_fmt", "yuv420p")
+	}
+
+	// Only MP4/MOV single-file containers support +faststart (MKV/WebM/segment muxers reject or ignore it).
+	if !isSegmentReplay && (opts.Format == FormatMP4 || opts.Format == FormatMOV || opts.Format == "") {
+		args = append(args, "-movflags", "+faststart")
+	}
+	return args, codec
 }
 
 var avfDeviceLineRe = regexp.MustCompile(`\[(\d+)\]\s+(.+)$`)
@@ -558,21 +795,69 @@ func clampEven(v int) int {
 
 // buildFFmpegPipeArgs builds arguments for streaming raw RGBA frames into ffmpeg stdin.
 func buildFFmpegPipeArgs(opts RecordOptions, w, h, fps int, caps ffmpegEncoderCaps, outPath string) []string {
+	args, _ := buildFFmpegPipeArgsWithAudio(opts, w, h, fps, caps, nil, outPath, "", "", 0)
+	return args
+}
+
+// buildFFmpegPipeArgsWithAudio builds Studio FFmpeg arguments for raw RGBA frame piping combined with
+// optional dual-track desktop+mic audio and optional rolling Replay Buffer segment ring output.
+func buildFFmpegPipeArgsWithAudio(
+	opts RecordOptions,
+	w, h, fps int,
+	caps ffmpegEncoderCaps,
+	tracks []ResolvedAudioTrack,
+	outPath string,
+	replayDir, replayExt string,
+	replaySegSec int,
+) ([]string, string) {
+	isReplay := replayDir != ""
 	args := []string{
 		"-y",
 		"-loglevel", "error",
 	}
-	args = append(args, ffmpegHWGlobalArgs(opts.Format, caps)...)
+	args = append(args, ffmpegHWGlobalArgsForOpts(opts, caps)...)
 	args = append(args,
+		"-thread_queue_size", "1024",
 		"-f", "rawvideo",
 		"-pix_fmt", "rgba",
 		"-s", fmt.Sprintf("%dx%d", w, h),
 		"-r", fmt.Sprintf("%d", max(2, fps)),
 		"-i", "pipe:0",
 	)
-	args = appendFFmpegCodecArgs(args, opts.Format, opts.Quality, caps)
-	args = append(args, outPath)
-	return args
+	args = appendFFmpegAudioInputArgs(args, tracks)
+
+	codecOpts := opts
+	codecOpts.FPS = max(2, fps)
+	args, codec := appendFFmpegCodecArgsWithOpts(args, codecOpts, caps, isReplay)
+	args = appendFFmpegAudioMixAndCodecArgs(args, opts, tracks, true)
+
+	if isReplay {
+		segSec := replaySegSec
+		if segSec <= 0 {
+			segSec = 5
+		}
+		windowSec := opts.ReplayBufferSec
+		if windowSec < segSec {
+			windowSec = 30
+		}
+		// Keep extra ring slots so an in-progress write never overwrites the oldest needed clip.
+		wrap := max(4, (windowSec+segSec-1)/segSec+2)
+		ext := strings.TrimPrefix(strings.TrimSpace(replayExt), ".")
+		if ext == "" {
+			ext = "mkv"
+		}
+		pattern := filepath.Join(replayDir, "seg_%03d."+ext)
+		args = append(args,
+			"-f", "segment",
+			"-segment_time", strconv.Itoa(segSec),
+			"-segment_wrap", strconv.Itoa(wrap),
+			"-reset_timestamps", "1",
+			pattern,
+		)
+	} else {
+		args = append(args, outPath)
+	}
+	return args, codec
 }
 
 // nrgbaBytes returns a tight W*H*4 RGBA buffer matching img's bounds.

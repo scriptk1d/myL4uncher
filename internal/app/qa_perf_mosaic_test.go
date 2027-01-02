@@ -166,4 +166,23 @@ func TestRecOverlayHost_RealBackdropMosaicBlurTextMagnifyAndZeroUntracked(t *tes
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("expected 0 untracked reactive reads in recOverlayHost, got %v", u)
 	}
+
+	// Closing the recording overlay must release the 33MB+ backdrop snapshot and GPU bitmap immediately.
+	host.closeMain()
+	snapAfter, bmpAfter := host.currentBackdrop()
+	if snapAfter != nil || bmpAfter != nil {
+		t.Fatalf("expected closeMain to release backdrop snapshot and GPU bitmap, got snap=%v bmp=%v", snapAfter != nil, bmpAfter != nil)
+	}
+}
+
+func TestSnipOverlay_CloseReleasesGPUTextures(t *testing.T) {
+	base := image.NewNRGBA(image.Rect(0, 0, 640, 360))
+	ss := newSnipOverlaySession(nil, base, image.Rect(0, 0, 640, 360), 1.0, nil)
+	if ss.baseBmp == nil || ss.baseBmpPix == nil {
+		t.Fatal("expected baseBmp and baseBmpPix initialized")
+	}
+	ss.closeOverlay()
+	if ss.baseBmp != nil || ss.baseBmpPix != nil || ss.baseBmpSrc != nil || ss.loupeCacheBmp != nil {
+		t.Fatal("expected closeOverlay to release all retained GPU bitmaps and base references")
+	}
 }

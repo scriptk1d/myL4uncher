@@ -73,6 +73,14 @@ func parseFontFile(path string) *opentype.Font {
 		}
 	}
 	fontCacheMu.Lock()
+	if len(fontCache) >= 4 {
+		for k := range fontCache {
+			delete(fontCache, k)
+			if len(fontCache) < 4 {
+				break
+			}
+		}
+	}
 	fontCache[path] = parsed
 	fontCacheMu.Unlock()
 	return parsed

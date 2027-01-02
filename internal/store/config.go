@@ -94,27 +94,71 @@ type ScreenshotConfig struct {
 
 // ScreenRecConfig stores default preferences for the Screen Recorder Studio and worker.
 type ScreenRecConfig struct {
-	DefaultFormat     string `json:"default_format"`     // "mp4" | "gif" | "webm"
-	DefaultFPS        int    `json:"default_fps"`        // 2..60
-	DefaultQuality    string `json:"default_quality"`    // "low" | "medium" | "high"
-	DefaultDelaySec   int    `json:"default_delay_sec"`  // 0..10
+	DefaultFormat     string `json:"default_format"`    // "mkv" | "mp4" | "mov" | "webm" | "gif"
+	DefaultFPS        int    `json:"default_fps"`       // 2..120
+	DefaultQuality    string `json:"default_quality"`   // "low" | "medium" | "high"
+	DefaultDelaySec   int    `json:"default_delay_sec"` // 0..10
 	IncludeCursor     bool   `json:"include_cursor"`
 	RecordAudio       bool   `json:"record_audio"`
 	BackendPreference string `json:"backend_preference"` // "" | "portal-pipewire" | "ffmpeg-pipe" | "builtin-gif"
 	ShowFloatingHUD   bool   `json:"show_floating_hud"`
+
+	// Studio video encoder & output scaling settings.
+	VideoEncoder     string `json:"video_encoder"`      // "auto" | "gpu" | "x264" | "hevc" | "vp9"
+	RateControl      string `json:"rate_control"`       // "crf" | "cbr" | "vbr"
+	CRF              int    `json:"crf"`                // 0 (preset) or 1..51
+	VideoBitrateKbps int    `json:"video_bitrate_kbps"` // 0 (preset) or 300..100000
+	KeyframeSec      int    `json:"keyframe_sec"`       // 0 (auto) or 1..10
+	EncoderPreset    string `json:"encoder_preset"`     // "ultrafast" | "veryfast" | "fast" | "medium"
+	OutputResolution string `json:"output_resolution"`  // "native" | "2560x1440" | "1920x1080" | "1280x720" | "854x480"
+	ScaleFilter      string `json:"scale_filter"`       // "bicubic" | "lanczos" | "bilinear"
+	AutoRemuxMP4     bool   `json:"auto_remux_mp4"`
+	ReplayBufferSec  int    `json:"replay_buffer_sec"` // 0 = off, else 15..300
+
+	// Studio dual-track audio mixer settings.
+	RecordSystemAudio bool    `json:"record_system_audio"`
+	SystemAudioDevice string  `json:"system_audio_device"`
+	SystemAudioGainDB float64 `json:"system_audio_gain_db"`
+	RecordMicAudio    bool    `json:"record_mic_audio"`
+	MicAudioDevice    string  `json:"mic_audio_device"`
+	MicAudioGainDB    float64 `json:"mic_audio_gain_db"`
+	MicNoiseSuppress  bool    `json:"mic_noise_suppress"`
+	AudioSampleRate   int     `json:"audio_sample_rate"` // 48000 | 44100
+	AudioBitrateKbps  int     `json:"audio_bitrate_kbps"`
+	AudioCodec        string  `json:"audio_codec"` // "aac" | "opus" | "flac"
 }
 
 // DefaultScreenRecConfig returns sensible cross-platform defaults for screen recording.
 func DefaultScreenRecConfig() ScreenRecConfig {
 	return ScreenRecConfig{
 		DefaultFormat:     "mp4",
-		DefaultFPS:        24,
+		DefaultFPS:        30,
 		DefaultQuality:    "medium",
 		DefaultDelaySec:   3,
 		IncludeCursor:     true,
 		RecordAudio:       false,
 		BackendPreference: "",
 		ShowFloatingHUD:   true,
+		VideoEncoder:      "auto",
+		RateControl:       "crf",
+		CRF:               0,
+		VideoBitrateKbps:  6000,
+		KeyframeSec:       2,
+		EncoderPreset:     "veryfast",
+		OutputResolution:  "native",
+		ScaleFilter:       "bicubic",
+		AutoRemuxMP4:      true,
+		ReplayBufferSec:   0,
+		RecordSystemAudio: false,
+		SystemAudioDevice: "default",
+		SystemAudioGainDB: 0,
+		RecordMicAudio:    false,
+		MicAudioDevice:    "default",
+		MicAudioGainDB:    0,
+		MicNoiseSuppress:  true,
+		AudioSampleRate:   48000,
+		AudioBitrateKbps:  192,
+		AudioCodec:        "aac",
 	}
 }
 
@@ -597,12 +641,12 @@ func normalizeConfig(c *Config) {
 		c.Screenshot.HistoryMaxItems = 40
 	}
 	switch c.ScreenRec.DefaultFormat {
-	case "mp4", "gif", "webm":
+	case "mkv", "mp4", "mov", "webm", "gif":
 	default:
 		c.ScreenRec.DefaultFormat = "mp4"
 	}
-	if c.ScreenRec.DefaultFPS < 2 || c.ScreenRec.DefaultFPS > 60 {
-		c.ScreenRec.DefaultFPS = 24
+	if c.ScreenRec.DefaultFPS < 2 || c.ScreenRec.DefaultFPS > 120 {
+		c.ScreenRec.DefaultFPS = 30
 	}
 	switch c.ScreenRec.DefaultQuality {
 	case "low", "medium", "high":
@@ -616,6 +660,52 @@ func normalizeConfig(c *Config) {
 	case "", "portal-pipewire", "ffmpeg-pipe", "builtin-gif":
 	default:
 		c.ScreenRec.BackendPreference = ""
+	}
+	switch c.ScreenRec.VideoEncoder {
+	case "auto", "gpu", "x264", "hevc", "vp9":
+	default:
+		c.ScreenRec.VideoEncoder = "auto"
+	}
+	switch c.ScreenRec.RateControl {
+	case "crf", "cbr", "vbr":
+	default:
+		c.ScreenRec.RateControl = "crf"
+	}
+	if c.ScreenRec.CRF < 0 || c.ScreenRec.CRF > 51 {
+		c.ScreenRec.CRF = 0
+	}
+	if c.ScreenRec.VideoBitrateKbps < 300 || c.ScreenRec.VideoBitrateKbps > 100000 {
+		c.ScreenRec.VideoBitrateKbps = 6000
+	}
+	if c.ScreenRec.KeyframeSec < 0 || c.ScreenRec.KeyframeSec > 10 {
+		c.ScreenRec.KeyframeSec = 2
+	}
+	switch c.ScreenRec.EncoderPreset {
+	case "ultrafast", "superfast", "veryfast", "faster", "fast", "medium":
+	default:
+		c.ScreenRec.EncoderPreset = "veryfast"
+	}
+	if c.ScreenRec.OutputResolution == "" {
+		c.ScreenRec.OutputResolution = "native"
+	}
+	switch c.ScreenRec.ScaleFilter {
+	case "bicubic", "lanczos", "bilinear":
+	default:
+		c.ScreenRec.ScaleFilter = "bicubic"
+	}
+	if c.ScreenRec.ReplayBufferSec < 0 || c.ScreenRec.ReplayBufferSec > 300 {
+		c.ScreenRec.ReplayBufferSec = 0
+	}
+	if c.ScreenRec.AudioSampleRate != 44100 && c.ScreenRec.AudioSampleRate != 48000 {
+		c.ScreenRec.AudioSampleRate = 48000
+	}
+	if c.ScreenRec.AudioBitrateKbps < 64 || c.ScreenRec.AudioBitrateKbps > 512 {
+		c.ScreenRec.AudioBitrateKbps = 192
+	}
+	switch c.ScreenRec.AudioCodec {
+	case "aac", "opus", "flac":
+	default:
+		c.ScreenRec.AudioCodec = "aac"
 	}
 	if c.Screenshot.Palette == nil {
 		defPal := screencap.DefaultPaletteConfig()

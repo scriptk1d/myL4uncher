@@ -6,6 +6,7 @@ import (
 	"context"
 	"image"
 	"math"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -13,7 +14,28 @@ import (
 var (
 	procEnumChildWindows = modUser32.NewProc("EnumChildWindows")
 	procGetClassNameW    = modUser32.NewProc("GetClassNameW")
+
+	childEnumMu   sync.Mutex
+	childEnumOnce sync.Once
+	childEnumCB   uintptr
+	childEnumSink func(uintptr) uintptr
 )
+
+func enumChildWindows(parent uintptr, fn func(chwnd uintptr) uintptr) {
+	childEnumMu.Lock()
+	defer childEnumMu.Unlock()
+	childEnumOnce.Do(func() {
+		childEnumCB = syscall.NewCallback(func(chwnd, _ uintptr) uintptr {
+			if childEnumSink != nil {
+				return childEnumSink(chwnd)
+			}
+			return 1
+		})
+	})
+	childEnumSink = fn
+	defer func() { childEnumSink = nil }()
+	procEnumChildWindows.Call(parent, childEnumCB, 0)
+}
 
 func detectNativeChildElements(
 	_ context.Context,
@@ -38,7 +60,14 @@ func detectNativeChildElements(
 		}
 	}
 
-	topCB := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+	type matchedTop struct {
+		hwnd uintptr
+		idx  int
+		pid  int
+	}
+	var matched []matchedTop
+
+	enumTopLevelWindows(func(hwnd uintptr) uintptr {
 		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
 			return 1
 		}
@@ -68,13 +97,20 @@ func detectNativeChildElements(
 				break
 			}
 		}
-		if matchedIdx < 0 || len(result[matchedIdx]) > 0 {
+		if matchedIdx < 0 {
 			return 1
 		}
+		matched = append(matched, matchedTop{hwnd: hwnd, idx: matchedIdx, pid: int(pid)})
+		return 1
+	})
 
+	for _, m := range matched {
+		if len(result[m.idx]) > 0 {
+			continue
+		}
 		var children []UIElement
 		seq := 0
-		childCB := syscall.NewCallback(func(chwnd, _ uintptr) uintptr {
+		enumChildWindows(m.hwnd, func(chwnd uintptr) uintptr {
 			if len(children) >= 64 {
 				return 0
 			}
@@ -113,17 +149,14 @@ func detectNativeChildElements(
 				Role:   role,
 				Bounds: b,
 				Depth:  2,
-				PID:    int(pid),
+				PID:    m.pid,
 			})
 			return 1
 		})
-		procEnumChildWindows.Call(hwnd, childCB, 0)
 		if len(children) > 0 {
-			result[matchedIdx] = children
+			result[m.idx] = children
 		}
-		return 1
-	})
+	}
 
-	procEnumWindows.Call(topCB, 0)
 	return result
 }

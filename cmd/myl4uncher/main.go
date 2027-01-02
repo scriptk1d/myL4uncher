@@ -12,6 +12,7 @@ import (
 )
 
 func main() {
+	app.ConfigureRuntimeMemory()
 	if app.IsScreenRecWorkerArgs(os.Args[1:]) {
 		os.Exit(app.RunScreenRecWorker(os.Args[1:]))
 	}

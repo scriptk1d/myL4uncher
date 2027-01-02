@@ -74,6 +74,48 @@ type PinItem struct {
 	Visible       bool
 	Selected      bool
 	CreatedAt     time.Time
+
+	// Compact PNG storage used while a closed pin sits in PinManager.closedQueue (saves ~50x RAM).
+	closedPNG  []byte
+	closedAnns []Annotation
+}
+
+func (p *PinItem) compactForClosedQueue() {
+	if p == nil || p.Kind != PinImage {
+		return
+	}
+	if p.SourceImage != nil && len(p.closedPNG) == 0 {
+		if data, err := EncodePNG(p.SourceImage); err == nil && len(data) > 0 {
+			p.closedPNG = data
+		}
+	}
+	if p.Doc != nil && len(p.Doc.Annotations) > 0 {
+		p.closedAnns = cloneAnnotations(p.Doc.Annotations)
+	}
+	if len(p.closedPNG) > 0 {
+		p.SourceImage = nil
+		p.Doc = nil
+	}
+}
+
+func (p *PinItem) expandFromClosedQueue() {
+	if p == nil || len(p.closedPNG) == 0 {
+		return
+	}
+	if p.SourceImage == nil {
+		if img, _, err := image.Decode(bytes.NewReader(p.closedPNG)); err == nil && img != nil {
+			p.SourceImage = ToNRGBA(img)
+		}
+	}
+	if len(p.closedAnns) > 0 && p.Doc == nil && p.SourceImage != nil {
+		doc := NewDocument(p.SourceImage)
+		doc.Annotations = cloneAnnotations(p.closedAnns)
+		p.Doc = doc
+	}
+	if p.SourceImage != nil {
+		p.closedPNG = nil
+		p.closedAnns = nil
+	}
 }
 
 // Document returns the pin's shared annotation Document, initializing it lazily from SourceImage.
@@ -566,6 +608,7 @@ func (m *PinManager) removeInternal(id string, pushToRestore bool) bool {
 			if pushToRestore {
 				cp := *it
 				cp.Selected = false
+				cp.compactForClosedQueue()
 				m.closedQueue = append(m.closedQueue, &cp)
 				capMax := m.maxClosed
 				if capMax <= 0 {
@@ -1085,6 +1128,7 @@ func (m *PinManager) RestoreLastClosed() *PinItem {
 	}
 	it := m.closedQueue[len(m.closedQueue)-1]
 	m.closedQueue = m.closedQueue[:len(m.closedQueue)-1]
+	it.expandFromClosedQueue()
 	it.Visible = true
 	m.items = append([]*PinItem{it}, m.items...)
 	m.mu.Unlock()

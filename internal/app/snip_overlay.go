@@ -110,6 +110,7 @@ type snipOverlayHost struct {
 	warmDisp        image.Rectangle
 	warmRevSig      *ui.Signal[uint64]
 	warmCanvasEl    ui.Element
+	idleCloseTimer  *time.Timer
 	delayCancel     context.CancelFunc
 	lastSelDIP      ui.Rect
 	hasLastSel      bool
@@ -224,8 +225,45 @@ func (h *snipOverlayHost) buildWarmView() func() {
 	}
 }
 
+func (h *snipOverlayHost) cancelWarmIdleReleaseLocked() {
+	if h.idleCloseTimer != nil {
+		h.idleCloseTimer.Stop()
+		h.idleCloseTimer = nil
+	}
+}
+
+func (h *snipOverlayHost) scheduleWarmIdleRelease() {
+	if h == nil {
+		return
+	}
+	const idleTTL = 20 * time.Second
+	h.mu.Lock()
+	h.cancelWarmIdleReleaseLocked()
+	h.idleCloseTimer = time.AfterFunc(idleTTL, func() {
+		h.mu.Lock()
+		h.idleCloseTimer = nil
+		if h.active != nil || h.capturing {
+			h.mu.Unlock()
+			return
+		}
+		w := h.warmWin
+		h.warmWin = nil
+		h.mu.Unlock()
+		if w != nil && !w.IsDestroyed() {
+			w.Update(func() {
+				if !w.IsDestroyed() {
+					w.Close()
+				}
+			})
+		}
+		reclaimMemorySoon(350 * time.Millisecond)
+	})
+	h.mu.Unlock()
+}
+
 func (h *snipOverlayHost) ensureWarmWindow(db image.Rectangle) *desktop.Window {
 	h.mu.Lock()
+	h.cancelWarmIdleReleaseLocked()
 	w := h.warmWin
 	h.mu.Unlock()
 	if w != nil && !w.IsDestroyed() {
@@ -262,6 +300,12 @@ func (h *snipOverlayHost) ensureWarmWindow(db image.Rectangle) *desktop.Window {
 	}
 	win.OnClose(func(e *desktop.CloseEvent) {
 		if !e.Quitting {
+			h.mu.Lock()
+			isTrackedWarm := h.warmWin == win
+			h.mu.Unlock()
+			if !isTrackedWarm {
+				return
+			}
 			e.PreventDefault()
 			if ss := h.currentActive(); ss != nil {
 				ss.closeOverlay()
@@ -303,6 +347,7 @@ func (h *snipOverlayHost) Shutdown() {
 	}
 	h.CancelPendingDelay()
 	h.mu.Lock()
+	h.cancelWarmIdleReleaseLocked()
 	w := h.warmWin
 	h.warmWin = nil
 	h.active = nil
@@ -589,6 +634,7 @@ func (h *snipOverlayHost) launchSnipNow(opts SnipLaunchOptions) {
 				IncludeCursor: incCursor,
 			})
 			if err != nil || res == nil || res.Image == nil {
+				h.scheduleWarmIdleRelease()
 				if h.deps.NotifyFallback != nil && err != nil {
 					h.deps.NotifyFallback(err.Error())
 				}
@@ -1057,6 +1103,8 @@ func newSnipOverlaySession(
 	var baseBmp, baseBmpPix *ui.Bitmap
 	if doc.Base != nil {
 		baseBmp = ui.NewBitmap(doc.Base)
+		baseRef := doc.Base
+		baseBmp.ReleasePixelsWith(func() (image.Image, error) { return baseRef, nil })
 		baseBmpPix = baseBmp.Pixelated()
 	}
 	ss := &snipOverlaySession{
@@ -1601,6 +1649,8 @@ func (ss *snipOverlaySession) rebuildRenderedBitmap() {
 		disp = screencap.CompositeAlphaBackground(ss.doc.Base, screencap.AlphaBgCheckerboard)
 	}
 	bmp := ui.NewBitmap(disp)
+	dispRef := disp
+	bmp.ReleasePixelsWith(func() (image.Image, error) { return dispRef, nil })
 	pix := bmp.Pixelated()
 	ss.bmpMu.Lock()
 	ss.baseBmp = bmp
@@ -3652,6 +3702,7 @@ func (ss *snipOverlaySession) closeOverlay() {
 	ss.stopAutoQRScan()
 	var isWarm bool
 	var warmRev *ui.Signal[uint64]
+	var warmCanvas ui.Element
 	var w *desktop.Window
 	if ss.host != nil {
 		ss.host.mu.Lock()
@@ -3660,6 +3711,7 @@ func (ss *snipOverlaySession) closeOverlay() {
 		}
 		isWarm = ss.win != nil && ss.win == ss.host.warmWin
 		warmRev = ss.host.warmRevSig
+		warmCanvas = ss.host.warmCanvasEl
 		ss.host.mu.Unlock()
 	}
 	ss.invalidateEditCache()
@@ -3667,23 +3719,33 @@ func (ss *snipOverlaySession) closeOverlay() {
 	ss.baseBmp = nil
 	ss.baseBmpPix = nil
 	ss.baseBmpSrc = nil
+	ss.loupeCacheBmp = nil
+	ss.loupeCacheKey = ""
 	ss.bmpMu.Unlock()
 	if ss.win != nil {
 		w = ss.win
 		ss.win = nil
 	}
 	if isWarm {
+		// Trigger a blank repaint before hiding so mygo's GPU scene immediately drops references
+		// to the 33MB+ screenshot base texture instead of retaining it until the next capture.
 		if warmRev != nil {
 			warmRev.Set(warmRev.Peek() + 1)
 		}
+		warmCanvas.Repaint()
 		if w != nil && !w.IsDestroyed() {
 			w.Hide()
 		}
+		if ss.host != nil {
+			ss.host.scheduleWarmIdleRelease()
+		}
+		reclaimMemorySoon(350 * time.Millisecond)
 		return
 	}
 	if w != nil && !w.IsDestroyed() {
 		w.Close()
 	}
+	reclaimMemorySoon(350 * time.Millisecond)
 }
 
 // --- Direct High-FPS GPU Screen-Mask Drawing ---
