@@ -813,6 +813,7 @@ func (a *Application) openDetachedWindowFull(
 	win.OnClosed(func() {
 		a.detachedWins = slices.DeleteFunc(a.detachedWins, func(w *desktop.Window) bool { return w == win })
 		sess.Close()
+		reclaimMemorySoon(350 * time.Millisecond)
 	})
 	win.Show()
 	win.Focus()

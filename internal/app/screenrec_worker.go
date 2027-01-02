@@ -140,6 +140,7 @@ func (b *workerTailBuf) Summary() string {
 // It never acquires the main launcher's single-instance lock and automatically exits on stdin EOF.
 func RunScreenRecWorker(args []string) int {
 	defer safeRecover("RunScreenRecWorker")
+	ConfigureRuntimeMemory()
 
 	// On Linux Wayland, isolate transparent overlay surfaces onto Cairo software memory textures
 	// unless the user explicitly forced MYGO_GPU, avoiding Vulkan/DMA-BUF transparent surface crashes.
@@ -179,6 +180,9 @@ func RunScreenRecWorker(args []string) int {
 	rec := pkgrec.NewRecorder(nil)
 	rec.SetFrameCompositor(layer.CompositeOnto)
 	overlay := newRecOverlayHost(layer)
+	overlay.onVisibleChange = func(open bool) {
+		emit(workerEvent{Type: "overlay", Visible: open})
+	}
 	hud := newRecHudHost(rec, overlay)
 
 	emitAnnotations := func() {
@@ -195,6 +199,7 @@ func RunScreenRecWorker(args []string) int {
 		emitAnnotations()
 		go overlay.Close()
 		go hud.Close()
+		reclaimMemorySoon(300 * time.Millisecond)
 	}
 	layer.SetOnChange(func() {
 		defer safeRecover("worker.layer.onChange")
@@ -386,10 +391,11 @@ func RunScreenRecWorker(args []string) int {
 }
 
 type activeRecWorker struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stderr *workerTailBuf
-	done   chan struct{}
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	stderr          *workerTailBuf
+	done            chan struct{}
+	intentionalStop bool
 }
 
 // SupervisedScreenRecClient manages an isolated out-of-process screen recording and live-annotation
@@ -402,13 +408,16 @@ type SupervisedScreenRecClient struct {
 	cfgStore   *store.ConfigStore
 	cmdBuilder func() (*exec.Cmd, error)
 
-	mu           sync.Mutex
-	worker       *activeRecWorker
-	shuttingDown bool
-	snap         pkgrec.StatusSnapshot
-	onState      func(pkgrec.StatusSnapshot)
-	onFinished   func(pkgrec.RecordingEntry, error)
-	onAnnChange  func()
+	mu            sync.Mutex
+	worker        *activeRecWorker
+	shuttingDown  bool
+	idleWorkerTTL time.Duration
+	idleReapTimer *time.Timer
+	overlayOpen   bool
+	snap          pkgrec.StatusSnapshot
+	onState       func(pkgrec.StatusSnapshot)
+	onFinished    func(pkgrec.RecordingEntry, error)
+	onAnnChange   func()
 }
 
 func newSupervisedScreenRecClient(
@@ -417,10 +426,11 @@ func newSupervisedScreenRecClient(
 	cfgStore *store.ConfigStore,
 ) *SupervisedScreenRecClient {
 	return &SupervisedScreenRecClient{
-		history:  history,
-		layer:    layer,
-		cfgStore: cfgStore,
-		snap:     pkgrec.StatusSnapshot{State: pkgrec.StateIdle},
+		history:       history,
+		layer:         layer,
+		cfgStore:      cfgStore,
+		idleWorkerTTL: 3 * time.Second,
+		snap:          pkgrec.StatusSnapshot{State: pkgrec.StateIdle},
 		cmdBuilder: func() (*exec.Cmd, error) {
 			exe, err := os.Executable()
 			if err != nil {
@@ -431,6 +441,56 @@ func newSupervisedScreenRecClient(
 			return cmd, nil
 		},
 	}
+}
+
+func (c *SupervisedScreenRecClient) cancelIdleReapLocked() {
+	if c.idleReapTimer != nil {
+		c.idleReapTimer.Stop()
+		c.idleReapTimer = nil
+	}
+}
+
+func (c *SupervisedScreenRecClient) scheduleIdleReapLocked() {
+	if c.shuttingDown || c.worker == nil || c.snap.State != pkgrec.StateIdle || c.overlayOpen {
+		return
+	}
+	ttl := c.idleWorkerTTL
+	if ttl <= 0 {
+		return
+	}
+	w := c.worker
+	if c.idleReapTimer != nil {
+		c.idleReapTimer.Stop()
+	}
+	c.idleReapTimer = time.AfterFunc(ttl, func() {
+		c.reapIdleWorker(w)
+	})
+}
+
+// reapIdleWorker gracefully shuts down an idle recording/annotation worker subprocess so its entire
+// GTK4/Cairo/PipeWire/encoder RSS is immediately reclaimed by the OS kernel.
+func (c *SupervisedScreenRecClient) reapIdleWorker(w *activeRecWorker) {
+	defer safeRecover("SupervisedScreenRecClient.reapIdleWorker")
+	c.mu.Lock()
+	if c.worker != w || c.shuttingDown || c.snap.State != pkgrec.StateIdle || c.overlayOpen {
+		c.mu.Unlock()
+		return
+	}
+	c.idleReapTimer = nil
+	w.intentionalStop = true
+	c.worker = nil
+	c.mu.Unlock()
+
+	_ = writeWorkerCommand(w, workerCommand{Op: "shutdown"})
+	_ = w.stdin.Close()
+	select {
+	case <-w.done:
+	case <-time.After(1200 * time.Millisecond):
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+	}
+	reclaimMemorySoon(250 * time.Millisecond)
 }
 
 func (c *SupervisedScreenRecClient) SetCallbacks(onState func(pkgrec.StatusSnapshot), onFinished func(pkgrec.RecordingEntry, error)) {
@@ -572,11 +632,31 @@ func (c *SupervisedScreenRecClient) readWorkerEvents(w *activeRecWorker, r io.Re
 			continue
 		}
 		switch ev.Type {
+		case "overlay":
+			c.mu.Lock()
+			if c.worker == w {
+				c.overlayOpen = ev.Visible
+				if ev.Visible {
+					c.cancelIdleReapLocked()
+				} else {
+					c.scheduleIdleReapLocked()
+				}
+			}
+			c.mu.Unlock()
 		case "state":
 			if ev.State != nil {
 				c.mu.Lock()
 				if c.worker == w {
+					prevState := c.snap.State
 					c.snap = *ev.State
+					if ev.State.State == pkgrec.StateIdle {
+						if prevState != pkgrec.StateIdle {
+							c.overlayOpen = false
+						}
+						c.scheduleIdleReapLocked()
+					} else {
+						c.cancelIdleReapLocked()
+					}
 				}
 				cb := c.onState
 				c.mu.Unlock()
@@ -610,6 +690,12 @@ func (c *SupervisedScreenRecClient) readWorkerEvents(w *activeRecWorker, r io.Re
 				c.history.Add(entry)
 			}
 			c.mu.Lock()
+			if c.worker == w {
+				c.overlayOpen = false
+				if c.snap.State == pkgrec.StateIdle {
+					c.scheduleIdleReapLocked()
+				}
+			}
 			cb := c.onFinished
 			annCb := c.onAnnChange
 			c.mu.Unlock()
@@ -619,6 +705,7 @@ func (c *SupervisedScreenRecClient) readWorkerEvents(w *activeRecWorker, r io.Re
 			if cb != nil {
 				cb(entry, finErr)
 			}
+			reclaimMemorySoon(350 * time.Millisecond)
 		case "replay_saved":
 			var entry pkgrec.RecordingEntry
 			if ev.Entry != nil {
@@ -650,15 +737,18 @@ func (c *SupervisedScreenRecClient) monitorWorker(w *activeRecWorker) {
 
 	c.mu.Lock()
 	wasCurrent := c.worker == w
+	intentional := w.intentionalStop
 	if wasCurrent {
 		c.worker = nil
+		c.cancelIdleReapLocked()
+		c.overlayOpen = false
 	}
 	shutting := c.shuttingDown
 	prevState := c.snap.State
 	onState := c.onState
 	onFin := c.onFinished
 	onAnn := c.onAnnChange
-	if wasCurrent && !shutting {
+	if wasCurrent && !shutting && !intentional {
 		c.snap.State = pkgrec.StateIdle
 		c.snap.CountdownLeft = 0
 		c.snap.ReplayActive = false
@@ -687,7 +777,8 @@ func (c *SupervisedScreenRecClient) monitorWorker(w *activeRecWorker) {
 	snap := c.snap
 	c.mu.Unlock()
 
-	if !wasCurrent || shutting {
+	if !wasCurrent || shutting || intentional {
+		reclaimMemorySoon(250 * time.Millisecond)
 		return
 	}
 	if c.layer != nil {
@@ -702,6 +793,7 @@ func (c *SupervisedScreenRecClient) monitorWorker(w *activeRecWorker) {
 	if snap.LastError != "" && onFin != nil {
 		onFin(pkgrec.RecordingEntry{}, errors.New(snap.LastError))
 	}
+	reclaimMemorySoon(250 * time.Millisecond)
 }
 
 func (c *SupervisedScreenRecClient) Start(opts pkgrec.RecordOptions) error {
@@ -747,6 +839,9 @@ func (c *SupervisedScreenRecClient) Start(opts pkgrec.RecordOptions) error {
 		v := c.cfgStore.Get().ScreenRec.ShowFloatingHUD
 		showHUD = &v
 	}
+	c.mu.Lock()
+	c.cancelIdleReapLocked()
+	c.mu.Unlock()
 	if err := c.send(workerCommand{Op: "start", Start: wOpts, ShowHUD: showHUD}); err != nil {
 		c.mu.Lock()
 		c.snap.State = pkgrec.StateIdle
@@ -839,6 +934,9 @@ func (c *SupervisedScreenRecClient) armStopWatchdog(w *activeRecWorker, timeout 
 }
 
 func (c *SupervisedScreenRecClient) ToggleOverlay() {
+	c.mu.Lock()
+	c.cancelIdleReapLocked()
+	c.mu.Unlock()
 	if err := c.send(workerCommand{Op: "overlay_toggle"}); err != nil {
 		c.mu.Lock()
 		c.snap.LastError = err.Error()
@@ -853,6 +951,10 @@ func (c *SupervisedScreenRecClient) ToggleOverlay() {
 
 func (c *SupervisedScreenRecClient) CloseOverlay() {
 	_ = c.sendIfRunning(workerCommand{Op: "overlay_close"})
+	c.mu.Lock()
+	c.overlayOpen = false
+	c.scheduleIdleReapLocked()
+	c.mu.Unlock()
 }
 
 func (c *SupervisedScreenRecClient) AddAnnotation(ann screencap.Annotation) screencap.Annotation {
@@ -939,7 +1041,12 @@ func (c *SupervisedScreenRecClient) Shutdown() {
 	}
 	c.mu.Lock()
 	c.shuttingDown = true
+	c.cancelIdleReapLocked()
+	c.overlayOpen = false
 	w := c.worker
+	if w != nil {
+		w.intentionalStop = true
+	}
 	c.worker = nil
 	c.mu.Unlock()
 	if w == nil {

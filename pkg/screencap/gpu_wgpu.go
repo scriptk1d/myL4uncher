@@ -76,11 +76,13 @@ type wgpuComputeEngine struct {
 
 var globalGPU wgpuComputeEngine
 
-// ReleaseIdleGPUBuffers releases transient VRAM/staging buffers held by the WebGPU compute engine.
-// Compiled pipelines and the device remain cached for instant reuse on the next dispatch.
+// ReleaseIdleGPUBuffers releases all transient VRAM/staging buffers AND tears down the idle
+// WebGPU/Vulkan logical device, compiled pipelines, adapter, and instance so Mesa/NVIDIA/DX12
+// driver memory (~120-200 MiB RSS) is returned to the OS when screenshot/filter editing is idle.
+// The engine transparently re-initializes on the next GPU filter dispatch.
 func ReleaseIdleGPUBuffers() {
 	globalGPU.mu.Lock()
-	globalGPU.releaseBuffersLocked()
+	globalGPU.releaseAllLocked()
 	globalGPU.mu.Unlock()
 }
 
@@ -104,15 +106,59 @@ func (e *wgpuComputeEngine) releaseBuffersLocked() {
 	e.bufCap = 0
 }
 
+func (e *wgpuComputeEngine) releaseAllLocked() {
+	e.releaseBuffersLocked()
+	if e.blurPipe != nil {
+		e.blurPipe.release()
+		e.blurPipe = nil
+	}
+	if e.mosaicPipe != nil {
+		e.mosaicPipe.release()
+		e.mosaicPipe = nil
+	}
+	if e.grayPipe != nil {
+		e.grayPipe.release()
+		e.grayPipe = nil
+	}
+	if e.invertPipe != nil {
+		e.invertPipe.release()
+		e.invertPipe = nil
+	}
+	if e.uniformBufH != nil {
+		e.uniformBufH.Release()
+		e.uniformBufH = nil
+	}
+	if e.uniformBufV != nil {
+		e.uniformBufV.Release()
+		e.uniformBufV = nil
+	}
+	if e.device != nil {
+		e.device.Release()
+		e.device = nil
+	}
+	if e.adapter != nil {
+		e.adapter.Release()
+		e.adapter = nil
+	}
+	if e.instance != nil {
+		e.instance.Release()
+		e.instance = nil
+	}
+	// Reset inited so the next GPU dispatch can recreate the device on demand (preserve explicit disabled state).
+	if !e.disabled {
+		e.inited = false
+	}
+}
+
 func (e *wgpuComputeEngine) scheduleBufferReleaseLocked() {
-	const idleTTL = 5 * time.Second
+	const idleTTL = 6 * time.Second
 	if e.idleBufTimer != nil {
 		e.idleBufTimer.Reset(idleTTL)
 		return
 	}
 	e.idleBufTimer = time.AfterFunc(idleTTL, func() {
 		globalGPU.mu.Lock()
-		globalGPU.releaseBuffersLocked()
+		globalGPU.releaseAllLocked()
 		globalGPU.mu.Unlock()
 	})
 }

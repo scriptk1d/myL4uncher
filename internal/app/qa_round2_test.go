@@ -192,9 +192,15 @@ func TestSnipOverlay_EnterKeyCopiesToClipboardByDefault(t *testing.T) {
 		t.Fatalf("expected Enter to commitCopy 240x180, got action=%q size=%dx%d", gotAction, gotW, gotH)
 	}
 
-	// Verify numpad Enter (KeyUnknown + CodeNumpadEnter) also commits copy.
+	// Verify numpad Enter (KeyUnknown + CodeNumpadEnter) also commits copy on a fresh session.
+	ss2 := newSnipOverlaySession(nil, base, image.Rect(0, 0, 640, 480), 1.0, nil)
+	ss2.selLocked = true
+	ss2.selRect = ui.Rect{X: 80, Y: 60, W: 240, H: 180}
 	gotAction = ""
-	handled, _ = ss.onKey(ui.KeyEvent{Code: ui.CodeNumpadEnter})
+	ss2.onTestComplete = func(action string, _ *image.NRGBA, _ image.Rectangle) {
+		gotAction = action
+	}
+	handled, _ = ss2.onKey(ui.KeyEvent{Code: ui.CodeNumpadEnter})
 	if !handled || gotAction != "copy" {
 		t.Fatalf("expected CodeNumpadEnter to commitCopy, handled=%v action=%q", handled, gotAction)
 	}

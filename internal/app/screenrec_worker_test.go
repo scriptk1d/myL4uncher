@@ -234,3 +234,98 @@ func TestRecOverlayHost_PureVectorDrawingAllToolsNoPanic(t *testing.T) {
 		t.Fatal("expected IsScreenRecWorkerArgs to ignore non-worker flags")
 	}
 }
+
+func TestSupervisedScreenRecClient_ReapsIdleWorkerAfterFinish(t *testing.T) {
+	dir := t.TempDir()
+	hs := pkgrec.NewHistoryStore(filepath.Join(dir, "hist"), 10)
+	layer := pkgrec.NewLiveAnnotationLayer()
+
+	var spawnMu sync.Mutex
+	spawnCount := 0
+
+	client := newSupervisedScreenRecClient(hs, layer, nil)
+	client.idleWorkerTTL = 150 * time.Millisecond
+	client.cmdBuilder = func() (*exec.Cmd, error) {
+		spawnMu.Lock()
+		spawnCount++
+		spawnMu.Unlock()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperScreenRecWorker$")
+		cmd.Env = append(os.Environ(), "GO_WANT_SCREENREC_HELPER=1")
+		return cmd, nil
+	}
+	defer client.Shutdown()
+
+	finCh := make(chan pkgrec.RecordingEntry, 4)
+	errCh := make(chan error, 4)
+	client.SetCallbacks(nil, func(entry pkgrec.RecordingEntry, err error) {
+		if err != nil {
+			errCh <- err
+			return
+		}
+		finCh <- entry
+	})
+
+	// 1. Run a first recording and stop it.
+	if err := client.Start(pkgrec.RecordOptions{Format: pkgrec.FormatGIF, FPS: 10}); err != nil {
+		t.Fatalf("first Start failed: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	client.Stop()
+
+	select {
+	case <-finCh:
+	case err := <-errCh:
+		t.Fatalf("unexpected error on first recording: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first recording completion")
+	}
+
+	// 2. Wait past idleWorkerTTL; the idle worker must be automatically reaped with zero LastError.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		client.mu.Lock()
+		w := client.worker
+		client.mu.Unlock()
+		if w == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	client.mu.Lock()
+	reaped := client.worker == nil
+	lastErr := client.snap.LastError
+	client.mu.Unlock()
+	if !reaped {
+		t.Fatal("expected idle recording worker subprocess to be reaped automatically after idleWorkerTTL")
+	}
+	if lastErr != "" {
+		t.Fatalf("expected clean idle worker reap without LastError, got %q", lastErr)
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("unexpected error callback on intentional idle reap: %v", err)
+	default:
+	}
+
+	// 3. Starting a second recording must transparently respawn a fresh worker and finish cleanly.
+	if err := client.Start(pkgrec.RecordOptions{Format: pkgrec.FormatGIF, FPS: 10}); err != nil {
+		t.Fatalf("second Start after reap failed: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	client.Stop()
+
+	select {
+	case <-finCh:
+	case err := <-errCh:
+		t.Fatalf("unexpected error on second recording: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second recording completion")
+	}
+
+	spawnMu.Lock()
+	totalSpawns := spawnCount
+	spawnMu.Unlock()
+	if totalSpawns != 2 {
+		t.Fatalf("expected 2 worker spawns (initial + post-reap respawn), got %d", totalSpawns)
+	}
+}

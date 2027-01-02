@@ -236,7 +236,7 @@ func (h *snipOverlayHost) scheduleWarmIdleRelease() {
 	if h == nil {
 		return
 	}
-	const idleTTL = 20 * time.Second
+	const idleTTL = 500 * time.Millisecond
 	h.mu.Lock()
 	h.cancelWarmIdleReleaseLocked()
 	h.idleCloseTimer = time.AfterFunc(idleTTL, func() {
@@ -1677,6 +1677,9 @@ func (ss *snipOverlaySession) refreshInteractiveAnnOverlay(_ bool, _ bool) {}
 func (ss *snipOverlaySession) flushEditCacheToRendered() {}
 
 func (ss *snipOverlaySession) imageScale() (sx, sy float64) {
+	if ss == nil || ss.doc == nil || ss.doc.Base == nil {
+		return 1, 1
+	}
 	bw := float64(ss.doc.Base.Bounds().Dx())
 	bh := float64(ss.doc.Base.Bounds().Dy())
 	cw := float64(max(1, ss.canvasW))
@@ -2711,6 +2714,9 @@ func (ss *snipOverlaySession) commitDrawnAnnotation() {
 }
 
 func (ss *snipOverlaySession) onKey(ev ui.KeyEvent) (handled bool, rebuildToolbar bool) {
+	if ss == nil || ss.doc == nil {
+		return false, false
+	}
 	modPrimary := ev.Mods&ui.Ctrl != 0 || ev.Mods&ui.Cmd != 0
 
 	if ss.textEditing {
@@ -3700,21 +3706,30 @@ func (ss *snipOverlaySession) runQuickQR() {
 
 func (ss *snipOverlaySession) closeOverlay() {
 	ss.stopAutoQRScan()
-	var isWarm bool
 	var warmRev *ui.Signal[uint64]
 	var warmCanvas ui.Element
 	var w *desktop.Window
 	if ss.host != nil {
 		ss.host.mu.Lock()
+		ss.host.cancelWarmIdleReleaseLocked()
 		if ss.host.active == ss {
 			ss.host.active = nil
 		}
-		isWarm = ss.win != nil && ss.win == ss.host.warmWin
+		if ss.win != nil && ss.win == ss.host.warmWin {
+			// Detach warmWin BEFORE calling Close() so OnClose does not PreventDefault()
+			// and mygo's Vulkan/GTK4 renderer immediately calls r.Release() to free 4K swapchain & textures.
+			ss.host.warmWin = nil
+			ss.host.warmDisp = image.Rectangle{}
+		}
 		warmRev = ss.host.warmRevSig
 		warmCanvas = ss.host.warmCanvasEl
 		ss.host.mu.Unlock()
 	}
 	ss.invalidateEditCache()
+	if ss.gpuCache != nil {
+		ss.gpuCache.Invalidate()
+		ss.gpuCache = nil
+	}
 	ss.bmpMu.Lock()
 	ss.baseBmp = nil
 	ss.baseBmpPix = nil
@@ -3722,35 +3737,31 @@ func (ss *snipOverlaySession) closeOverlay() {
 	ss.loupeCacheBmp = nil
 	ss.loupeCacheKey = ""
 	ss.bmpMu.Unlock()
+	ss.detMu.Lock()
+	ss.windows = nil
+	ss.elements = nil
+	ss.detMu.Unlock()
+	ss.doc = nil
 	if ss.win != nil {
 		w = ss.win
 		ss.win = nil
 	}
-	if isWarm {
-		// Trigger a blank repaint before hiding so mygo's GPU scene immediately drops references
-		// to the 33MB+ screenshot base texture instead of retaining it until the next capture.
-		if warmRev != nil {
-			warmRev.Set(warmRev.Peek() + 1)
-		}
-		warmCanvas.Repaint()
-		if w != nil && !w.IsDestroyed() {
-			w.Hide()
-		}
-		if ss.host != nil {
-			ss.host.scheduleWarmIdleRelease()
-		}
-		reclaimMemorySoon(350 * time.Millisecond)
-		return
+	if warmRev != nil {
+		warmRev.Set(warmRev.Peek() + 1)
 	}
 	if w != nil && !w.IsDestroyed() {
+		warmCanvas.Repaint()
 		w.Close()
 	}
-	reclaimMemorySoon(350 * time.Millisecond)
+	reclaimMemorySoon(250 * time.Millisecond)
 }
 
 // --- Direct High-FPS GPU Screen-Mask Drawing ---
 
 func (ss *snipOverlaySession) drawCanvas(p *ui.Painter, r ui.Rect) {
+	if ss == nil || ss.doc == nil {
+		return
+	}
 	if r.W > 0 && r.H > 0 {
 		ss.canvasW = r.W
 		ss.canvasH = r.H

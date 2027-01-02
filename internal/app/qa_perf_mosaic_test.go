@@ -178,11 +178,18 @@ func TestRecOverlayHost_RealBackdropMosaicBlurTextMagnifyAndZeroUntracked(t *tes
 func TestSnipOverlay_CloseReleasesGPUTextures(t *testing.T) {
 	base := image.NewNRGBA(image.Rect(0, 0, 640, 360))
 	ss := newSnipOverlaySession(nil, base, image.Rect(0, 0, 640, 360), 1.0, nil)
-	if ss.baseBmp == nil || ss.baseBmpPix == nil {
-		t.Fatal("expected baseBmp and baseBmpPix initialized")
+	if ss.baseBmp == nil || ss.baseBmpPix == nil || ss.doc == nil {
+		t.Fatal("expected baseBmp, baseBmpPix, and doc initialized")
 	}
+	ss.windows = []screencap.DetectedWindow{{Title: "test", Bounds: image.Rect(0, 0, 100, 100)}}
+	ss.elements = []screencap.UIElement{{Bounds: image.Rect(10, 10, 40, 30)}}
 	ss.closeOverlay()
 	if ss.baseBmp != nil || ss.baseBmpPix != nil || ss.baseBmpSrc != nil || ss.loupeCacheBmp != nil {
 		t.Fatal("expected closeOverlay to release all retained GPU bitmaps and base references")
 	}
+	if ss.doc != nil || ss.windows != nil || ss.elements != nil {
+		t.Fatal("expected closeOverlay to release doc, windows, and elements slices")
+	}
+	// Verify native OS heap trim + GPU release + GC pass runs cleanly without panicking.
+	runMemoryReclaimPass()
 }

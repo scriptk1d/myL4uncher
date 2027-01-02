@@ -101,6 +101,8 @@ type recOverlayHost struct {
 	dragCurr   screencap.PointF
 	dragPoints []screencap.PointF
 	lastRect   ui.Rect
+
+	onVisibleChange func(bool)
 }
 
 func newRecOverlayHost(layer *pkgrec.LiveAnnotationLayer) *recOverlayHost {
@@ -1243,6 +1245,18 @@ func (h *recOverlayHost) buildView() func() {
 	}
 }
 
+func (h *recOverlayHost) notifyVisible(open bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	cb := h.onVisibleChange
+	h.mu.Unlock()
+	if cb != nil {
+		cb(open)
+	}
+}
+
 func (h *recOverlayHost) closeMain() {
 	defer safeRecover("recOverlayHost.closeMain")
 	h.mu.Lock()
@@ -1255,6 +1269,7 @@ func (h *recOverlayHost) closeMain() {
 	if w != nil && !w.IsDestroyed() {
 		w.Close()
 	}
+	h.notifyVisible(false)
 	reclaimMemorySoon(350 * time.Millisecond)
 }
 
@@ -1313,6 +1328,7 @@ func (h *recOverlayHost) toggleMain() {
 		}
 		h.mu.Unlock()
 		h.SetBackdrop(nil)
+		h.notifyVisible(false)
 		reclaimMemorySoon(350 * time.Millisecond)
 	})
 	h.mu.Lock()
@@ -1322,6 +1338,7 @@ func (h *recOverlayHost) toggleMain() {
 		win.SetFullScreen(true)
 	}
 	win.Show()
+	h.notifyVisible(true)
 }
 
 // Toggle opens or closes the native always-on-top live recording annotation overlay window.

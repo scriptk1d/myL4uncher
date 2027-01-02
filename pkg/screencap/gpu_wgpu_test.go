@@ -89,6 +89,14 @@ func TestGPUComputeParityAndFallback(t *testing.T) {
 		}
 	}
 	ReleaseIdleGPUBuffers()
+	// Verify full teardown + subsequent re-initialization works cleanly with identical output.
+	gotInv2 := InvertColors(large)
+	for i := range gotInv2.Pix {
+		if gotInv2.Pix[i] != wantInv.Pix[i] {
+			t.Fatalf("InvertColors after ReleaseIdleGPUBuffers mismatch at byte %d: got %d want %d", i, gotInv2.Pix[i], wantInv.Pix[i])
+		}
+	}
+	ReleaseIdleGPUBuffers()
 }
 
 func TestClosedPinQueueCompactsToPNGAndRestores(t *testing.T) {
